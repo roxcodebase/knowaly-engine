@@ -759,6 +759,38 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
     if ("error" in request) return { text: request.error, isError: true };
     return confirmationResult(await api("/api/internal/team-memory", { method: "POST", body: JSON.stringify(request.body) }), request.subject, "entry");
   }
+  if (name === "learning_search" || name === "learning_remember" || name === "learning_propose") {
+    const action = name === "learning_search" ? "search" : name === "learning_remember" ? "remember" : "propose";
+    const body: Json = { fromBotId: BOT_ID, fromThreadId: THREAD_ID, action };
+    if (action === "search") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      if (!query) return { text: "learning_search needs query: a few words about what you need.", isError: true };
+      body.query = query;
+      if (typeof args.limit === "number" && Number.isFinite(args.limit)) body.limit = Math.trunc(args.limit);
+      const r = await api("/api/internal/learning-tool", { method: "POST", body: JSON.stringify(body) });
+      if (r.error || r.ok !== true) return { text: String(r.error ?? "Could not search learning notes."), isError: true };
+      const items = Array.isArray(r.items) ? r.items : [];
+      if (!items.length) return { text: "No active learning notes matched. Do not invent one." };
+      return { text: JSON.stringify(items.map((item) => {
+        const entry = item && typeof item === "object" && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+        return { id: entry.id, kind: entry.kind, title: entry.title, text: entry.text, scope: entry.scope };
+      })) };
+    }
+    if (typeof args.title !== "string" || !args.title.trim() || typeof args.text !== "string" || !args.text.trim()) {
+      return { text: `${name} needs kind, title and text.`, isError: true };
+    }
+    body.kind = args.kind;
+    body.title = args.title;
+    body.text = args.text;
+    if (action === "remember" && typeof args.correctsId === "string" && args.correctsId.trim()) body.correctsId = args.correctsId.trim();
+    const r = await api("/api/internal/learning-tool", { method: "POST", body: JSON.stringify(body) });
+    if (r.error || r.ok !== true) return { text: String(r.error ?? "Could not save the learning memory."), isError: true };
+    if (action === "remember") {
+      const memory = r.memory && typeof r.memory === "object" && !Array.isArray(r.memory) ? (r.memory as Record<string, unknown>) : {};
+      return { text: `Saved to workspace learning: [${String(memory.kind ?? "")}] ${String(memory.title ?? "")}. Confirm in one short line.` };
+    }
+    return { text: "Saved as a pending learning proposal. Tell the person it needs their approval; do not claim it is active." };
+  }
   if (member === "session_search") {
     const q = String(args.query ?? "").trim();
     const since = typeof args.since === "string" ? args.since.trim() : "";

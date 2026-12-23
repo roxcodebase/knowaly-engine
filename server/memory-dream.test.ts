@@ -259,7 +259,7 @@ describe("dreaming in the upkeep loop", () => {
     sinces = [];
     aboutMeAdded = [];
     BOT.memoryUpkeep = true;
-    BOT.memoryLearnAboutMe = undefined;
+    BOT.memoryLearnAboutMe = true;
     clock = new Date(2026, 9, 22, 10, 0);
     chats = [
       { threadId: "a", lines: [{ by: "person", text: "Shorter please" }] },

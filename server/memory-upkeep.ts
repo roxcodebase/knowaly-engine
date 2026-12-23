@@ -48,12 +48,13 @@ export interface UpkeepBot {
 }
 
 /** Whether what this bot's capture and dream learn about the person is added to About me. */
+/** Automatic capture, dream and About me learning are opt-in now; existing bots keep them off. */
 function learnsAboutMe(bot: Pick<UpkeepBot, "memoryLearnAboutMe">): boolean {
-  return bot.memoryLearnAboutMe !== false;
+  return bot.memoryLearnAboutMe === true;
 }
 
 export function upkeepEnabled(bot: Pick<UpkeepBot, "memoryUpkeep" | "memoryEnabled"> | undefined): bot is UpkeepBot {
-  return Boolean(bot) && bot!.memoryUpkeep !== false && bot!.memoryEnabled !== false;
+  return Boolean(bot) && bot!.memoryUpkeep === true && bot!.memoryEnabled !== false;
 }
 
 export interface UpkeepDeps {

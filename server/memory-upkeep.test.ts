@@ -388,8 +388,9 @@ describe("the upkeep loop", () => {
     prompts = [];
     busy = false;
     aboutMeAdded = [];
-    BOT.memoryUpkeep = undefined;
-    BOT.memoryLearnAboutMe = undefined;
+    // Automatic capture, dream and About me learning are opt-in now.
+    BOT.memoryUpkeep = true;
+    BOT.memoryLearnAboutMe = true;
     clock = new Date(2026, 8, 25, 10, 0);
     organizeAnswer = '{"moves": []}';
     organizePrompts = [];
@@ -594,7 +595,9 @@ describe("the upkeep loop", () => {
     expect(prompts).toHaveLength(before);
   });
 
-  it("is on by default, does nothing when switched off, and says so on an engine without a text call", async () => {
+  it("is off by default, does nothing when switched off, and says so on an engine without a text call", async () => {
+    BOT.memoryUpkeep = undefined;
+    expect((await upkeep().capture({ botId: BOT.id, threadId: "t", turns: [{ person: "x", bot: "y" }] })).note).toBe("upkeep is off");
     BOT.memoryUpkeep = false;
     expect((await upkeep().capture({ botId: BOT.id, threadId: "t", turns: [{ person: "x", bot: "y" }] })).note).toBe("upkeep is off");
     BOT.memoryUpkeep = true;
@@ -949,7 +952,7 @@ describe("the upkeep loop", () => {
 
   it("saves two bots' waiting turns of one room thread as two batches", () => {
     const pending = join(DATA_DIR, "memory-capture-pending.json");
-    const OTHER: UpkeepBot = { id: "bot-upkeep-other", name: "Pixel" };
+    const OTHER: UpkeepBot = { id: "bot-upkeep-other", name: "Pixel", memoryUpkeep: true };
     const two = createMemoryUpkeep({
       bots: () => [BOT, OTHER],
       bot: (id) => [BOT, OTHER].find((bot) => bot.id === id),
