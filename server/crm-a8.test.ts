@@ -57,7 +57,7 @@ describe("A8 custom attributes, roles, groups and settings", () => {
   it("stores and validates all 15 attribute types, defaults, required fields, table flags and timeline changes", () => {
     const { manager: crm } = setup();
     const ws = "ws-1";
-    expect(CRM_SCHEMA_VERSION).toBe(6);
+    expect(CRM_SCHEMA_VERSION).toBe(7);
     expect(CRM_ATTRIBUTE_TYPES).toHaveLength(15);
     const pipeline = defaultPipeline(crm, ws);
     const contact = crm.saveContact(ws, null, { name: "Lookup Person", email: "lookup@example.com" }, OWNER);

@@ -345,7 +345,7 @@ describe("A6 products, warehouses and quotes", () => {
 
     // A sent quote does not expire while the date is today or later, and CSV/JSON schema version is current.
     setNow(NOW + 1000);
-    expect(CRM_SCHEMA_VERSION).toBe(6);
+    expect(CRM_SCHEMA_VERSION).toBe(7);
     expect(crm.listQuotes(ws, {}, MEMBER).total).toBe(2);
   });
 });

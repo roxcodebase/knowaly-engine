@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 6;
+export const CRM_SCHEMA_VERSION = 7;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -2882,3 +2882,286 @@ export type CrmSettings = {
   mailSyncIntervalMinutes: number;
   updatedAt: number;
 };
+
+
+/* ----------------------------- A9: webhooks and webforms ----------------------------- */
+
+export const CRM_WEBHOOK_EVENTS = [
+  "lead.created",
+  "lead.updated",
+  "lead.stage_moved",
+  "lead.won",
+  "lead.lost",
+  "person.created",
+  "activity.created",
+  "mail.sent",
+  "mail.reply_received",
+  "quote.sent",
+  "quote.accepted",
+] as const;
+export type CrmWebhookEvent = (typeof CRM_WEBHOOK_EVENTS)[number];
+export const CRM_WEBHOOK_TEST_EVENT = "webhook.test";
+export const CRM_MAX_WEBHOOK_ENDPOINTS = 20;
+export const CRM_MAX_WEBHOOK_PAYLOAD_BYTES = 64 * 1024;
+export const CRM_WEBHOOK_RETRY_DELAYS_MS = [1000, 5000] as const;
+export const CRM_WEBHOOK_MAX_ATTEMPTS = 3;
+export const CRM_WEBHOOK_TIMEOUT_MS = 10_000;
+export const CRM_WEBHOOK_DELIVERY_LIMIT = 100;
+
+export type CrmWebhookEndpoint = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  url: string;
+  active: boolean;
+  events: CrmWebhookEvent[];
+  createdAt: number;
+  updatedAt: number;
+};
+export type CrmWebhookEndpointWithSecret = CrmWebhookEndpoint & { secret: string };
+export type CrmWebhookDeliveryStatus = "pending" | "retrying" | "success" | "failed";
+export type CrmWebhookDelivery = {
+  id: string;
+  workspaceId: string;
+  endpointId: string;
+  endpointName?: string;
+  event: string;
+  url: string;
+  status: CrmWebhookDeliveryStatus;
+  responseCode: number | null;
+  attempts: number;
+  triesLeft: number;
+  lastError: string;
+  createdAt: number;
+  updatedAt: number;
+  nextAttemptAt: number | null;
+  deliveredAt: number | null;
+};
+export type CrmWebhookRecord = {
+  id: string;
+  type: "lead" | "person" | "activity" | "mail" | "quote" | "webhook";
+  linkCount: number;
+  [key: string]: unknown;
+};
+export type CrmWebhookPayload = {
+  id: string;
+  type: string;
+  time: number;
+  workspaceId: string;
+  record: CrmWebhookRecord;
+};
+
+export function validateCrmWebhookInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: { name: string; url: string; active: boolean; events: CrmWebhookEvent[] } } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add an endpoint name.";
+  if (name.length > 80) errors.name = "Name must be at most 80 characters.";
+  const url = typeof raw.url === "string" ? raw.url.trim() : "";
+  let urlOk = false;
+  if (!url) errors.url = "Add an endpoint URL.";
+  else if (url.length > 2048 || /[\u0000-\u001f\s]/u.test(url)) errors.url = "Enter a valid URL.";
+  else {
+    try {
+      const parsed = new URL(url);
+      urlOk = (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+      if (!urlOk) errors.url = "Use an http or https URL without a username or password.";
+    } catch {
+      errors.url = "Enter a valid URL.";
+    }
+  }
+  const rawEvents = Array.isArray(raw.events) ? raw.events : [];
+  const events: CrmWebhookEvent[] = [];
+  for (const item of rawEvents) {
+    if (typeof item === "string" && (CRM_WEBHOOK_EVENTS as readonly string[]).includes(item) && !events.includes(item as CrmWebhookEvent)) events.push(item as CrmWebhookEvent);
+  }
+  if (events.length === 0) errors.events = "Pick at least one CRM event.";
+  const active = raw.active === undefined ? true : raw.active === true || raw.active === "true" || raw.active === 1 || raw.active === "1";
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { name, url, active, events } };
+}
+
+export const CRM_WEBFORM_FIELD_TYPES = [...CRM_ATTRIBUTE_TYPES] as const;
+export type CrmWebformFieldType = (typeof CRM_WEBFORM_FIELD_TYPES)[number];
+export const CRM_MAX_WEBFORMS = 50;
+export const CRM_MAX_WEBFORM_FIELDS = 50;
+export const CRM_WEBFORM_HONEYPOT_FIELD = "_website";
+export const CRM_WEBFORM_MIN_FILL_MS = 1500;
+export const CRM_WEBFORM_RATE_WINDOW_MS = 60_000;
+export const CRM_WEBFORM_TOKEN_LIMIT = 10;
+export const CRM_WEBFORM_ADDRESS_LIMIT = 5;
+export const CRM_WEBFORM_SUBMISSION_LIMIT = 100;
+export const CRM_WEBFORM_DEFAULT_THANKS = "Thank you. We will be in touch soon.";
+
+export const CRM_WEBFORM_LEAD_FIELDS = [
+  { key: "title", label: "Lead title" },
+  { key: "description", label: "Lead description" },
+  { key: "leadType", label: "Lead type" },
+  { key: "amount", label: "Lead value" },
+  { key: "currency", label: "Currency" },
+  { key: "closeDate", label: "Expected close date" },
+  { key: "tags", label: "Lead tags" },
+] as const;
+export const CRM_WEBFORM_PERSON_FIELDS = [
+  { key: "name", label: "Person name" },
+  { key: "email", label: "Person email" },
+  { key: "phone", label: "Person phone" },
+  { key: "title", label: "Person title" },
+  { key: "description", label: "Person description" },
+  { key: "tags", label: "Person tags" },
+] as const;
+
+export type CrmWebformMapping =
+  | { target: "lead"; key: string }
+  | { target: "person"; key: string }
+  | { target: "custom"; entity: "lead" | "person"; key: string };
+export type CrmWebformField = {
+  id: string;
+  label: string;
+  key: string;
+  type: CrmWebformFieldType;
+  required: boolean;
+  position: number;
+  options: string[];
+  mapping: CrmWebformMapping;
+};
+export type CrmWebform = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  active: boolean;
+  token: string;
+  fields: CrmWebformField[];
+  targetPipelineId: string;
+  targetStageId: string;
+  ownerId: string;
+  source: string;
+  tags: string[];
+  thankYouMessage: string;
+  redirectUrl: string;
+  createdAt: number;
+  updatedAt: number;
+};
+export type CrmWebformSubmission = {
+  id: string;
+  workspaceId: string;
+  formId: string;
+  at: number;
+  values: Record<string, string>;
+  status: "created" | "rejected";
+  reason: string;
+  leadId: string | null;
+  personId: string | null;
+};
+export type CrmWebformSubmitResult = {
+  ok: true;
+  message: string;
+  redirectUrl: string | null;
+  leadId: string | null;
+  personId: string | null;
+};
+
+export type CrmWebformInput = {
+  name: string;
+  active: boolean;
+  fields: CrmWebformField[];
+  targetPipelineId: string;
+  targetStageId: string;
+  ownerId: string;
+  source: string;
+  tags: string[];
+  thankYouMessage: string;
+  redirectUrl: string;
+};
+
+export function validateCrmWebformInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: CrmWebformInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add a form name.";
+  if (name.length > 80) errors.name = "Name must be at most 80 characters.";
+  const active = raw.active === undefined ? true : raw.active === true || raw.active === "true" || raw.active === 1 || raw.active === "1";
+  const fields: CrmWebformField[] = [];
+  const rawFields = raw.fields;
+  if (rawFields !== undefined && !Array.isArray(rawFields)) errors.fields = "Send the fields as a list.";
+  const list = Array.isArray(rawFields) ? rawFields : [];
+  if (list.length > CRM_MAX_WEBFORM_FIELDS) errors.fields = `A form can have at most ${CRM_MAX_WEBFORM_FIELDS} fields.`;
+  const seenKeys = new Set<string>();
+  const seenMappings = new Set<string>();
+  list.slice(0, CRM_MAX_WEBFORM_FIELDS).forEach((entry, index) => {
+    const item = entry && typeof entry === "object" && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
+    const label = typeof item.label === "string" ? item.label.replace(/\s+/g, " ").trim() : "";
+    if (!label) errors[`fields.${index}.label`] = "Add a field label.";
+    if (label.length > 80) errors[`fields.${index}.label`] = "The label is too long.";
+    const key = (typeof item.key === "string" ? item.key.trim().toLowerCase() : "") || `field_${index + 1}`;
+    if (!/^[a-z][a-z0-9_]{0,40}$/u.test(key)) errors[`fields.${index}.key`] = "Use a lowercase key starting with a letter.";
+    if (seenKeys.has(key)) errors[`fields.${index}.key`] = "Use a different field key.";
+    seenKeys.add(key);
+    const type = (CRM_WEBFORM_FIELD_TYPES as readonly string[]).includes(String(item.type)) ? item.type as CrmWebformFieldType : null;
+    if (!type) errors[`fields.${index}.type`] = "Choose a field type.";
+    const options = type && crmAttributeTypeNeedsOptions(type) ? crmAttributeOptionList(item.options) : [];
+    if (type && crmAttributeTypeNeedsOptions(type) && options.length === 0) errors[`fields.${index}.options`] = "Add at least one option.";
+    const required = item.required === true || item.required === "true" || item.required === 1 || item.required === "1";
+    const positionRaw = item.position === undefined || item.position === null || item.position === "" ? index : Number(item.position);
+    const position = Number.isFinite(positionRaw) ? Math.trunc(positionRaw) : NaN;
+    if (!Number.isInteger(position) || position < 0 || position > 10000) errors[`fields.${index}.position`] = "Order must be a whole number from 0 to 10000.";
+    const rawMap = item.mapping && typeof item.mapping === "object" && !Array.isArray(item.mapping) ? item.mapping as Record<string, unknown> : {};
+    const target = rawMap.target === "lead" || rawMap.target === "person" || rawMap.target === "custom" ? rawMap.target : null;
+    if (!target) errors[`fields.${index}.mapping`] = "Choose where this field saves.";
+    const mapKey = typeof rawMap.key === "string" ? rawMap.key.trim() : "";
+    let mapping: CrmWebformMapping | null = null;
+    if (target === "lead") {
+      if (!CRM_WEBFORM_LEAD_FIELDS.some((field) => field.key === mapKey)) errors[`fields.${index}.mapping`] = "Choose a lead field.";
+      else mapping = { target: "lead", key: mapKey };
+    } else if (target === "person") {
+      if (!CRM_WEBFORM_PERSON_FIELDS.some((field) => field.key === mapKey)) errors[`fields.${index}.mapping`] = "Choose a person field.";
+      else mapping = { target: "person", key: mapKey };
+    } else if (target === "custom") {
+      const entity = rawMap.entity === "lead" || rawMap.entity === "person" ? rawMap.entity : null;
+      if (!entity) errors[`fields.${index}.mapping`] = "Choose the record type for this custom attribute.";
+      else if (!/^[a-z][a-z0-9_]{0,40}$/u.test(mapKey)) errors[`fields.${index}.mapping`] = "Choose a custom attribute.";
+      else mapping = { target: "custom", entity, key: mapKey };
+    }
+    if (mapping) {
+      const mapId = mapping.target === "custom" ? `${mapping.entity}.${mapping.key}` : `${mapping.target}.${mapping.key}`;
+      if (seenMappings.has(mapId)) errors[`fields.${index}.mapping`] = "Two fields cannot save to the same place.";
+      seenMappings.add(mapId);
+    }
+    if (label && key && type && mapping && position >= 0 && position <= 10000) {
+      fields.push({
+        id: typeof item.id === "string" && isCrmId(item.id) ? item.id : `field_${index + 1}`,
+        label, key, type, required, position, options, mapping,
+      });
+    }
+  });
+  const targetPipelineId = typeof raw.targetPipelineId === "string" ? raw.targetPipelineId.trim() : "";
+  const targetStageId = typeof raw.targetStageId === "string" ? raw.targetStageId.trim() : "";
+  if (targetPipelineId && !isCrmId(targetPipelineId)) errors.targetPipelineId = "Choose a pipeline.";
+  if (targetStageId && !isCrmId(targetStageId)) errors.targetStageId = "Choose a stage.";
+  const ownerId = typeof raw.ownerId === "string" ? raw.ownerId.trim().slice(0, 80) : "";
+  if (raw.ownerId !== undefined && raw.ownerId !== null && typeof raw.ownerId !== "string") errors.ownerId = "The owner must be a user id.";
+  const source = typeof raw.source === "string" ? raw.source.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+  let tags: string[] = [];
+  if (Array.isArray(raw.tags)) tags = raw.tags.filter((tag): tag is string => typeof tag === "string").map((tag) => tag.replace(/\s+/g, " ").trim()).filter(Boolean);
+  else if (typeof raw.tags === "string") tags = raw.tags.split(/[,\n;]/u).map((tag) => tag.replace(/\s+/g, " ").trim()).filter(Boolean);
+  tags = [...new Set(tags)].slice(0, 20);
+  let thankYouMessage = typeof raw.thankYouMessage === "string" ? raw.thankYouMessage.trim() : "";
+  if (!thankYouMessage) thankYouMessage = CRM_WEBFORM_DEFAULT_THANKS;
+  if (thankYouMessage.length > 1000) errors.thankYouMessage = "Keep the thank-you message under 1000 characters.";
+  const redirectUrl = typeof raw.redirectUrl === "string" ? raw.redirectUrl.trim() : "";
+  if (redirectUrl) {
+    if (redirectUrl.length > 2048) errors.redirectUrl = "Enter a valid URL.";
+    else {
+      try {
+        const parsed = new URL(redirectUrl);
+        if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) errors.redirectUrl = "Use an http or https URL without a username or password.";
+      } catch {
+        errors.redirectUrl = "Enter a valid URL.";
+      }
+    }
+  }
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { name, active, fields, targetPipelineId, targetStageId, ownerId, source, tags, thankYouMessage, redirectUrl } };
+}

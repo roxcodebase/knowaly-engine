@@ -2,7 +2,7 @@
 // Every screen and tool goes through this manager, which checks roles and scope.
 import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import { DATA_DIR } from "./config.ts";
@@ -15,6 +15,23 @@ import {
   CRM_DEFAULT_WORKSPACE,
   CRM_EXPORT_FORMAT,
   CRM_ATTRIBUTE_ENTITIES,
+  CRM_WEBHOOK_EVENTS,
+  CRM_WEBHOOK_TEST_EVENT,
+  CRM_MAX_WEBHOOK_ENDPOINTS,
+  CRM_MAX_WEBHOOK_PAYLOAD_BYTES,
+  CRM_WEBHOOK_RETRY_DELAYS_MS,
+  CRM_WEBHOOK_MAX_ATTEMPTS,
+  CRM_WEBHOOK_TIMEOUT_MS,
+  CRM_WEBHOOK_DELIVERY_LIMIT,
+  CRM_MAX_WEBFORMS,
+  CRM_WEBFORM_HONEYPOT_FIELD,
+  CRM_WEBFORM_MIN_FILL_MS,
+  CRM_WEBFORM_RATE_WINDOW_MS,
+  CRM_WEBFORM_TOKEN_LIMIT,
+  CRM_WEBFORM_ADDRESS_LIMIT,
+  CRM_WEBFORM_SUBMISSION_LIMIT,
+  validateCrmWebhookInput,
+  validateCrmWebformInput,
   crmAttributeRecordType,
   crmAttributeValueIsEmpty,
   crmHasPermission,
@@ -109,6 +126,17 @@ import {
   type CrmQuoteStatus,
   type CrmWarehouse,
   type CrmWarehouseStock,
+  type CrmWebhookEvent,
+  type CrmWebhookEndpoint,
+  type CrmWebhookDelivery,
+  type CrmWebhookDeliveryStatus,
+  type CrmWebhookPayload,
+  type CrmWebhookRecord,
+  type CrmWebform,
+  type CrmWebformField,
+  type CrmWebformSubmission,
+  type CrmWebformSubmitResult,
+  type CrmWebformInput,
   type CrmBoard,
   type CrmCompany,
   type CrmCompanyDetail,
@@ -160,6 +188,13 @@ export class CrmError extends Error {
   }
 }
 
+export type CrmWebhookSender = (input: {
+  url: string;
+  body: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+}) => Promise<{ status: number; error?: string }>;
+
 export interface CrmManagerOptions {
   /** Defaults to crm.db in the engine's data folder. */
   file?: string;
@@ -168,6 +203,12 @@ export interface CrmManagerOptions {
   now?: () => number;
   /** Module 3 mail adapter. No adapter means CRM mail views stay empty. */
   mail?: CrmMailTransport | null;
+  /** Test seam for webhook HTTP delivery. Defaults to fetch. */
+  webhookSender?: CrmWebhookSender;
+  /** Test seam for webhook retry timers. Defaults to unref'd setTimeout. */
+  webhookSchedule?: (task: () => void, delayMs: number) => void;
+  /** Test overrides for public webform throttling. */
+  webformRateLimit?: Partial<{ tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number }>;
 }
 
 type Row = Record<string, unknown>;
@@ -837,18 +878,59 @@ function rowToAudit(row: Row): CrmAuditEntry {
   };
 }
 
+async function defaultWebhookSender(input: {
+  url: string;
+  body: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+}): Promise<{ status: number; error?: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), input.timeoutMs);
+  try {
+    const response = await fetch(input.url, {
+      method: "POST",
+      headers: input.headers,
+      body: input.body,
+      signal: controller.signal,
+      redirect: "manual",
+    });
+    if (!response.ok) return { status: response.status, error: `HTTP ${response.status}` };
+    return { status: response.status };
+  } catch (error) {
+    return { status: 0, error: error instanceof Error ? error.message : "The webhook request failed." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class CrmManager {
   readonly file: string;
   readonly filesDir: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly mail: CrmMailTransport | null;
+  private readonly webhookSender: CrmWebhookSender;
+  private readonly webhookSchedule: (task: () => void, delayMs: number) => void;
+  private readonly webformRate: { tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number };
+  private readonly webformAttempts = new Map<string, number[]>();
+  private closed = false;
 
   constructor(options: CrmManagerOptions = {}) {
     this.file = options.file ?? join(DATA_DIR, "crm.db");
     this.filesDir = options.filesDir ?? join(DATA_DIR, "crm-files");
     this.now = options.now ?? Date.now;
     this.mail = options.mail ?? null;
+    this.webhookSender = options.webhookSender ?? defaultWebhookSender;
+    this.webhookSchedule = options.webhookSchedule ?? ((task, delayMs) => {
+      const timer = setTimeout(task, delayMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    this.webformRate = {
+      tokenLimit: options.webformRateLimit?.tokenLimit ?? CRM_WEBFORM_TOKEN_LIMIT,
+      addressLimit: options.webformRateLimit?.addressLimit ?? CRM_WEBFORM_ADDRESS_LIMIT,
+      windowMs: options.webformRateLimit?.windowMs ?? CRM_WEBFORM_RATE_WINDOW_MS,
+      minFillMs: options.webformRateLimit?.minFillMs ?? CRM_WEBFORM_MIN_FILL_MS,
+    };
     mkdirSync(dirname(this.file), { recursive: true });
     this.db = new DatabaseSync(this.file);
     this.db.exec("PRAGMA journal_mode = WAL");
@@ -865,6 +947,7 @@ export class CrmManager {
   }
 
   close(): void {
+    this.closed = true;
     try {
       this.db.close();
     } catch {
@@ -1567,7 +1650,53 @@ export class CrmManager {
         data TEXT NOT NULL DEFAULT '{}',
         updated_at INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS crm_webhook_deliveries (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        endpoint_id TEXT NOT NULL,
+        event TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        url TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        response_code INTEGER,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        tries_left INTEGER NOT NULL DEFAULT 3,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        next_attempt_at INTEGER,
+        delivered_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_webhook_deliveries_endpoint_idx ON crm_webhook_deliveries(workspace_id, endpoint_id, created_at);
+      CREATE TABLE IF NOT EXISTS crm_webform_submissions (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        form_id TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        values_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        lead_id TEXT,
+        person_id TEXT,
+        address TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS crm_webform_submissions_form_idx ON crm_webform_submissions(workspace_id, form_id, at);
     `);
+    ensureColumn("crm_webhooks", "secret", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webhooks", "created_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webhooks", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webhooks", "deleted_at", "INTEGER");
+    ensureColumn("crm_webforms", "token", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "target_pipeline_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "target_stage_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "owner_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "source", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("crm_webforms", "thank_you_message", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "redirect_url", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "created_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_webforms", "deleted_at", "INTEGER");
     ensureColumn("crm_templates", "subject", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_templates", "category", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_templates", "active", "INTEGER NOT NULL DEFAULT 1");
@@ -2685,7 +2814,9 @@ export class CrmManager {
       this.audit(workspaceId, "create", "contact", contactId, actor, `Added ${contactDisplayName(value)}`);
     }
     this.commitAttributes(workspaceId, "person", contactId, attributeChanges, actor, at, Boolean(existingRow));
-    return this.withAttributes("person", this.decorateContact(rowToContact(this.contactRowHome(workspaceId, contactId)!)));
+    const savedContact = this.withAttributes("person", this.decorateContact(rowToContact(this.contactRowHome(workspaceId, contactId)!)));
+    if (!existingRow) this.emitWebhookEvent(workspaceId, "person.created", this.personWebhookRecord(workspaceId, savedContact));
+    return savedContact;
   }
 
   removeContact(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
@@ -3253,7 +3384,19 @@ export class CrmManager {
       this.audit(workspaceId, "create", "deal", dealId, actor, `Added ${value.title}`);
     }
     this.commitAttributes(workspaceId, "lead", dealId, attributeChanges, actor, at, Boolean(existingRow));
-    return this.withAttributes("lead", this.decorateDeal(rowToDeal(this.dealRowHome(workspaceId, dealId)!)));
+    const savedDeal = this.withAttributes("lead", this.decorateDeal(rowToDeal(this.dealRowHome(workspaceId, dealId)!)));
+    const record = this.dealWebhookRecord(workspaceId, savedDeal);
+    if (!existing) {
+      this.emitWebhookEvent(workspaceId, "lead.created", record);
+    } else {
+      this.emitWebhookEvent(workspaceId, "lead.updated", record);
+      if (existing.stageId !== savedDeal.stageId || existing.pipelineId !== savedDeal.pipelineId) this.emitWebhookEvent(workspaceId, "lead.stage_moved", record);
+      if ((existing.outcome || "") !== savedDeal.outcome) {
+        if (savedDeal.outcome === "won") this.emitWebhookEvent(workspaceId, "lead.won", record);
+        if (savedDeal.outcome === "lost") this.emitWebhookEvent(workspaceId, "lead.lost", record);
+      }
+    }
+    return savedDeal;
   }
 
   moveDealStage(workspaceId: string, dealId: string, input: CrmStageInput, actor: CrmActor): CrmDeal {
@@ -3304,7 +3447,14 @@ export class CrmManager {
         body: `${oldName} → ${stage.name}`,
       });
     }
-    return this.decorateDeal(rowToDeal(this.dealRowHome(workspaceId, existing.id)!));
+    const movedDeal = this.decorateDeal(rowToDeal(this.dealRowHome(workspaceId, existing.id)!));
+    const movedRecord = this.dealWebhookRecord(workspaceId, movedDeal);
+    this.emitWebhookEvent(workspaceId, "lead.stage_moved", movedRecord);
+    if ((existing.outcome || "") !== movedDeal.outcome) {
+      if (movedDeal.outcome === "won") this.emitWebhookEvent(workspaceId, "lead.won", movedRecord);
+      if (movedDeal.outcome === "lost") this.emitWebhookEvent(workspaceId, "lead.lost", movedRecord);
+    }
+    return movedDeal;
   }
 
   removeDeal(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
@@ -4044,7 +4194,10 @@ export class CrmManager {
       workspaceId,
     );
     this.audit(workspaceId, "status", "quote", id, actor, `${existing.status} → ${status}`);
-    return this.decorateQuote(this.quoteRowHome(workspaceId, id)!);
+    const quote = this.decorateQuote(this.quoteRowHome(workspaceId, id)!);
+    if (status === "sent") this.emitWebhookEvent(workspaceId, "quote.sent", this.quoteWebhookRecord(workspaceId, quote));
+    if (status === "accepted") this.emitWebhookEvent(workspaceId, "quote.accepted", this.quoteWebhookRecord(workspaceId, quote));
+    return quote;
   }
 
   removeQuote(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
@@ -5483,7 +5636,9 @@ export class CrmManager {
     this.touchDealsFromActivity(workspaceId, id, at);
     this.audit(workspaceId, "activity_create", "activity", id, actor, `${value.kind}: ${value.title}`);
     this.commitAttributes(workspaceId, "activity", id, attributeChanges, actor, at, false);
-    return this.withAttributes("activity", this.decorateActivity(this.get("SELECT * FROM crm_activities WHERE id = ?", id)!));
+    const createdActivity = this.withAttributes("activity", this.decorateActivity(this.get("SELECT * FROM crm_activities WHERE id = ?", id)!));
+    this.emitWebhookEvent(workspaceId, "activity.created", this.activityWebhookRecord(workspaceId, createdActivity));
+    return createdActivity;
   }
 
   updateActivity(workspaceId: string, id: string, payload: Record<string, unknown>, actor: CrmActor): CrmActivity {
@@ -6289,6 +6444,7 @@ export class CrmManager {
         if (!matches) continue;
         this.run("UPDATE crm_email_events SET status = 'reply_received', updated_at = ? WHERE id = ? AND status = 'sent'", at, event.id);
         event.status = "reply_received";
+        this.emitWebhookEvent(workspaceId, "mail.reply_received", this.mailWebhookRecord({ ...event, status: "reply_received", updatedAt: at }));
         replies += 1;
         if (event.campaignRecipientId) {
           this.run("UPDATE crm_campaign_recipients SET status = 'replied', updated_at = ? WHERE id = ? AND status IN ('queued', 'sent')", at, event.campaignRecipientId);
@@ -6629,7 +6785,9 @@ export class CrmManager {
       if (recordId) this.upsertThreadLink(workspaceId, actor.id, event.mailbox, threadKey, recordType, recordId, event.subject, "Sent", 0, at);
     }
     this.audit(workspaceId, "mail_sent", "mail", event.id, actor, event.subject);
-    return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+    const sentEvent = rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+    this.emitWebhookEvent(workspaceId, "mail.sent", this.mailWebhookRecord(sentEvent));
+    return sentEvent;
   }
 
   private campaignRow(workspaceId: string, id: string): Row | null {
@@ -6947,6 +7105,8 @@ export class CrmManager {
         const contactId = recipient.contactId ?? (recipient.recipientType === "contact" ? recipient.recipientId : null);
         if (contactId) this.upsertThreadLink(str(row.workspace_id), str(row.created_by), mailbox, threadKey, "contact", contactId, recipient.subject, "Sent", 0, at);
         if (recipient.recipientType === "deal") this.upsertThreadLink(str(row.workspace_id), str(row.created_by), mailbox, threadKey, "deal", recipient.recipientId, recipient.subject, "Sent", 0, at);
+        const sentRow = this.get("SELECT * FROM crm_email_events WHERE id = ?", eventId);
+        if (sentRow) this.emitWebhookEvent(str(row.workspace_id), "mail.sent", this.mailWebhookRecord(rowToMailEvent(sentRow)));
         remaining -= 1;
       } catch (error) {
         const message = error instanceof Error ? error.message : "The message could not be sent.";
@@ -7374,6 +7534,10 @@ export class CrmManager {
       if (isGet) need("settings.view"); else need("settings.change");
       return;
     }
+    if (path.startsWith("/api/crm/webhooks") || path.startsWith("/api/crm/webforms")) {
+      if (isGet) need("settings.view"); else need("settings.change");
+      return;
+    }
     if (path.startsWith("/api/crm/pipelines") || path.startsWith("/api/crm/stages")) {
       need(isGet ? "settings.view" : "settings.edit");
       return;
@@ -7646,5 +7810,789 @@ export class CrmManager {
       return { ok: true, note };
     }
     throw new CrmError(400, `Unknown CRM tool: ${tool || "(missing)"}.`);
+  }
+
+  // ---- A9: webhooks and webforms ----
+
+  private webhookEndpointFromRow(row: Row): CrmWebhookEndpoint {
+    const events = jsonArray(row.events).filter((item): item is CrmWebhookEvent => (CRM_WEBHOOK_EVENTS as readonly string[]).includes(item));
+    return {
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      name: str(row.name),
+      url: str(row.url),
+      active: num(row.active, 1) === 1,
+      events,
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  private webhookEndpointRow(workspaceId: string, id: string): Row | null {
+    if (!isCrmId(id)) return null;
+    return this.get("SELECT * FROM crm_webhooks WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", id, workspaceId) ?? null;
+  }
+
+  private webhookDeliveryFromRow(row: Row): CrmWebhookDelivery {
+    const rawStatus = str(row.status, "pending");
+    const status: CrmWebhookDeliveryStatus = rawStatus === "success" || rawStatus === "failed" || rawStatus === "retrying" ? rawStatus : "pending";
+    return {
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      endpointId: str(row.endpoint_id),
+      event: str(row.event),
+      url: str(row.url),
+      status,
+      responseCode: intOrNull(row.response_code),
+      attempts: num(row.attempts),
+      triesLeft: Math.max(0, num(row.tries_left)),
+      lastError: str(row.last_error),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+      nextAttemptAt: intOrNull(row.next_attempt_at),
+      deliveredAt: intOrNull(row.delivered_at),
+    };
+  }
+
+  private newWebhookSecret(): string {
+    return `whsec_${randomBytes(24).toString("hex")}`;
+  }
+
+  listWebhooks(workspaceId: string, actor: CrmActor): { items: CrmWebhookEndpoint[]; total: number } {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.view");
+    const items = this.all("SELECT * FROM crm_webhooks WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at, id", workspaceId)
+      .map((row) => this.webhookEndpointFromRow(row));
+    return { items, total: items.length };
+  }
+
+  saveWebhook(
+    workspaceId: string,
+    id: string | null,
+    payload: Record<string, unknown>,
+    actor: CrmActor,
+  ): { endpoint: CrmWebhookEndpoint; secret?: string } {
+    requireActor(actor);
+    requirePerson(actor, "manage webhooks");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const checked = validateCrmWebhookInput(payload);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the webhook endpoint.", checked.errors);
+    const value = checked.value;
+    const existing = id ? this.webhookEndpointRow(workspaceId, id) : null;
+    if (id && !existing) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const at = this.now();
+    if (existing) {
+      this.run(
+        "UPDATE crm_webhooks SET name = ?, url = ?, active = ?, events = ?, updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+        value.name, value.url, value.active ? 1 : 0, JSON.stringify(value.events), actor.id, at, id, workspaceId,
+      );
+      this.audit(workspaceId, "webhook_update", "settings", id!, actor, value.name);
+      return { endpoint: this.webhookEndpointFromRow(this.webhookEndpointRow(workspaceId, id!)!) };
+    }
+    const count = num(this.get("SELECT COUNT(*) AS n FROM crm_webhooks WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
+    if (count >= CRM_MAX_WEBHOOK_ENDPOINTS) throw new CrmError(400, `A workspace can have at most ${CRM_MAX_WEBHOOK_ENDPOINTS} webhook endpoints.`, { name: "Endpoint limit reached." });
+    const endpointId = randomUUID();
+    const secret = this.newWebhookSecret();
+    this.run(
+      `INSERT INTO crm_webhooks (id, workspace_id, name, url, events, active, secret, created_by, updated_by, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      endpointId, workspaceId, value.name, value.url, JSON.stringify(value.events), value.active ? 1 : 0, secret, actor.id, actor.id, at, at,
+    );
+    this.audit(workspaceId, "webhook_create", "settings", endpointId, actor, value.name);
+    return { endpoint: this.webhookEndpointFromRow(this.webhookEndpointRow(workspaceId, endpointId)!), secret };
+  }
+
+  removeWebhook(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requirePerson(actor, "delete webhooks");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const row = this.webhookEndpointRow(workspaceId, id);
+    if (!row) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_webhooks SET deleted_at = ?, updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?", at, actor.id, at, id, workspaceId);
+    this.audit(workspaceId, "webhook_delete", "settings", id, actor, str(row.name));
+    return { ok: true };
+  }
+
+  rotateWebhookSecret(workspaceId: string, id: string, actor: CrmActor): { endpoint: CrmWebhookEndpoint; secret: string } {
+    requireActor(actor);
+    requirePerson(actor, "rotate webhook secrets");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const row = this.webhookEndpointRow(workspaceId, id);
+    if (!row) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const secret = this.newWebhookSecret();
+    const at = this.now();
+    this.run("UPDATE crm_webhooks SET secret = ?, updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?", secret, actor.id, at, id, workspaceId);
+    this.audit(workspaceId, "webhook_rotate", "settings", id, actor, str(row.name));
+    return { endpoint: this.webhookEndpointFromRow(this.webhookEndpointRow(workspaceId, id)!), secret };
+  }
+
+  listWebhookDeliveries(workspaceId: string, endpointId: string, actor: CrmActor): { items: CrmWebhookDelivery[]; total: number } {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.view");
+    const endpoint = this.webhookEndpointRow(workspaceId, endpointId);
+    if (!endpoint) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const items = this.all(
+      "SELECT * FROM crm_webhook_deliveries WHERE workspace_id = ? AND endpoint_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      workspaceId, endpointId, CRM_WEBHOOK_DELIVERY_LIMIT,
+    ).map((row) => this.webhookDeliveryFromRow(row));
+    const total = num(this.get("SELECT COUNT(*) AS n FROM crm_webhook_deliveries WHERE workspace_id = ? AND endpoint_id = ?", workspaceId, endpointId)?.n);
+    return { items, total };
+  }
+
+  private scheduleWebhookDelivery(deliveryId: string, delayMs: number): void {
+    this.webhookSchedule(() => {
+      void this.attemptWebhookDelivery(deliveryId);
+    }, Math.max(0, delayMs));
+  }
+
+  private createWebhookDelivery(
+    workspaceId: string,
+    endpoint: { id: string; url: string },
+    event: string,
+    payloadJson: string,
+    at: number,
+  ): CrmWebhookDelivery {
+    const id = randomUUID();
+    this.run(
+      `INSERT INTO crm_webhook_deliveries (id, workspace_id, endpoint_id, event, payload, url, status, response_code, attempts, tries_left, last_error, created_at, updated_at, next_attempt_at, delivered_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, 0, ?, '', ?, ?, ?, NULL)`,
+      id, workspaceId, endpoint.id, event, payloadJson, endpoint.url, CRM_WEBHOOK_MAX_ATTEMPTS, at, at, at,
+    );
+    this.scheduleWebhookDelivery(id, 0);
+    return this.webhookDeliveryFromRow(this.get("SELECT * FROM crm_webhook_deliveries WHERE id = ?", id)!);
+  }
+
+  testWebhook(workspaceId: string, endpointId: string, actor: CrmActor): CrmWebhookDelivery {
+    requireActor(actor);
+    requirePerson(actor, "send webhook tests");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const row = this.webhookEndpointRow(workspaceId, endpointId);
+    if (!row) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const endpoint = this.webhookEndpointFromRow(row);
+    const at = this.now();
+    const payload: CrmWebhookPayload = {
+      id: randomUUID(),
+      type: CRM_WEBHOOK_TEST_EVENT,
+      time: at,
+      workspaceId,
+      record: { id: endpoint.id, type: "webhook", name: endpoint.name, linkCount: 0 },
+    };
+    const delivery = this.createWebhookDelivery(workspaceId, { id: endpoint.id, url: endpoint.url }, CRM_WEBHOOK_TEST_EVENT, JSON.stringify(payload), at);
+    this.audit(workspaceId, "webhook_test", "settings", endpoint.id, actor, endpoint.name);
+    return delivery;
+  }
+
+  resendWebhookDelivery(workspaceId: string, endpointId: string, deliveryId: string, actor: CrmActor): CrmWebhookDelivery {
+    requireActor(actor);
+    requirePerson(actor, "resend webhook deliveries");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const endpoint = this.webhookEndpointRow(workspaceId, endpointId);
+    if (!endpoint) throw new CrmError(404, "Webhook endpoint not found in this workspace.");
+    const previous = isCrmId(deliveryId)
+      ? this.get("SELECT * FROM crm_webhook_deliveries WHERE id = ? AND workspace_id = ? AND endpoint_id = ?", deliveryId, workspaceId, endpointId)
+      : undefined;
+    if (!previous) throw new CrmError(404, "Webhook delivery not found for this endpoint.");
+    const at = this.now();
+    const delivery = this.createWebhookDelivery(workspaceId, { id: str(endpoint.id), url: str(endpoint.url) }, str(previous.event), str(previous.payload), at);
+    this.audit(workspaceId, "webhook_resend", "settings", endpointId, actor, str(previous.event));
+    return delivery;
+  }
+
+  private async attemptWebhookDelivery(deliveryId: string): Promise<void> {
+    if (this.closed) return;
+    const row = this.get("SELECT * FROM crm_webhook_deliveries WHERE id = ?", deliveryId);
+    if (!row) return;
+    const status = str(row.status);
+    if (status !== "pending" && status !== "retrying") return;
+    const endpointRow = this.get("SELECT * FROM crm_webhooks WHERE id = ? AND workspace_id = ?", str(row.endpoint_id), str(row.workspace_id));
+    const secret = endpointRow ? str(endpointRow.secret) : "";
+    const body = str(row.payload);
+    const signature = createHmac("sha256", secret).update(body, "utf8").digest("hex");
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "user-agent": "Knowaly-Webhooks/1.0",
+      "x-knowaly-event": str(row.event),
+      "x-knowaly-delivery": str(row.id),
+      "x-knowaly-signature": signature,
+    };
+    let result: { status: number; error?: string };
+    try {
+      if (!endpointRow || (endpointRow.deleted_at !== null && endpointRow.deleted_at !== undefined)) {
+        result = { status: 0, error: "The webhook endpoint was removed." };
+      } else {
+        result = await this.webhookSender({ url: str(row.url), body, headers, timeoutMs: CRM_WEBHOOK_TIMEOUT_MS });
+      }
+    } catch (error) {
+      result = { status: 0, error: error instanceof Error ? error.message : "The webhook request failed." };
+    }
+    if (this.closed) return;
+    const latest = this.get("SELECT * FROM crm_webhook_deliveries WHERE id = ?", deliveryId);
+    if (!latest || (str(latest.status) !== "pending" && str(latest.status) !== "retrying")) return;
+    const at = this.now();
+    const attempts = num(latest.attempts) + 1;
+    const responseCode = result.status >= 100 && result.status <= 599 ? result.status : null;
+    const success = !result.error && result.status >= 200 && result.status < 300;
+    if (success) {
+      this.run(
+        "UPDATE crm_webhook_deliveries SET status = 'success', response_code = ?, attempts = ?, tries_left = 0, last_error = '', updated_at = ?, next_attempt_at = NULL, delivered_at = ? WHERE id = ?",
+        responseCode, attempts, at, at, deliveryId,
+      );
+      return;
+    }
+    const triesLeft = Math.max(0, CRM_WEBHOOK_MAX_ATTEMPTS - attempts);
+    const lastError = (result.error || `HTTP ${result.status}`).slice(0, 300);
+    if (triesLeft === 0) {
+      this.run(
+        "UPDATE crm_webhook_deliveries SET status = 'failed', response_code = ?, attempts = ?, tries_left = 0, last_error = ?, updated_at = ?, next_attempt_at = NULL WHERE id = ?",
+        responseCode, attempts, lastError, at, deliveryId,
+      );
+      return;
+    }
+    const delay = CRM_WEBHOOK_RETRY_DELAYS_MS[Math.min(attempts - 1, CRM_WEBHOOK_RETRY_DELAYS_MS.length - 1)] ?? 5000;
+    const nextAttemptAt = at + delay;
+    this.run(
+      "UPDATE crm_webhook_deliveries SET status = 'retrying', response_code = ?, attempts = ?, tries_left = ?, last_error = ?, updated_at = ?, next_attempt_at = ? WHERE id = ?",
+      responseCode, attempts, triesLeft, lastError, at, nextAttemptAt, deliveryId,
+    );
+    this.scheduleWebhookDelivery(deliveryId, delay);
+  }
+
+  private webhookRelationCount(workspaceId: string, recordId: string): number {
+    return num(this.get(
+      "SELECT COUNT(*) AS n FROM crm_relations WHERE workspace_id = ? AND (record_id = ? OR related_id = ?)",
+      workspaceId, recordId, recordId,
+    )?.n);
+  }
+
+  dealWebhookRecord(workspaceId: string, deal: CrmDeal): CrmWebhookRecord {
+    return {
+      id: deal.id,
+      type: "lead",
+      title: deal.title,
+      amount: deal.amount,
+      currency: deal.currency,
+      closeDate: deal.closeDate,
+      contactId: deal.contactId,
+      companyId: deal.companyId,
+      ownerId: deal.ownerId,
+      pipelineId: deal.pipelineId,
+      stageId: deal.stageId,
+      source: deal.source,
+      description: deal.description,
+      leadType: deal.leadType,
+      outcome: deal.outcome,
+      wonLostReason: deal.wonLostReason,
+      closedAt: deal.closedAt,
+      tags: deal.tags,
+      rotten: deal.rotten,
+      rottenDays: deal.rottenDays,
+      createdAt: deal.createdAt,
+      updatedAt: deal.updatedAt,
+      linkCount: this.webhookRelationCount(workspaceId, deal.id) + (deal.contactId ? 1 : 0) + (deal.companyId ? 1 : 0),
+    };
+  }
+
+  personWebhookRecord(workspaceId: string, person: CrmContact): CrmWebhookRecord {
+    const mailLinks = num(this.get("SELECT COUNT(*) AS n FROM crm_mail_links WHERE workspace_id = ? AND contact_id = ?", workspaceId, person.id)?.n);
+    return {
+      id: person.id,
+      type: "person",
+      name: person.name,
+      email: person.email,
+      title: person.title,
+      companyId: person.companyId,
+      ownerId: person.ownerId,
+      status: person.status,
+      tags: person.tags,
+      source: person.source,
+      createdAt: person.createdAt,
+      updatedAt: person.updatedAt,
+      linkCount: this.webhookRelationCount(workspaceId, person.id) + mailLinks,
+    };
+  }
+
+  activityWebhookRecord(workspaceId: string, activity: CrmActivity): CrmWebhookRecord {
+    const links = num(this.get("SELECT COUNT(*) AS n FROM crm_activity_relations WHERE workspace_id = ? AND activity_id = ?", workspaceId, activity.id)?.n);
+    const participants = num(this.get("SELECT COUNT(*) AS n FROM crm_activity_participants WHERE workspace_id = ? AND activity_id = ?", workspaceId, activity.id)?.n);
+    return {
+      id: activity.id,
+      type: "activity",
+      kind: activity.kind,
+      title: activity.title,
+      body: activity.body,
+      startsAt: activity.startsAt,
+      endsAt: activity.endsAt,
+      location: activity.location,
+      ownerId: activity.ownerId,
+      completedAt: activity.completedAt,
+      createdAt: activity.createdAt,
+      updatedAt: activity.updatedAt,
+      linkCount: links + participants,
+    };
+  }
+
+  quoteWebhookRecord(workspaceId: string, quote: CrmQuote): CrmWebhookRecord {
+    return {
+      id: quote.id,
+      type: "quote",
+      number: quote.number,
+      subject: quote.subject,
+      status: quote.status,
+      currency: quote.currency,
+      grandTotal: quote.grandTotal,
+      dealId: quote.dealId,
+      contactId: quote.contactId,
+      companyId: quote.companyId,
+      ownerId: quote.ownerId,
+      validUntil: quote.validUntil,
+      createdAt: quote.createdAt,
+      updatedAt: quote.updatedAt,
+      linkCount: this.webhookRelationCount(workspaceId, quote.id) + (quote.dealId ? 1 : 0) + (quote.contactId ? 1 : 0) + (quote.companyId ? 1 : 0),
+    };
+  }
+
+  mailWebhookRecord(event: CrmMailEvent): CrmWebhookRecord {
+    const links = [event.contactId, event.dealId, event.companyId, event.quoteId, event.campaignId].filter(Boolean).length;
+    return {
+      id: event.id,
+      type: "mail",
+      subject: event.subject,
+      mailbox: event.mailbox,
+      status: event.status,
+      toAddresses: event.toAddresses,
+      threadKey: event.threadKey,
+      messageId: event.messageId,
+      contactId: event.contactId,
+      dealId: event.dealId,
+      companyId: event.companyId,
+      quoteId: event.quoteId,
+      campaignId: event.campaignId,
+      createdAt: event.createdAt,
+      updatedAt: event.updatedAt,
+      linkCount: links,
+    };
+  }
+
+  private emitWebhookEvent(workspaceId: string, event: CrmWebhookEvent, record: CrmWebhookRecord): void {
+    try {
+      const endpoints = this.all(
+        "SELECT * FROM crm_webhooks WHERE workspace_id = ? AND active = 1 AND deleted_at IS NULL ORDER BY created_at, id LIMIT ?",
+        workspaceId, CRM_MAX_WEBHOOK_ENDPOINTS,
+      ).filter((row) => jsonArray(row.events).includes(event));
+      if (endpoints.length === 0) return;
+      const at = this.now();
+      const payload: CrmWebhookPayload = {
+        id: randomUUID(),
+        type: event,
+        time: at,
+        workspaceId,
+        record,
+      };
+      const payloadJson = JSON.stringify(payload);
+      if (Buffer.byteLength(payloadJson, "utf8") > CRM_MAX_WEBHOOK_PAYLOAD_BYTES) return;
+      for (const row of endpoints) {
+        this.createWebhookDelivery(workspaceId, { id: str(row.id), url: str(row.url) }, event, payloadJson, at);
+      }
+    } catch {
+      // Webhook bookkeeping must never fail or slow a record save.
+    }
+  }
+
+  private webformFromRow(row: Row): CrmWebform {
+    let fields: CrmWebformField[] = [];
+    try {
+      const raw = JSON.parse(str(row.fields, "[]"));
+      if (Array.isArray(raw)) fields = raw as CrmWebformField[];
+    } catch {
+      fields = [];
+    }
+    const token = str(row.token) || str(row.slug);
+    return {
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      name: str(row.name),
+      active: num(row.active, 1) === 1,
+      token,
+      fields,
+      targetPipelineId: str(row.target_pipeline_id),
+      targetStageId: str(row.target_stage_id),
+      ownerId: str(row.owner_id),
+      source: str(row.source),
+      tags: jsonArray(row.tags),
+      thankYouMessage: str(row.thank_you_message) || "Thank you. We will be in touch soon.",
+      redirectUrl: str(row.redirect_url),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  private webformRow(workspaceId: string, id: string): Row | null {
+    if (!isCrmId(id)) return null;
+    return this.get("SELECT * FROM crm_webforms WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", id, workspaceId) ?? null;
+  }
+
+  private validateWebformDetails(workspaceId: string, value: CrmWebformInput): CrmWebformInput & { targetStageId: string } {
+    let targetPipelineId = value.targetPipelineId;
+    let targetStageId = value.targetStageId;
+    if (targetPipelineId) {
+      const pipeline = this.requirePipeline(workspaceId, targetPipelineId);
+      if (targetStageId) this.requireStageInPipeline(pipeline, targetStageId);
+      else targetStageId = pipeline.stages[0]?.id ?? "";
+    } else if (targetStageId) {
+      let found: { pipelineId: string } | null = null;
+      for (const pipeline of this.pipelinesOf(workspaceId)) {
+        if (pipeline.stages.some((stage) => stage.id === targetStageId)) { found = { pipelineId: pipeline.id }; break; }
+      }
+      if (!found) throw new CrmError(400, "Choose a pipeline for this stage.", { targetStageId: "Stage not found in this workspace." });
+      targetPipelineId = found.pipelineId;
+    }
+    const attributesByEntity = {
+      lead: this.attributeRows(workspaceId, "lead"),
+      person: this.attributeRows(workspaceId, "person"),
+    };
+    for (const field of value.fields) {
+      if (field.mapping.target !== "custom") continue;
+      const row = attributesByEntity[field.mapping.entity].find((item) => str(item.code) === field.mapping.key);
+      if (!row) throw new CrmError(400, `Unknown custom attribute: ${field.mapping.key}.`, { fields: `Unknown custom attribute: ${field.mapping.key}.` });
+    }
+    return { ...value, targetPipelineId, targetStageId };
+  }
+
+  listWebforms(workspaceId: string, actor: CrmActor): { items: CrmWebform[]; total: number } {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.view");
+    const items = this.all("SELECT * FROM crm_webforms WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at, id", workspaceId)
+      .map((row) => this.webformFromRow(row));
+    return { items, total: items.length };
+  }
+
+  saveWebform(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): CrmWebform {
+    requireActor(actor);
+    requirePerson(actor, "manage webforms");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const checked = validateCrmWebformInput(payload);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the webform.", checked.errors);
+    const value = this.validateWebformDetails(workspaceId, checked.value);
+    const existing = id ? this.webformRow(workspaceId, id) : null;
+    if (id && !existing) throw new CrmError(404, "Webform not found in this workspace.");
+    const at = this.now();
+    if (existing) {
+      this.run(
+        `UPDATE crm_webforms SET name = ?, active = ?, fields = ?, target_pipeline_id = ?, target_stage_id = ?, owner_id = ?, source = ?, tags = ?, thank_you_message = ?, redirect_url = ?, updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?`,
+        value.name, value.active ? 1 : 0, JSON.stringify(value.fields), value.targetPipelineId, value.targetStageId, value.ownerId, value.source, JSON.stringify(value.tags), value.thankYouMessage, value.redirectUrl, actor.id, at, id, workspaceId,
+      );
+      this.audit(workspaceId, "webform_update", "settings", id!, actor, value.name);
+      return this.webformFromRow(this.webformRow(workspaceId, id!)!);
+    }
+    const count = num(this.get("SELECT COUNT(*) AS n FROM crm_webforms WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
+    if (count >= CRM_MAX_WEBFORMS) throw new CrmError(400, `A workspace can have at most ${CRM_MAX_WEBFORMS} webforms.`, { name: "Form limit reached." });
+    const formId = randomUUID();
+    const token = `wf_${randomBytes(18).toString("base64url")}`;
+    this.run(
+      `INSERT INTO crm_webforms (id, workspace_id, name, slug, token, fields, active, target_pipeline_id, target_stage_id, owner_id, source, tags, thank_you_message, redirect_url, created_by, updated_by, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      formId, workspaceId, value.name, token, token, JSON.stringify(value.fields), value.active ? 1 : 0, value.targetPipelineId, value.targetStageId, value.ownerId, value.source, JSON.stringify(value.tags), value.thankYouMessage, value.redirectUrl, actor.id, actor.id, at, at,
+    );
+    this.audit(workspaceId, "webform_create", "settings", formId, actor, value.name);
+    return this.webformFromRow(this.webformRow(workspaceId, formId)!);
+  }
+
+  removeWebform(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requirePerson(actor, "delete webforms");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.change");
+    const row = this.webformRow(workspaceId, id);
+    if (!row) throw new CrmError(404, "Webform not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_webforms SET deleted_at = ?, active = 0, updated_by = ?, updated_at = ? WHERE id = ? AND workspace_id = ?", at, actor.id, at, id, workspaceId);
+    this.audit(workspaceId, "webform_delete", "settings", id, actor, str(row.name));
+    return { ok: true };
+  }
+
+  private webformSubmissionFromRow(row: Row): CrmWebformSubmission {
+    let values: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(str(row.values_json, "{}"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        values = Object.fromEntries(Object.entries(parsed as Record<string, unknown>).map(([key, value]) => [key, String(value ?? "")]));
+      }
+    } catch {
+      values = {};
+    }
+    return {
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      formId: str(row.form_id),
+      at: num(row.at),
+      values,
+      status: str(row.status) === "created" ? "created" : "rejected",
+      reason: str(row.reason),
+      leadId: nullableStr(row.lead_id),
+      personId: nullableStr(row.person_id),
+    };
+  }
+
+  listWebformSubmissions(workspaceId: string, formId: string, actor: CrmActor): { items: CrmWebformSubmission[]; total: number } {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "settings.view");
+    const form = this.webformRow(workspaceId, formId);
+    if (!form) throw new CrmError(404, "Webform not found in this workspace.");
+    const items = this.all(
+      "SELECT * FROM crm_webform_submissions WHERE workspace_id = ? AND form_id = ? ORDER BY at DESC, rowid DESC LIMIT ?",
+      workspaceId, formId, CRM_WEBFORM_SUBMISSION_LIMIT,
+    ).map((row) => this.webformSubmissionFromRow(row));
+    const total = num(this.get("SELECT COUNT(*) AS n FROM crm_webform_submissions WHERE workspace_id = ? AND form_id = ?", workspaceId, formId)?.n);
+    return { items, total };
+  }
+
+  private recordWebformSubmission(
+    row: Row,
+    formId: string,
+    values: Record<string, string>,
+    status: "created" | "rejected",
+    reason: string,
+    leadId: string | null,
+    personId: string | null,
+    address: string,
+  ): void {
+    const at = this.now();
+    this.run(
+      `INSERT INTO crm_webform_submissions (id, workspace_id, form_id, at, values_json, status, reason, lead_id, person_id, address)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      randomUUID(), str(row.workspace_id), formId, at, JSON.stringify(values), status, reason.slice(0, 300), leadId, personId, address.slice(0, 100),
+    );
+  }
+
+  private webformByToken(token: string): Row | null {
+    const value = token.trim();
+    if (!/^[A-Za-z0-9_-]{8,100}$/u.test(value)) return null;
+    return this.get("SELECT * FROM crm_webforms WHERE (token = ? OR slug = ?) AND deleted_at IS NULL LIMIT 1", value, value) ?? null;
+  }
+
+  getPublicWebform(token: string): CrmWebform {
+    const row = this.webformByToken(token);
+    if (!row) throw new CrmError(404, "Form not found.");
+    if (num(row.active, 1) !== 1) throw new CrmError(404, "This form is not active.");
+    return this.webformFromRow(row);
+  }
+
+  private webformReceivedValues(form: CrmWebform, payload: Record<string, unknown>): Record<string, string> {
+    const values: Record<string, string> = {};
+    for (const field of form.fields) {
+      const raw = payload[field.key];
+      if (raw === undefined || raw === null) continue;
+      const text = Array.isArray(raw) ? raw.map((item) => String(item)).join(",") : typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+      values[field.key] = text.slice(0, 2000);
+    }
+    return values;
+  }
+
+  private webformRateAllowed(key: string, limit: number, at: number): boolean {
+    const cutoff = at - this.webformRate.windowMs;
+    const list = (this.webformAttempts.get(key) ?? []).filter((time) => time > cutoff);
+    if (list.length >= limit) { this.webformAttempts.set(key, list); return false; }
+    list.push(at);
+    this.webformAttempts.set(key, list);
+    return true;
+  }
+
+  private missingRequiredAttributes(workspaceId: string, entity: "lead" | "person", attributes: Record<string, string>, recordId: string | null): string | null {
+    for (const row of this.attributeRows(workspaceId, entity)) {
+      if (num(row.required) !== 1) continue;
+      const key = str(row.code);
+      if (attributes[key] && attributes[key] !== "") continue;
+      if (str(row.default_value) !== "") continue;
+      if (recordId) {
+        const existing = this.get(
+          "SELECT v.value FROM crm_attribute_values v JOIN crm_attributes a ON a.id = v.attribute_id WHERE v.workspace_id = ? AND v.record_type = ? AND v.record_id = ? AND a.code = ?",
+          workspaceId, crmAttributeRecordType(entity), recordId, key,
+        );
+        if (existing && str(existing.value) !== "") continue;
+      }
+      return `Required attribute missing: ${str(row.name)}`;
+    }
+    return null;
+  }
+
+  submitWebform(token: string, payload: Record<string, unknown>, meta: { address?: string } = {}): CrmWebformSubmitResult {
+    const row = this.webformByToken(token);
+    if (!row) throw new CrmError(404, "Form not found.");
+    const workspaceId = str(row.workspace_id);
+    const form = this.webformFromRow(row);
+    const at = this.now();
+    const address = (meta.address || "unknown").trim().slice(0, 100) || "unknown";
+    const values = this.webformReceivedValues(form, payload);
+    const reject = (status: number, reason: string, message: string): never => {
+      this.recordWebformSubmission(row, form.id, values, "rejected", reason, null, null, address);
+      throw new CrmError(status, message);
+    };
+    if (!form.active) return reject(404, "inactive", "This form is not active.");
+    if (!this.webformRateAllowed(`token:${form.id}`, this.webformRate.tokenLimit, at)) {
+      return reject(429, "rate_limited", "Too many submissions. Try again later.");
+    }
+    if (!this.webformRateAllowed(`address:${address}`, this.webformRate.addressLimit, at)) {
+      return reject(429, "rate_limited", "Too many submissions. Try again later.");
+    }
+    const honeypot = payload[CRM_WEBFORM_HONEYPOT_FIELD];
+    if (honeypot !== undefined && honeypot !== null && String(honeypot).trim() !== "") {
+      return reject(400, "honeypot", "The form could not be submitted.");
+    }
+    const startedRaw = payload._startedAt ?? payload._started_at ?? payload.startedAt;
+    const startedAt = typeof startedRaw === "number" ? startedRaw : Number(startedRaw);
+    if (!Number.isFinite(startedAt) || startedAt <= 0 || at - startedAt < this.webformRate.minFillMs) {
+      return reject(400, "too_fast", "The form was submitted too quickly. Try again.");
+    }
+    if (at - startedAt > 24 * 60 * 60 * 1000) {
+      return reject(400, "expired_submission", "The form expired. Reload the page and try again.");
+    }
+    const attributesByEntity = {
+      lead: this.attributeRows(workspaceId, "lead").map((item) => this.attributeFromRow(item)),
+      person: this.attributeRows(workspaceId, "person").map((item) => this.attributeFromRow(item)),
+    };
+    const normalized: Record<string, string> = {};
+    const fields = [...form.fields].sort((a, b) => a.position - b.position || a.label.localeCompare(b.label));
+    for (const field of fields) {
+      const rawValue = payload[field.key];
+      const candidate: unknown = rawValue === undefined || rawValue === null
+        ? ""
+        : Array.isArray(rawValue) ? rawValue.map((item) => String(item)).join(",") : rawValue;
+      let checked: ReturnType<typeof validateCrmAttributeValue>;
+      if (field.mapping.target === "custom") {
+        const definition = attributesByEntity[field.mapping.entity].find((item) => item.key === field.mapping.key);
+        if (!definition) return reject(400, `Unknown custom attribute: ${field.mapping.key}`, "The form is not configured correctly.");
+        checked = validateCrmAttributeValue(definition.type, candidate, definition.options);
+        if (!checked.ok) return reject(400, `Invalid ${field.label}: ${checked.error}`, checked.error);
+      } else {
+        checked = validateCrmAttributeValue(field.type, candidate, field.options);
+        if (!checked.ok) return reject(400, `Invalid ${field.label}: ${checked.error}`, checked.error);
+      }
+      if (field.required && (checked.value === "" || checked.value === undefined || checked.value === null)) {
+        return reject(400, `Required field missing: ${field.label}`, `${field.label} is required.`);
+      }
+      normalized[field.key] = String(checked.value ?? "");
+    }
+    const leadFields: Record<string, string> = {};
+    const personFields: Record<string, string> = {};
+    const leadAttributes: Record<string, string> = {};
+    const personAttributes: Record<string, string> = {};
+    for (const field of fields) {
+      const value = normalized[field.key] ?? "";
+      if (field.mapping.target === "custom") {
+        if (value !== "") {
+          if (field.mapping.entity === "lead") leadAttributes[field.mapping.key] = value;
+          else personAttributes[field.mapping.key] = value;
+        }
+      } else if (field.mapping.target === "lead") {
+        if (value !== "") leadFields[field.mapping.key] = value;
+      } else if (value !== "") {
+        personFields[field.mapping.key] = value;
+      }
+    }
+    const splitTags = (text: string | undefined) => (text ? text.split(/[,\n;]/u).map((item) => item.replace(/\s+/g, " ").trim()).filter(Boolean) : []);
+    const personEmail = normalizeEmail(personFields.email || "");
+    const personName = (personFields.name || personEmail.split("@")[0] || "").replace(/\s+/g, " ").trim().slice(0, 120);
+    const leadTitle = (leadFields.title || personName || `${form.name} lead`).replace(/\s+/g, " ").trim().slice(0, 200);
+    const missingLeadAttr = this.missingRequiredAttributes(workspaceId, "lead", leadAttributes, null);
+    if (missingLeadAttr) return reject(400, missingLeadAttr, missingLeadAttr);
+    if (personEmail) {
+      const missingPersonAttr = this.missingRequiredAttributes(workspaceId, "person", personAttributes, null);
+      if (missingPersonAttr) return reject(400, missingPersonAttr, missingPersonAttr);
+    }
+    let pipelineId = form.targetPipelineId;
+    let stageId = form.targetStageId;
+    if (pipelineId) {
+      const pipeline = this.pipelineOf(workspaceId, pipelineId);
+      if (!pipeline) { pipelineId = ""; stageId = ""; }
+      else if (!stageId || !pipeline.stages.some((stage) => stage.id === stageId)) stageId = pipeline.stages[0]?.id ?? "";
+    }
+    if (!pipelineId || !stageId) {
+      const fallback = this.defaultPipeline(workspaceId);
+      pipelineId = fallback.id;
+      stageId = fallback.stages[0]?.id ?? "";
+    }
+    const internalActor: CrmActor = { id: `webform:${form.id}`, role: "owner", kind: "person", name: "Webform" };
+    let personId: string | null = null;
+    let leadId: string | null = null;
+    try {
+      if (personEmail) {
+        const existing = this.get(
+          "SELECT id FROM crm_contacts WHERE workspace_id = ? AND lower(email) = lower(?) AND deleted_at IS NULL LIMIT 1",
+          workspaceId, personEmail,
+        );
+        if (existing) personId = str(existing.id);
+        else {
+          const phones = personFields.phone ? [personFields.phone] : [];
+          const savedPerson = this.saveContact(workspaceId, null, {
+            name: personName || personEmail,
+            email: personEmail,
+            phones,
+            title: personFields.title || "",
+            description: personFields.description || "",
+            tags: splitTags(personFields.tags),
+            ...(form.ownerId ? { ownerId: form.ownerId } : {}),
+            attributes: personAttributes,
+          }, internalActor, { source: "webform" });
+          personId = savedPerson.id;
+        }
+      }
+      const tags = [...new Set([...form.tags, ...splitTags(leadFields.tags)])].slice(0, 20);
+      const savedLead = this.saveDeal(workspaceId, null, {
+        title: leadTitle,
+        description: leadFields.description || "",
+        leadType: leadFields.leadType || "",
+        ...(leadFields.amount ? { amount: leadFields.amount } : {}),
+        ...(leadFields.currency ? { currency: leadFields.currency } : {}),
+        ...(leadFields.closeDate ? { closeDate: leadFields.closeDate } : {}),
+        ...(personId ? { contactId: personId } : {}),
+        ...(form.ownerId ? { ownerId: form.ownerId } : {}),
+        pipelineId,
+        stageId,
+        source: form.source || "webform",
+        tags,
+        attributes: leadAttributes,
+      }, internalActor);
+      leadId = savedLead.id;
+    } catch (error) {
+      const message = error instanceof CrmError ? error.message : error instanceof Error ? error.message : "The submission could not be saved.";
+      return reject(400, message, message);
+    }
+    this.recordWebformSubmission(row, form.id, values, "created", "", leadId, personId, address);
+    return { ok: true, message: form.thankYouMessage, redirectUrl: form.redirectUrl || null, leadId, personId };
+  }
+
+  publicWebformHtml(token: string): string {
+    const form = this.getPublicWebform(token);
+    const esc = (text: string) => text.replace(/[&<>"']/gu, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char] ?? char));
+    const fields = [...form.fields].sort((a, b) => a.position - b.position || a.label.localeCompare(b.label));
+    const inputs = fields.map((field) => {
+      const name = esc(field.key);
+      const label = esc(field.label) + (field.required ? " *" : "");
+      let input = "";
+      if (field.type === "longtext") input = `<textarea name="${name}" rows="3"${field.required ? " required" : ""}></textarea>`;
+      else if (field.type === "boolean") input = `<input type="checkbox" name="${name}" value="true">`;
+      else if (field.type === "select" || field.type === "lookup") {
+        const options = field.type === "select" ? field.options : [];
+        input = `<select name="${name}"${field.required ? " required" : ""}><option value="">Choose</option>${options.map((option) => `<option value="${esc(option)}">${esc(option)}</option>`).join("")}</select>`;
+      } else if (field.type === "multiselect" || field.type === "checklist") {
+        input = field.options.map((option) => `<label><input type="checkbox" name="${name}" value="${esc(option)}"> ${esc(option)}</label>`).join("");
+      } else {
+        const type = field.type === "email" ? "email" : field.type === "phone" ? "tel" : field.type === "number" || field.type === "price" ? "number" : field.type === "date" ? "date" : field.type === "datetime" ? "datetime-local" : field.type === "time" ? "time" : "text";
+        input = `<input type="${type}" name="${name}"${field.required ? " required" : ""}>`;
+      }
+      return `<label style="display:block;margin:0 0 12px">${label}<br>${input}</label>`;
+    }).join("");
+    return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(form.name)}</title></head><body style="font-family:system-ui,sans-serif;max-width:560px;margin:32px auto;padding:0 16px"><h1>${esc(form.name)}</h1><form method="post" action="/api/crm/public/forms/${esc(form.token)}/submit">${inputs}<label style="position:absolute;left:-10000px" aria-hidden="true">Website <input type="text" name="${CRM_WEBFORM_HONEYPOT_FIELD}" tabindex="-1" autocomplete="off"></label><input type="hidden" name="_startedAt" value=""><button type="submit">Submit</button></form><script>document.querySelector('input[name="_startedAt"]').value=String(Date.now());</script></body></html>`;
   }
 }

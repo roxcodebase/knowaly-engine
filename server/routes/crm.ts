@@ -111,6 +111,54 @@ function itemId(path: string, prefix: string): string | null {
   return id && !id.includes("/") && isCrmId(id) ? id : null;
 }
 
+async function publicFormPayload(ctx: RouteContext, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  const headers = (ctx.req as unknown as { headers?: Record<string, unknown> } | undefined)?.headers ?? {};
+  const contentType = String(headers["content-type"] ?? "").toLowerCase();
+  if (!contentType.includes("application/x-www-form-urlencoded")) return body(ctx, maxBytes);
+  const req = ctx.req as unknown as {
+    on?: (event: string, listener: (chunk?: unknown) => void) => void;
+  };
+  if (typeof req?.on !== "function") return {};
+  return await new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    req.on!("data", (chunk) => {
+      if (done) return;
+      const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk instanceof Uint8Array ? Buffer.from(chunk) : Buffer.alloc(0);
+      size += buffer.length;
+      if (size > maxBytes) {
+        done = true;
+        reject(new CrmError(413, "The form submission is too large."));
+        return;
+      }
+      chunks.push(buffer);
+    });
+    req.on!("end", () => {
+      if (done) return;
+      done = true;
+      try {
+        const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        const out: Record<string, unknown> = {};
+        for (const [key, value] of params) out[key] = value;
+        resolve(out);
+      } catch {
+        reject(new CrmError(400, "The form submission could not be read."));
+      }
+    });
+  });
+}
+
+function publicRequestAddress(ctx: RouteContext): string {
+  const headers = (ctx.req as unknown as { headers?: Record<string, unknown> } | undefined)?.headers ?? {};
+  const forwarded = String(headers["x-forwarded-for"] ?? "").split(",")[0]?.trim();
+  if (forwarded) return forwarded;
+  const real = String(headers["x-real-ip"] ?? "").trim();
+  if (real) return real;
+  const remote = String((ctx.req as unknown as { socket?: { remoteAddress?: string } } | undefined)?.socket?.remoteAddress ?? "").trim();
+  return remote || "unknown";
+}
+
 export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
   return async (ctx) => {
     const { path, method, res, auth } = ctx;
@@ -151,6 +199,37 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
     const manager = deps.crm();
     if (!manager) {
       ctx.json(res, 404, { error: "The CRM is not available on this engine." });
+      return;
+    }
+
+    // A9 public webform endpoints: token only, no login, no workspace or rights from the body.
+    if (path.startsWith("/api/crm/public/forms/")) {
+      const rest = path.slice("/api/crm/public/forms/".length);
+      const parts = rest.split("/");
+      const token = parts[0] ?? "";
+      if (!/^[A-Za-z0-9_-]{8,100}$/.test(token)) {
+        ctx.json(res, 404, { error: "Form not found." });
+        return;
+      }
+      try {
+        if (parts.length === 1 && method === "GET") {
+          const html = manager.publicWebformHtml(token);
+          if (typeof res.writeHead === "function" && typeof res.end === "function") {
+            res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+            res.end(html);
+          } else ctx.json(res, 200, { html });
+          return;
+        }
+        if (parts.length === 2 && parts[1] === "submit" && method === "POST") {
+          const payload = await publicFormPayload(ctx);
+          const result = manager.submitWebform(token, payload, { address: publicRequestAddress(ctx) });
+          ctx.json(res, 200, result);
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+      } catch (error) {
+        fail(res, ctx.json, error);
+      }
       return;
     }
 
@@ -322,6 +401,107 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         }
         if (method === "DELETE") {
           ctx.json(res, 200, isRole ? manager.removeRole(workspaceId, id, actor) : manager.removeGroup(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // A9: webhooks and webforms
+      if (path === "/api/crm/webhooks") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          const result = manager.listWebhooks(workspaceId, actor);
+          ctx.json(res, 200, { webhooks: result.items, total: result.total });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const saved = manager.saveWebhook(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, endpoint: saved.endpoint, ...(saved.secret ? { secret: saved.secret } : {}) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/webhooks/")) {
+        const parts = path.slice("/api/crm/webhooks/".length).split("/");
+        const id = parts[0] && isCrmId(parts[0]) ? parts[0] : null;
+        if (!id) throw new CrmError(404, "Webhook endpoint not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (parts.length === 1) {
+          if (method === "PATCH" || method === "PUT") {
+            const payload = await body(ctx);
+            const saved = manager.saveWebhook(workspaceId, id, payload, actor);
+            ctx.json(res, 200, { ok: true, endpoint: saved.endpoint });
+            return;
+          }
+          if (method === "DELETE") {
+            ctx.json(res, 200, manager.removeWebhook(workspaceId, id, actor));
+            return;
+          }
+        }
+        if (parts.length === 2 && parts[1] === "rotate" && method === "POST") {
+          const rotated = manager.rotateWebhookSecret(workspaceId, id, actor);
+          ctx.json(res, 200, { ok: true, endpoint: rotated.endpoint, secret: rotated.secret });
+          return;
+        }
+        if (parts.length === 2 && parts[1] === "test" && method === "POST") {
+          const delivery = manager.testWebhook(workspaceId, id, actor);
+          ctx.json(res, 200, { ok: true, delivery });
+          return;
+        }
+        if (parts.length === 2 && parts[1] === "deliveries" && method === "GET") {
+          const result = manager.listWebhookDeliveries(workspaceId, id, actor);
+          ctx.json(res, 200, { deliveries: result.items, total: result.total });
+          return;
+        }
+        if (parts.length === 4 && parts[1] === "deliveries" && parts[3] === "resend" && method === "POST") {
+          const deliveryId = parts[2] && isCrmId(parts[2]) ? parts[2] : null;
+          if (!deliveryId) throw new CrmError(404, "Webhook delivery not found.");
+          const delivery = manager.resendWebhookDelivery(workspaceId, id, deliveryId, actor);
+          ctx.json(res, 200, { ok: true, delivery });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/webforms") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          const result = manager.listWebforms(workspaceId, actor);
+          ctx.json(res, 200, { webforms: result.items, total: result.total });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const webform = manager.saveWebform(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, webform });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/webforms/")) {
+        const parts = path.slice("/api/crm/webforms/".length).split("/");
+        const id = parts[0] && isCrmId(parts[0]) ? parts[0] : null;
+        if (!id) throw new CrmError(404, "Webform not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (parts.length === 1) {
+          if (method === "PATCH" || method === "PUT") {
+            const payload = await body(ctx);
+            const webform = manager.saveWebform(workspaceId, id, payload, actor);
+            ctx.json(res, 200, { ok: true, webform });
+            return;
+          }
+          if (method === "DELETE") {
+            ctx.json(res, 200, manager.removeWebform(workspaceId, id, actor));
+            return;
+          }
+        }
+        if (parts.length === 2 && parts[1] === "submissions" && method === "GET") {
+          const result = manager.listWebformSubmissions(workspaceId, id, actor);
+          ctx.json(res, 200, { submissions: result.items, total: result.total });
           return;
         }
         ctx.json(res, 405, { error: "Method not allowed." });

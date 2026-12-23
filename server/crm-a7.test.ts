@@ -168,7 +168,7 @@ describe("A7 CRM mail, templates, events and campaigns", () => {
     const row = db.prepare("SELECT deleted_at, is_default FROM crm_templates WHERE id = ?").get(adminDefault.id) as { deleted_at: number | null; is_default: number };
     expect(row).toEqual({ deleted_at: NOW, is_default: 0 });
     db.close();
-    expect(CRM_SCHEMA_VERSION).toBe(6);
+    expect(CRM_SCHEMA_VERSION).toBe(7);
     expect(crm.previewTemplate(ws, { subject: "Hi {{person.name}}", body: "Body", contactId: ada.id }, MEMBER).subject).toBe("Hi Ada <Admin> & Co");
   });
 
