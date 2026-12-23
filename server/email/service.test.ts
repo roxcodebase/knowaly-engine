@@ -138,12 +138,12 @@ describe("connecting a mailbox", () => {
     expect(await email.connect({ address: "me@shop.example", password: PASSWORD })).toMatchObject({ ok: true, account: { smtpHost: "smtp.shop.example", smtpPort: 587, smtpSecurity: "tls" } });
   });
 
-  it("Gmail and Outlook say what they need in one line, and Outlook never gets the password", async () => {
+  it("Gmail and Outlook say what they need in one line, and Outlook tries the app password", async () => {
     const google = service(WRONG);
     expect(await google.email.connect({ address: "me@gmail.com", password: PASSWORD })).toEqual({ ok: false, error: expect.stringContaining("app password"), signIn: { provider: "Google", app: "gmail", appPasswordUrl: "https://myaccount.google.com/apppasswords" } });
     const microsoft = service(WRONG);
-    expect(await microsoft.email.connect({ address: "me@outlook.com", password: PASSWORD })).toEqual({ ok: false, error: expect.stringContaining("sign in with Microsoft"), signIn: { provider: "Microsoft", app: "outlook" } });
-    expect(microsoft.tried).toEqual([]);
+    expect(await microsoft.email.connect({ address: "me@outlook.com", password: PASSWORD })).toEqual({ ok: false, error: expect.stringContaining("app password"), signIn: { provider: "Microsoft", app: "outlook", appPasswordUrl: "https://account.microsoft.com/security" } });
+    expect(microsoft.tried.length).toBeGreaterThan(0);
   });
 
   it("an app password that reads but doesn't send at Google says what to do instead", async () => {

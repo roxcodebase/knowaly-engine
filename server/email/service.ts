@@ -1,13 +1,29 @@
-// The person's mailboxes: connecting one (find its servers, prove it reads a real header, keep the password sealed),
-// what the app shows of them, and a guard over where they connect. Shared by the Apps card, the card in a chat and a
-// move from the person's computer.
-import { EMAIL_SLUG, type EmailAccountView, type EmailConnectAnswer, type EmailConnectRequest, type EmailOutgoingAnswer, type EmailOutgoingFields, type EmailSignInHint, type EmailStatus, type EmailTestAnswer } from "../../shared/email.ts";
+// The person's mailboxes: connecting one (find its servers, prove it reads a real header, keep the password in the Vault),
+// what the app shows of them, the mail client calls, and a guard over where they connect. Shared by the Apps card, the
+// Mail page, the card in a chat and a move from the person's computer.
+import { readFileSync, statSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+
+import {
+  EMAIL_SLUG, type EmailAccountView, type EmailConnectAnswer, type EmailConnectRequest, type EmailDraftRequest, type EmailFolderAnswer,
+  type EmailMessageListAnswer, type EmailOutgoingAnswer, type EmailOutgoingFields, type EmailReadMessageView, type EmailRulesAnswer,
+  type EmailSendRequest, type EmailServerFields, type EmailSignInHint, type EmailStatus, type EmailTestAnswer,
+} from "../../shared/email.ts";
+import { VAULT_LOCKED_MESSAGE } from "../../shared/vault.ts";
+import { ATTACHMENTS_DIR } from "../attachments.ts";
 import { boxRefusal } from "../bot-box/egress-gate.ts";
 import { resolveTarget } from "../browser/egress/gate.ts";
 import { secretForms } from "../vault-store.ts";
+import { VaultLockedError, type VaultStore } from "../vault-store.ts";
 import { HELD_SECRET_MASK } from "../redact.ts";
-import { EmailError, LASTING_SENDING_FAULTS, openGuard, pinned, sendingError, sendMessage, SendingError, testMailbox, testSending, type EmailGuard, type SendingFault } from "./client.ts";
+import {
+  checkSendBudget, downloadAttachment, EmailError, LASTING_SENDING_FAULTS, listAttachmentParts, listFolders, listMessages, labelMessages,
+  MAX_FILE_ATTACHMENTS, MAX_FILE_ATTACHMENT_BYTES, moveMessages, openGuard, pinned, readMessage, removeDraft, replyAllRecipients, saveDraft, searchMessages,
+  sendMessage, sendingError, SendingError, setSeen, testMailbox, testSending, type EmailGuard, type FileAttachment, type ReadMessage, type SendingFault,
+} from "./client.ts";
+import { EmailCache } from "./cache.ts";
 import { discoverMailServers, liveDiscoverDeps, smtpBeside, type DiscoverDeps, type MailCandidates } from "./discover.ts";
+import { EmailRulesStore } from "./rules.ts";
 import { EmailStore, MAX_EMAIL_ACCOUNTS, parseEmailAccount, type EmailAccount, type EmailServer } from "./store.ts";
 
 const ADDRESS = /^[^\s@<>()",;:]{1,200}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/iu;
@@ -23,6 +39,8 @@ export interface EmailServiceDeps {
   publicOnly: boolean;
   /** Why mailboxes can't be connected here; none where they can. */
   refusal?: string | null;
+  /** The existing Vault secret store. Tests get a private one when omitted. */
+  vault?: VaultStore;
   /** Test seams. */
   discover?: DiscoverDeps;
   guard?: EmailGuard;
@@ -43,8 +61,9 @@ export const sendingProblem = (account: EmailAccount): string | undefined => acc
 
 const security = (server: EmailServer) => (server.secure ? "tls" as const : "starttls" as const);
 
-const view = (account: EmailAccount): EmailAccountView => {
-  const sending = sendingProblem(account);
+type AccountMeta = Pick<EmailAccount, "address" | "imap" | "smtp" | "smtpTried" | "smtpUsername" | "connectedAt" | "problem" | "sendingProblem">;
+const view = (account: AccountMeta): EmailAccountView => {
+  const sending = sendingProblem(account as EmailAccount);
   return {
     address: account.address, imapHost: account.imap.host,
     ...(account.smtp ? { smtpHost: account.smtp.host, smtpPort: account.smtp.port, smtpSecurity: security(account.smtp) } : {}),
@@ -68,6 +87,13 @@ function typedOutgoing(fields: EmailOutgoingFields): EmailServer[] | null {
   return onPort(host, fields.smtpPort, [465, 587]);
 }
 
+function typedIncoming(fields: EmailServerFields): EmailServer[] | null {
+  const host = fields.imapHost?.trim().toLowerCase();
+  if (!host) return null;
+  if (fields.imapSecurity) return [{ host, port: fields.imapPort ?? (fields.imapSecurity === "tls" ? 993 : 143), secure: fields.imapSecurity === "tls" }];
+  return onPort(host, fields.imapPort, [993, 143]);
+}
+
 /** A server's answer that says the most: one that spoke beats one that didn't, and silence beats a name that isn't there. */
 const TELLING: readonly SendingFault[] = ["password", "refused", "no-sign-in", "no-tls", "wrong-security", "server", "rejected", "certificate", "no-answer", "missing"];
 const telling = (misses: readonly SendingError[]) => [...misses].sort((a, b) => TELLING.indexOf(a.fault) - TELLING.indexOf(b.fault))[0];
@@ -88,7 +114,7 @@ function sendingSummary(misses: readonly SendingError[]): { problem: string; tri
 
 /** What a provider needs instead of the mailbox password for sending, after the sentence that says it was refused. */
 function sendingHint(hint: EmailSignInHint | undefined): string {
-  if (hint?.app === "outlook") return " Microsoft is turning off password sign-in for sending (off by default from December 2026): connect Outlook in Connected apps instead.";
+  if (hint?.app === "outlook") return " Microsoft needs an app password for sending, or connect Outlook in Connected apps if password sign-in is turned off.";
   if (hint?.app === "gmail") return " Google needs an app password for this, made with 2-step verification on, or connect Gmail in Connected apps instead.";
   if (hint) return ` ${hint.provider} needs an app password for this, made in the account's security settings.`;
   return "";
@@ -97,9 +123,13 @@ function sendingHint(hint: EmailSignInHint | undefined): string {
 type Login = { username: string; password: string };
 type Sending = { smtp: EmailServer; login: Login } | { problem: string; tried?: EmailServer };
 
+const iso = (at: number | undefined) => (at ? new Date(at).toISOString() : undefined);
+
 export function createEmailService(deps: EmailServiceDeps) {
-  const store = new EmailStore(deps.dataDir);
-  /** Masks every saved password, in every form it might be written, in whatever a bot or a transcript can read. */
+  const store = new EmailStore(deps.dataDir, deps.vault);
+  const cache = new EmailCache(deps.dataDir);
+  const rules = new EmailRulesStore(deps.dataDir);
+  /** Masks every saved mailbox password, read from the Vault, in whatever a bot or a transcript can read. */
   const scrub = (text: string) => store.secretValues().flatMap(secretForms).reduce((safe, form) => (safe.includes(form) ? safe.split(form).join(HELD_SECRET_MASK) : safe), text);
   const guard = deps.guard ?? (deps.publicOnly ? publicGuard : openGuard);
   const live = { mailbox: testMailbox, sending: testSending, send: sendMessage, ...deps.test };
@@ -111,9 +141,30 @@ export function createEmailService(deps: EmailServiceDeps) {
   const discover = deps.discover ?? liveDiscoverDeps(allowed);
   const now = deps.now ?? Date.now;
 
-  const status = (): EmailStatus => (deps.refusal
-    ? { state: "unavailable", accounts: [], reason: deps.refusal }
-    : { state: store.list().length ? "connected" : "signed-out", accounts: store.list().map(view) });
+  const status = (): EmailStatus => {
+    if (deps.refusal) return { state: "unavailable", accounts: [], reason: deps.refusal };
+    try {
+      const accounts = store.list();
+      return { state: accounts.length ? "connected" : "signed-out", accounts: accounts.map(view) };
+    } catch (error) {
+      if (!(error instanceof VaultLockedError)) throw error;
+      let meta: ReturnType<typeof store.listMeta> = [];
+      try { meta = store.listMeta(); } catch (stillLocked) { if (!(stillLocked instanceof VaultLockedError)) throw stillLocked; }
+      return { state: meta.length ? "connected" : "signed-out", accounts: meta.map(view), vaultLocked: true };
+    }
+  };
+
+  const locked = (error: unknown) => error instanceof VaultLockedError;
+  const requireAccount = (address: string): EmailAccount => {
+    try {
+      const account = store.get(address);
+      if (!account) throw new EmailError("not-found", `No mailbox ${address} is connected.`);
+      return account;
+    } catch (error) {
+      if (locked(error)) throw new EmailError("refused", VAULT_LOCKED_MESSAGE);
+      throw error;
+    }
+  };
 
   /** Tries each place in turn. A server that refuses the password ends it there: the password goes to no other host. */
   async function signIn(address: string, password: string, username: string | undefined, found: MailCandidates, deadline: number) {
@@ -192,15 +243,68 @@ export function createEmailService(deps: EmailServiceDeps) {
 
   const outgoingHostProblem = (fields: EmailOutgoingFields) => (fields.smtpHost?.trim() && !HOST.test(fields.smtpHost.trim()) ? "A mail server is a name like mail.example.com." : null);
 
-  return {
+  /** A file already uploaded to the engine by the app for a draft or send, read only from the engine's own attachment
+   * store. A path anywhere else is refused before anything is sent. */
+  function storedFiles(stored: readonly { path: string; name?: string; mime?: string }[] | undefined): FileAttachment[] {
+    if (!stored?.length) return [];
+    if (stored.length > MAX_FILE_ATTACHMENTS) throw new EmailError("too-big", `At most ${MAX_FILE_ATTACHMENTS} files can be attached.`);
+    const root = resolve(ATTACHMENTS_DIR);
+    let total = 0;
+    return stored.map((entry) => {
+      const path = resolve(String(entry.path ?? ""));
+      if (dirname(path) !== root) throw new EmailError("refused", "Only files uploaded to Knowaly can be attached.");
+      let size = 0;
+      try {
+        const info = statSync(path);
+        if (!info.isFile()) throw new Error("not a file");
+        size = info.size;
+      } catch {
+        throw new EmailError("not-found", `${entry.name || basename(path)} could not be attached.`);
+      }
+      if (size > MAX_FILE_ATTACHMENT_BYTES) throw new EmailError("too-big", `${entry.name || basename(path)} is larger than 25 MB.`);
+      total += size;
+      if (total > MAX_FILE_ATTACHMENT_BYTES) throw new EmailError("too-big", `The files come to more than ${MAX_FILE_ATTACHMENT_BYTES / 1024 ** 2} MB together.`);
+      const mime = typeof entry.mime === "string" && /^[\w.+-]+\/[\w.+-]+$/u.test(entry.mime.trim()) ? entry.mime.trim() : "application/octet-stream";
+      return { filename: String(entry.name || basename(path)).slice(0, 180), contentType: mime, content: readFileSync(path) };
+    });
+  }
+
+  const cachedFolders = (address: string): EmailFolderAnswer | null => {
+    const hit = cache.folders(address);
+    return hit ? { account: address, folders: hit.folders, stale: true, ...(iso(hit.at) ? { cachedAt: iso(hit.at)! } : {}) } : null;
+  };
+
+  const cachedMessages = (address: string, mailbox: string): EmailMessageListAnswer | null => {
+    const hit = cache.headers(address, mailbox);
+    return hit ? { account: address, mailbox, total: hit.messages.length, messages: hit.messages, stale: true, ...(iso(hit.at) ? { cachedAt: iso(hit.at)! } : {}) } : null;
+  };
+
+  const cachedBody = (address: string, mailbox: string, uid: number): (EmailReadMessageView & { account: string; mailbox: string }) | null => {
+    const hit = cache.body(address, mailbox, uid);
+    if (!hit) return null;
+    const { body } = hit;
+    return {
+      account: address, mailbox, uid: body.uid, from: body.from, to: body.to, subject: body.subject, date: body.date, unread: body.unread,
+      cc: body.cc, replyTo: body.replyTo, ...(body.messageId ? { messageId: body.messageId } : {}), ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}),
+      ...(body.references ? { references: body.references } : {}), text: body.text, truncated: body.truncated, attachments: body.attachments,
+      stale: true, ...(iso(hit.at) ? { cachedAt: iso(hit.at)! } : {}),
+    };
+  };
+
+  const service = {
     store,
     guard,
+    cache,
+    rules,
     status,
     scrub,
-    mounted: () => !deps.refusal && store.list().length > 0,
+    mounted: () => !deps.refusal && store.listMeta().length > 0,
     slug: EMAIL_SLUG,
     /** Why this mailbox can't send, or nothing while it can. */
-    sendingProblem: (address: string): string | undefined => { const account = store.get(address); return account ? sendingProblem(account) : undefined; },
+    sendingProblem: (address: string): string | undefined => {
+      const meta = store.listMeta().find((account) => account.address.toLowerCase() === address.toLowerCase());
+      return meta ? sendingProblem(meta as EmailAccount) : undefined;
+    },
 
     /** Connects a mailbox, or says why not. Nothing is saved until a real header has been read back; sending is checked
      * too, and a mailbox that only reads says why it can't send. `reading` hears the incoming server once it took the
@@ -212,25 +316,28 @@ export function createEmailService(deps: EmailServiceDeps) {
       if (!ADDRESS.test(address)) return { ok: false, error: "Enter your whole email address, like you@example.com." };
       if (!password) return { ok: false, error: "Enter the password for this mailbox." };
       for (const host of [request.imapHost, request.smtpHost]) if (host?.trim() && !HOST.test(host.trim())) return { ok: false, error: "A mail server is a name like mail.example.com.", needsServer: true };
-      const existing = store.get(address);
-      if (!existing && store.list().length >= MAX_EMAIL_ACCOUNTS) return { ok: false, error: `You can connect at most ${MAX_EMAIL_ACCOUNTS} mailboxes.` };
+      try {
+        const existing = store.get(address);
+      if (!existing && store.listMeta().length >= MAX_EMAIL_ACCOUNTS) return { ok: false, error: `You can connect at most ${MAX_EMAIL_ACCOUNTS} mailboxes.` };
       const deadline = now() + FIND_MS;
       const imapHost = request.imapHost?.trim().toLowerCase();
+      const incoming = typedIncoming(request);
       const outgoing = typedOutgoing(request);
-      const found: MailCandidates = imapHost && outgoing ? { imap: [], smtp: [] } : await discoverMailServers(address, discover);
-      // A provider with no password sign-in at all never gets one.
-      if (!imapHost && found.provider?.rule === "no-password") return { ok: false, error: passwordHelp(found.provider), signIn: found.provider.hint };
-      if (imapHost) found.imap = onPort(imapHost, request.imapPort, [993, 143]);
+      const found: MailCandidates = incoming && outgoing ? { imap: [], smtp: [] } : await discoverMailServers(address, discover);
+      if (!incoming && found.provider?.rule === "no-password") return { ok: false, error: passwordHelp(found.provider), signIn: found.provider.hint };
+      if (incoming) found.imap = incoming;
       else if (existing) found.imap = [existing.imap, ...found.imap.filter((server) => server.host !== existing.imap.host || server.port !== existing.imap.port)];
       let signedIn: Awaited<ReturnType<typeof signIn>>;
       try { signedIn = await signIn(address, password, request.username?.trim() || undefined, found, deadline); } catch (error) {
         const failed = error instanceof EmailError ? error : new EmailError("server", "The mail server said no.");
-        if (failed.code !== "password") return { ok: false, error: failed.message };
+        if (failed.code !== "password") return { ok: false, needsServer: true, error: failed.message };
         return { ok: false, error: passwordHelp(found.provider), ...(found.provider ? { signIn: found.provider.hint } : {}) };
       }
       if (signedIn instanceof EmailError) {
         if (signedIn.code === "refused") return { ok: false, needsServer: true, error: signedIn.message };
-        return { ok: false, needsServer: true, error: imapHost ? "That mail server did not answer over a secure connection. Check its name and port." : "We couldn't find your mail server. Type its name, which your mail provider's help pages list." };
+        return { ok: false, needsServer: true, error: imapHost
+          ? `${signedIn.message} Check its name and port.`
+          : `We couldn't find your mail server. ${signedIn.message} Type its name, which your mail provider's help pages list.` };
       }
       reading?.(signedIn.imap.host);
       const smtpPassword = request.smtpPassword || password;
@@ -246,13 +353,18 @@ export function createEmailService(deps: EmailServiceDeps) {
       store.put(account);
       const hint = "smtp" in sending ? undefined : found.provider?.hint;
       return { ok: true, account: view(account), inbox: signedIn.inbox, sending: "smtp" in sending ? { ok: true } : { ok: false, problem: sending.problem, ...(hint ? { signIn: hint } : {}) } };
+      } catch (error) {
+        if (locked(error)) return { ok: false, error: VAULT_LOCKED_MESSAGE };
+        throw error;
+      }
     },
 
     /** Checks sending again for a connected mailbox, at the outgoing server typed here or the ones found for it, without
      * signing in to read again. A working server is kept; a failed check leaves one that worked as it was. */
     async checkOutgoing(address: string, fields: EmailOutgoingFields): Promise<EmailOutgoingAnswer> {
       if (deps.refusal) return { ok: false, error: deps.refusal };
-      const account = store.get(address);
+      let account: EmailAccount | null;
+      try { account = store.get(address); } catch (error) { if (locked(error)) return { ok: false, error: VAULT_LOCKED_MESSAGE }; throw error; }
       if (!account) return { ok: false, error: `No mailbox ${address} is connected.` };
       const bad = outgoingHostProblem(fields);
       if (bad) return { ok: false, error: bad };
@@ -281,7 +393,8 @@ export function createEmailService(deps: EmailServiceDeps) {
     /** Sends a short message from a mailbox to itself: sending proven end to end. */
     async sendTest(address: string): Promise<EmailTestAnswer> {
       if (deps.refusal) return { ok: false, error: deps.refusal };
-      const account = store.get(address);
+      let account: EmailAccount | null;
+      try { account = store.get(address); } catch (error) { if (locked(error)) return { ok: false, error: VAULT_LOCKED_MESSAGE }; throw error; }
       if (!account) return { ok: false, error: `No mailbox ${address} is connected.` };
       const problem = sendingProblem(account);
       if (problem) return { ok: false, error: problem };
@@ -295,7 +408,13 @@ export function createEmailService(deps: EmailServiceDeps) {
     },
 
     disconnect(address: string): EmailStatus {
-      store.remove(address);
+      try {
+        store.remove(address);
+        cache.removeRecipient(address);
+      } catch (error) {
+        if (locked(error)) throw new EmailError("refused", VAULT_LOCKED_MESSAGE);
+        throw error;
+      }
       return status();
     },
 
@@ -305,21 +424,179 @@ export function createEmailService(deps: EmailServiceDeps) {
       for (const value of values) {
         const account = parseEmailAccount(value);
         if (!account) continue;
-        if (store.get(account.address) || store.list().length >= MAX_EMAIL_ACCOUNTS) { kept++; continue; }
+        if (store.listMeta().some((one) => one.address.toLowerCase() === account.address.toLowerCase()) || store.listMeta().length >= MAX_EMAIL_ACCOUNTS) { kept++; continue; }
         store.put(account);
         adopted++;
       }
       return { adopted, kept };
     },
-  };
-}
 
-export type EmailService = ReturnType<typeof createEmailService>;
+    // ---- Mail client calls. These are admin/owner app routes, never mounted as agent tools. ----
+
+    async folders(address: string, options: { cachedOnly?: boolean } = {}): Promise<EmailFolderAnswer> {
+      if (options.cachedOnly) return cachedFolders(address) ?? { account: address, folders: [], stale: true };
+      const account = requireAccount(address);
+      try {
+        const folders = await listFolders(account, guard);
+        cache.setFolders(address, folders);
+        return { account: address, folders };
+      } catch (error) {
+        if (error instanceof EmailError && error.code === "network") {
+          const hit = cachedFolders(address);
+          if (hit) return hit;
+        }
+        throw error;
+      }
+    },
+
+    async messages(address: string, input: { mailbox?: string; limit?: number; beforeUid?: number }, options: { cachedOnly?: boolean } = {}): Promise<EmailMessageListAnswer> {
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? 20)), 50);
+      if (options.cachedOnly) return cachedMessages(address, mailbox) ?? { account: address, mailbox, total: 0, messages: [], stale: true };
+      const account = requireAccount(address);
+      try {
+        const page = await listMessages(account, guard, { mailbox, limit, ...(input.beforeUid ? { beforeUid: input.beforeUid } : {}) });
+        if (!input.beforeUid) cache.setHeaders(address, mailbox, page.messages);
+        return { account: address, mailbox, ...page };
+      } catch (error) {
+        if (error instanceof EmailError && error.code === "network") {
+          const hit = cachedMessages(address, mailbox);
+          if (hit) return hit;
+        }
+        throw error;
+      }
+    },
+
+    async search(address: string, input: { mailbox?: string; limit?: number; text?: string; from?: string; to?: string; subject?: string; since?: string; before?: string; unread?: boolean }): Promise<EmailMessageListAnswer & { found: number }> {
+      const account = requireAccount(address);
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? 20)), 50);
+      const result = await searchMessages(account, guard, { ...input, mailbox, limit });
+      return { account: address, mailbox, total: result.found, ...result };
+    },
+
+    async read(address: string, input: { mailbox?: string; uid: number }, options: { cachedOnly?: boolean } = {}): Promise<EmailReadMessageView & { account: string; mailbox: string }> {
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      if (options.cachedOnly) {
+        const hit = cachedBody(address, mailbox, input.uid);
+        if (!hit) throw new EmailError("network", "This message is not saved on this computer yet.");
+        return hit;
+      }
+      const account = requireAccount(address);
+      try {
+        const message = await readMessage(account, guard, { mailbox, uid: input.uid });
+        cache.setBody(address, mailbox, input.uid, {
+          uid: message.uid, from: message.from, to: message.to, subject: message.subject, date: message.date, unread: message.unread,
+          cc: message.cc, replyTo: message.replyTo, ...(message.messageId ? { messageId: message.messageId } : {}),
+          ...(message.inReplyTo ? { inReplyTo: message.inReplyTo } : {}), ...(message.references ? { references: message.references } : {}),
+          text: message.text, truncated: message.truncated,
+          attachments: message.attachments.map(({ index, filename, contentType, size }) => ({ index, filename, contentType, size })),
+        });
+        return { account: address, mailbox, ...message, attachments: message.attachments.map(({ index, filename, contentType, size }) => ({ index, filename, contentType, size })) };
+      } catch (error) {
+        if (error instanceof EmailError && error.code === "network") {
+          const hit = cachedBody(address, mailbox, input.uid);
+          if (hit) return hit;
+        }
+        throw error;
+      }
+    },
+
+    async attachments(address: string, input: { mailbox?: string; uid: number }): Promise<{ account: string; mailbox: string; uid: number; attachments: Array<{ index: number; filename: string; contentType: string; size: number }>; stale?: boolean }> {
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      const account = requireAccount(address);
+      try {
+        return { account: address, mailbox, uid: input.uid, attachments: await listAttachmentParts(account, guard, { mailbox, uid: input.uid }) };
+      } catch (error) {
+        if (error instanceof EmailError && error.code === "network") {
+          const hit = cache.body(address, mailbox, input.uid);
+          if (hit) return { account: address, mailbox, uid: input.uid, attachments: hit.body.attachments, stale: true };
+        }
+        throw error;
+      }
+    },
+
+    async attachment(address: string, input: { mailbox?: string; uid: number; index: number }): Promise<{ filename: string; contentType: string; content: Buffer }> {
+      const account = requireAccount(address);
+      return downloadAttachment(account, guard, { mailbox: input.mailbox?.trim() || "INBOX", uid: input.uid, index: input.index });
+    },
+
+    async setSeen(address: string, input: { mailbox?: string; uids: number[]; seen: boolean }): Promise<{ account: string; mailbox: string; uids: number[]; seen: boolean }> {
+      const account = requireAccount(address);
+      return { account: address, ...await setSeen(account, guard, { mailbox: input.mailbox?.trim() || "INBOX", uids: input.uids, seen: input.seen }) };
+    },
+
+    async move(address: string, input: { mailbox?: string; uids: number[]; to?: string; role?: "trash" | "junk" | "archive" }): Promise<{ account: string; mailbox: string; to: string; moved: number[]; not_found: number[] }> {
+      const account = requireAccount(address);
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      const result = await moveMessages(account, guard, { mailbox, uids: input.uids, ...(input.to ? { to: input.to } : {}), ...(input.role ? { role: input.role } : {}) });
+      return { account: address, mailbox, ...result };
+    },
+
+    async label(address: string, input: { mailbox?: string; uids: number[]; label: string; action?: "add" | "remove" }): Promise<{ account: string; mailbox: string; label: string; action: "add" | "remove"; changed: number; not_found: number[] }> {
+      const account = requireAccount(address);
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      const result = await labelMessages(account, guard, { mailbox, uids: input.uids, label: input.label, action: input.action === "remove" ? "remove" : "add" });
+      return { account: address, mailbox, ...result };
+    },
+
+    async saveDraft(address: string, input: EmailDraftRequest): Promise<{ account: string; mailbox: string; uid?: number; replaced?: number; oldDraftKept?: number }> {
+      const account = requireAccount(address);
+      checkSendBudget(input as unknown as object);
+      const files = storedFiles(input.attachments);
+      const result = await saveDraft(account, guard, {
+        to: input.to, cc: input.cc, bcc: input.bcc, subject: input.subject, text: input.text, ...(input.html ? { html: input.html } : {}),
+        files, ...(input.mailbox ? { mailbox: input.mailbox } : {}), ...(input.replaceUid ? { replaceUid: input.replaceUid } : {}),
+      });
+      return { account: address, ...result };
+    },
+
+    async send(address: string, input: EmailSendRequest, assertActive?: () => void): Promise<{ account: string; messageId: string; accepted: string[]; rejected: string[]; filed: boolean; draftRemoved?: boolean; draftKept?: number }> {
+      const account = requireAccount(address);
+      const problem = sendingProblem(account);
+      if (problem) throw new EmailError("refused", `Sending from ${address} doesn't work: ${problem}`);
+      checkSendBudget(input as unknown as object);
+      const files = storedFiles(input.attachments);
+      const mailbox = input.mailbox?.trim() || "INBOX";
+      let threading: { inReplyTo?: string; references?: string } = {};
+      let to = input.to ?? [];
+      let cc = input.cc;
+      if (input.replyToUid) {
+        const original: ReadMessage = await readMessage(account, guard, { mailbox, uid: input.replyToUid });
+        const ancestors = original.references ?? (original.inReplyTo && /^<[^<>\s]+>$/u.test(original.inReplyTo) ? [original.inReplyTo] : []);
+        const references = [...ancestors, ...(original.messageId ? [original.messageId] : [])];
+        threading = { ...(original.messageId ? { inReplyTo: original.messageId } : {}), ...(references.length ? { references: references.join(" ") } : {}) };
+        if (input.replyAll) {
+          const derived = replyAllRecipients(original, account.address, input.to ?? [], input.cc ?? []);
+          to = derived.to;
+          cc = derived.cc;
+        }
+      }
+      if (input.replyAll && !input.replyToUid) throw new EmailError("refused", "Reply all needs the message uid it answers.");
+      const result = await live.send(account, guard, {
+        to, ...(cc?.length ? { cc } : {}), ...(input.bcc?.length ? { bcc: input.bcc } : {}), subject: input.subject, text: input.text,
+        ...(input.html ? { html: input.html } : {}), files, ...threading,
+      }, assertActive);
+      let draftRemoved: boolean | undefined;
+      let draftKept: number | undefined;
+      if (input.draftUid && input.draftMailbox) {
+        const removed = await removeDraft(account, guard, { mailbox: input.draftMailbox, uid: input.draftUid }).catch(() => false);
+        if (removed) draftRemoved = true; else draftKept = input.draftUid;
+      }
+      return { account: address, ...result, ...(draftRemoved ? { draftRemoved } : {}), ...(draftKept ? { draftKept } : {}) };
+    },
+
+    rulesList: (): EmailRulesAnswer => ({ rules: rules.list() }),
+  };
+  return service;
+}
 
 /** Why a password failed, with what the big providers need instead, in one line. */
 function passwordHelp(provider: MailCandidates["provider"]): string {
-  if (provider?.hint.app === "outlook") return "Microsoft doesn't let mail programs in with a password: sign in with Microsoft instead.";
+  if (provider?.hint.app === "outlook") return "Microsoft needs an app password here (or connect Outlook in Connected apps if password sign-in is turned off), not your normal password.";
   if (provider?.hint.app === "gmail") return "Google needs an app password here (with 2-step verification on), or sign in with Google instead.";
   if (provider) return `${provider.hint.provider} needs an app password here, made in your account's security settings, not your normal password.`;
   return "The mail server did not accept this address and password. Check them and try again.";
 }
+
+export type EmailService = ReturnType<typeof createEmailService>;

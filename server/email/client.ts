@@ -32,6 +32,7 @@ export const MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
 export const MAX_TEXT_CHARS = 40_000;
 export const LIST_MAX = 50;
 export const MOVE_MAX = 50;
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 /** RFC 6154 SPECIAL-USE roles a move may name instead of a folder path. */
 export const MOVE_ROLES = ["trash", "junk", "archive"] as const;
@@ -46,15 +47,27 @@ const isoDate = (value: unknown) => {
   return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null;
 };
 
-function failure(error: unknown): EmailError {
+function failure(error: unknown, server?: EmailServer): EmailError {
   if (error instanceof EmailError) return error;
   const known = error as { authenticationFailed?: boolean; mailboxMissing?: boolean; tlsFailed?: boolean; code?: string; message?: string; responseCode?: number };
   if (known?.authenticationFailed || known?.code === "EAUTH") return new EmailError("password", "The mail server did not accept this address and password.");
   if (known?.mailboxMissing) return new EmailError("not-found", "That mailbox doesn't exist. EMAIL_LIST_MAILBOXES names the ones there are.");
-  if (known?.tlsFailed) return new EmailError("network", "The mail server did not answer over a secure connection.");
   const code = String(known?.code ?? "");
-  if (/^(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|ESOCKET|ETLS|EDNS|ECONNECTION|CERT_|DEPTH_ZERO|SELF_SIGNED|UNABLE_TO|ERR_TLS|ERR_SSL)/u.test(code) || /timeout|certificate|TLS|socket|closed/iu.test(known?.message ?? "")) {
-    return new EmailError("network", "The mail server did not answer over a secure connection.");
+  const message = known?.message ?? "";
+  const host = server?.host ?? "The mail server";
+  if (/CERT|ALTNAME|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|DEPTH_ZERO/u.test(code) || /certificate|altnames/iu.test(message)) {
+    return new EmailError("network", `The certificate of ${host} isn't valid for that name, so the password wasn't sent there.`);
+  }
+  if (/ENOTFOUND|EDNS|ENODATA/u.test(code)) return new EmailError("network", `There is no mail server called ${host}.`);
+  if (known?.tlsFailed) return new EmailError("network", "The mail server did not answer over a secure connection.");
+  if (/^(?:EAI_AGAIN|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|ESOCKET|ETLS|ECONNECTION|ERR_TLS|ERR_SSL)/u.test(code) || /timeout|socket|closed/iu.test(message)) {
+    return new EmailError("network", server ? `${host} didn't answer on port ${server.port}.` : "The mail server did not answer.");
+  }
+  if (/WRONG_VERSION_NUMBER|PACKET_LENGTH_TOO_LONG|RECORD_LAYER|wrong version number/iu.test(`${code} ${message}`)) {
+    return new EmailError("network", server ? `${host}:${server.port} answered with the other TLS setting. Check SSL/TLS or STARTTLS.` : "The mail server answered with the other TLS setting.");
+  }
+  if (known?.code === "EAUTH" && known.responseCode && known.responseCode >= 500 && known.responseCode <= 504) {
+    return new EmailError("server", `${host} doesn't offer a password sign-in for reading.`);
   }
   // A server's own words are outside text: kept out of what a person or bot reads, apart from their shape.
   return new EmailError("server", `The mail server said no${known?.responseCode ? ` (${known.responseCode})` : ""}.`);
@@ -78,7 +91,7 @@ async function imapSession<T>(account: Pick<EmailAccount, "username" | "password
     await client.connect();
     return await run(client);
   } catch (error) {
-    throw failure(error);
+    throw failure(error, account.imap);
   } finally {
     await client.logout().catch(() => client.close());
   }
@@ -87,9 +100,26 @@ async function imapSession<T>(account: Pick<EmailAccount, "username" | "password
 /** A header is a field name and a colon. What a broken reader gets back, such as a lone ")", is not one. */
 export const readsAsHeaders = (raw: string): boolean => /^[!-9;-~]+:/mu.test(raw);
 
-export interface MessageSummary { uid: number; from: string; to: string[]; subject: string; date: string | null; unread: boolean; size?: number }
+export interface MessageSummary { uid: number; from: string; to: string[]; subject: string; date: string | null; unread: boolean; size?: number; messageId?: string; inReplyTo?: string; references?: string[] }
 
-function summary(message: { uid: number; envelope?: { from?: Address[]; to?: Address[]; subject?: string; date?: unknown }; flags?: Set<string>; size?: number; internalDate?: unknown }): MessageSummary {
+/** Reads only the threading headers of a list row. Never the body. */
+function threadHeaders(message: { headers?: Buffer | string }): Pick<MessageSummary, "messageId" | "inReplyTo" | "references"> {
+  const raw = Buffer.isBuffer(message.headers) ? message.headers.toString("utf8") : typeof message.headers === "string" ? message.headers : "";
+  if (!raw) return {};
+  const unfolded = raw.replace(/\r?\n[ \t]+/gu, " ");
+  const field = (name: string) => new RegExp(`^${name}:\\s*(.*)$`, "imu").exec(unfolded)?.[1]?.trim();
+  const messageId = field("Message-ID");
+  const inReplyTo = field("In-Reply-To");
+  const referenceText = field("References");
+  const references = referenceText ? [...referenceText.matchAll(/<[^<>\s]+>/gu)].map((match) => match[0]) : [];
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(inReplyTo ? { inReplyTo } : {}),
+    ...(references.length ? { references } : {}),
+  };
+}
+
+function summary(message: { uid: number; envelope?: { from?: Address[]; to?: Address[]; subject?: string; date?: unknown }; flags?: Set<string>; size?: number; internalDate?: unknown; headers?: Buffer | string }): MessageSummary {
   return {
     uid: message.uid,
     from: names(message.envelope?.from)[0] ?? "",
@@ -98,10 +128,11 @@ function summary(message: { uid: number; envelope?: { from?: Address[]; to?: Add
     date: isoDate(message.envelope?.date) ?? isoDate(message.internalDate),
     unread: !message.flags?.has("\\Seen"),
     ...(message.size ? { size: message.size } : {}),
+    ...threadHeaders(message),
   };
 }
 
-const QUERY = { uid: true, envelope: true, flags: true, size: true, internalDate: true } as const;
+const QUERY = { uid: true, envelope: true, flags: true, size: true, internalDate: true, headers: ["message-id", "in-reply-to", "references"] };
 
 /** What a connection test proves: this mailbox opens, and a real header of its newest message reads back as one. */
 export async function testMailbox(account: Pick<EmailAccount, "username" | "password" | "imap">, guard: EmailGuard): Promise<{ messages: number; newest?: { from: string; subject: string } }> {
@@ -308,7 +339,7 @@ export interface ReadMessage extends MessageSummary {
   references?: string[];
   text: string;
   truncated: boolean;
-  attachments: Array<{ filename: string; contentType: string; size: number; savedTo?: string }>;
+  attachments: Array<{ index: number; filename: string; contentType: string; size: number; savedTo?: string }>;
 }
 
 /** A file name that stays inside the folder, from a name a stranger wrote. */
@@ -370,6 +401,7 @@ export async function readMessage(account: EmailAccount, guard: EmailGuard, inpu
         text: text.slice(0, MAX_TEXT_CHARS),
         truncated: text.length > MAX_TEXT_CHARS,
         attachments: parsed.attachments.map((attachment, index) => ({
+          index,
           filename: attachment.filename ?? `attachment-${index + 1}`,
           contentType: attachment.contentType,
           size: attachment.size,
@@ -547,4 +579,200 @@ export async function saveDraft(account: EmailAccount, guard: EmailGuard, input:
 /** An address literal for the connection, keeping the name for the certificate. */
 export function pinned(host: string, address: string): { host: string; servername?: string } {
   return isIP(host) ? { host } : { host: address, servername: host };
+}
+
+export interface FolderEntry { path: string; name: string; role?: string; selectable: boolean; unread: number; total: number }
+
+/** Every folder with its unread and total count, without opening or downloading messages. */
+export async function listFolders(account: EmailAccount, guard: EmailGuard): Promise<FolderEntry[]> {
+  return imapSession(account, guard, async (client) => {
+    const boxes = (await client.list()).slice(0, 300);
+    const out: FolderEntry[] = [];
+    for (const box of boxes) {
+      const selectable = !box.flags?.has("\\Noselect") && !box.flags?.has("\\NonExistent");
+      let unread = 0, total = 0;
+      if (selectable) {
+        try {
+          const status = await client.status(box.path, { unseen: true, messages: true });
+          const value = (status || {}) as { unseen?: number; messages?: number };
+          unread = typeof value.unseen === "number" ? value.unseen : 0;
+          total = typeof value.messages === "number" ? value.messages : 0;
+        } catch {}
+      }
+      out.push({ path: box.path, name: box.name || box.path, ...(box.specialUse ? { role: box.specialUse.replace(/^\\/u, "").toLowerCase() } : {}), selectable, unread, total });
+    }
+    return out;
+  });
+}
+
+/** Marks messages read or unread. Only the app does this; agent reads never change flags. */
+export async function setSeen(account: EmailAccount, guard: EmailGuard, input: { mailbox: string; uids: number[]; seen: boolean }): Promise<{ mailbox: string; uids: number[]; seen: boolean }> {
+  return imapSession(account, guard, async (client) => {
+    const lock = await client.getMailboxLock(input.mailbox);
+    try {
+      const present: number[] = [];
+      for await (const message of client.fetch(input.uids, { uid: true }, { uid: true })) present.push(message.uid);
+      const found = input.uids.filter((uid) => present.includes(uid));
+      if (found.length) {
+        if (input.seen) await client.messageFlagsAdd(found, ["\\Seen"], { uid: true });
+        else await client.messageFlagsRemove(found, ["\\Seen"], { uid: true });
+      }
+      return { mailbox: input.mailbox, uids: found, seen: input.seen };
+    } finally { lock.release(); }
+  });
+}
+
+export interface AttachmentPart { index: number; part: string; filename: string; contentType: string; size: number }
+
+type StructureNode = {
+  childNodes?: StructureNode[];
+  type?: string;
+  subtype?: string;
+  parameters?: Record<string, string>;
+  disposition?: string;
+  dispositionParameters?: Record<string, string>;
+  part?: string;
+  size?: number;
+};
+
+/** Lists attachments from BODYSTRUCTURE only, without downloading any part of the message. */
+export async function listAttachmentParts(account: EmailAccount, guard: EmailGuard, input: { mailbox: string; uid: number }): Promise<AttachmentPart[]> {
+  return imapSession(account, guard, async (client) => {
+    const lock = await client.getMailboxLock(input.mailbox, { readOnly: true });
+    try {
+      const message = await client.fetchOne(String(input.uid), { uid: true, bodyStructure: true }, { uid: true });
+      if (!message) throw new EmailError("not-found", `No message with uid ${input.uid} in ${input.mailbox}.`);
+      const root = (message as unknown as { bodyStructure?: StructureNode }).bodyStructure;
+      if (!root) return [];
+      const leaves: Array<{ node: StructureNode; part: string }> = [];
+      const walk = (node: StructureNode, prefix: string) => {
+        if (node.childNodes?.length) {
+          node.childNodes.forEach((child, at) => walk(child, prefix ? `${prefix}.${at + 1}` : `${at + 1}`));
+          return;
+        }
+        leaves.push({ node, part: node.part ?? (prefix || "1") });
+      };
+      walk(root, "");
+      const out: AttachmentPart[] = [];
+      for (const { node, part } of leaves) {
+        const type = (node.type ?? "text").toLowerCase();
+        const subtype = (node.subtype ?? "plain").toLowerCase();
+        const params: Record<string, string> = { ...node.parameters, ...node.dispositionParameters };
+        const key = Object.keys(params).find((name) => /^(?:file)?name$/iu.test(name));
+        const rawName = key ? params[key] : undefined;
+        const disposition = (node.disposition ?? "").toLowerCase();
+        const bodyText = type === "text" && (subtype === "plain" || subtype === "html") && !rawName && disposition !== "attachment";
+        if (bodyText) continue;
+        const fallback = subtype === "octet-stream" || !subtype ? `attachment-${out.length + 1}` : `${subtype}-${out.length + 1}`;
+        out.push({ index: out.length, part, filename: safeAttachmentName(rawName, out.length) || fallback, contentType: type === "text" && !subtype ? "text/plain" : `${type}/${subtype}`, size: Math.max(0, Number(node.size) || 0) });
+      }
+      return out;
+    } finally { lock.release(); }
+  });
+}
+
+/** Downloads one attachment part by its BODYSTRUCTURE index; at most 25 MB. */
+export async function downloadAttachment(account: EmailAccount, guard: EmailGuard, input: { mailbox: string; uid: number; index: number }): Promise<{ filename: string; contentType: string; content: Buffer }> {
+  const parts = await listAttachmentParts(account, guard, { mailbox: input.mailbox, uid: input.uid });
+  const part = parts[input.index];
+  if (!part) throw new EmailError("not-found", `This message has no attachment ${input.index + 1}.`);
+  if (part.size > MAX_ATTACHMENT_BYTES) throw new EmailError("too-big", `This attachment is ${Math.round(part.size / 1024 ** 2)} MB, too big to download here.`);
+  const content = await imapSession(account, guard, async (client) => {
+    const lock = await client.getMailboxLock(input.mailbox, { readOnly: true });
+    try {
+      const download = await client.download(String(input.uid), part.part, { uid: true, maxBytes: MAX_ATTACHMENT_BYTES + 1 });
+      if (!download.content) throw new EmailError("not-found", `Attachment ${input.index + 1} could not be read.`);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of download.content) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        total += bytes.length;
+        if (total > MAX_ATTACHMENT_BYTES) throw new EmailError("too-big", "This attachment is larger than 25 MB, too big to download here.");
+        chunks.push(bytes);
+      }
+      return Buffer.concat(chunks);
+    } finally { lock.release(); }
+  });
+  return { filename: part.filename, contentType: part.contentType, content };
+}
+
+export interface LabelInput { mailbox: string; uids: number[]; label: string; action: "add" | "remove" }
+
+/** Gmail-style labels work through the server's own label folders. Any server without X-GM-EXT-1 is refused: no IMAP
+ * keywords are faked as labels. Adding copies into the label folder; removing deletes only the copy in that folder. */
+export async function labelMessages(account: EmailAccount, guard: EmailGuard, input: LabelInput): Promise<{ label: string; action: "add" | "remove"; changed: number; not_found: number[] }> {
+  return imapSession(account, guard, async (client) => {
+    if (!client.capabilities.has("X-GM-EXT-1")) {
+      throw new EmailError("refused", "This mail server does not support labels. Use folders to file mail instead.");
+    }
+    const folders = await client.list();
+    const target = folders.find((box) => box.path === input.label);
+    if (!target) throw new EmailError("not-found", `No label folder "${input.label}" in ${account.address}. Create the label in your mail app first, then use its name from EMAIL_LIST_MAILBOXES.`);
+    if (input.action === "add") {
+      const lock = await client.getMailboxLock(input.mailbox);
+      try {
+        const present = new Set<number>();
+        for await (const message of client.fetch(input.uids, { uid: true }, { uid: true })) present.add(message.uid);
+        const found = input.uids.filter((uid) => present.has(uid));
+        const result = found.length ? await client.messageCopy(found, target.path, { uid: true }) : false;
+        if (found.length && !result) throw new EmailError("server", "The mail server did not copy the messages to the label folder.");
+        return { label: target.path, action: "add", changed: found.length, not_found: input.uids.filter((uid) => !present.has(uid)) };
+      } finally { lock.release(); }
+    }
+    if (!foldedCapability(client, "UIDPLUS")) throw new EmailError("refused", "The mail server cannot remove a label safely because it does not offer UIDPLUS.");
+    const ids = new Map<number, string>();
+    for (const uid of input.uids) {
+      const message = await client.fetchOne(String(uid), { uid: true, headers: ["message-id"] }, { uid: true });
+      const id = message ? threadHeaders(message as { headers?: Buffer | string }).messageId : undefined;
+      if (id) ids.set(uid, id);
+    }
+    let changed = 0;
+    if (ids.size) {
+      const lock = await client.getMailboxLock(target.path);
+      try {
+        for (const id of new Set(ids.values())) {
+          const found = (await client.search({ header: { "message-id": id } }, { uid: true })) || [];
+          if (!found.length) continue;
+          const removed = await client.messageDelete(found, { uid: true });
+          if (removed) changed += found.length;
+        }
+      } finally { lock.release(); }
+    }
+    return { label: target.path, action: "remove", changed, not_found: input.uids.filter((uid) => !ids.has(uid)) };
+  });
+}
+
+const bareAddress = (value: string) => (/<([^<>\s]+@[^<>\s]+)>/u.exec(value)?.[1] ?? value).trim().toLowerCase();
+const addressList = (values: readonly string[] | undefined) => (values ?? []).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
+const uniqueAddresses = (values: readonly string[], exclude: ReadonlySet<string> = new Set()) => {
+  const seen = new Set(exclude);
+  return values.filter((value) => {
+    const key = bareAddress(value);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
+/** Recipients for Reply all: the sender (or Reply-To) and other original To recipients, and original Cc, without this
+ * mailbox's own address and without duplicates. Given recipients are kept first. */
+export function replyAllRecipients(original: Pick<ReadMessage, "from" | "to" | "cc" | "replyTo">, ownAddress: string, givenTo: readonly string[] = [], givenCc: readonly string[] = []): { to: string[]; cc: string[] } {
+  const own = new Set([ownAddress.trim().toLowerCase()]);
+  const primary = original.replyTo.length ? original.replyTo : original.from ? [original.from] : [];
+  const to = uniqueAddresses([...addressList(givenTo), ...addressList(primary), ...addressList(original.from ? [original.from] : []), ...addressList(original.to)], own);
+  const cc = uniqueAddresses([...addressList(givenCc), ...addressList(original.cc)], new Set([...own, ...to.map(bareAddress)]));
+  return { to, cc };
+}
+
+/** Removes one draft after its message was sent; refuses to remove anything not flagged as a draft. */
+export async function removeDraft(account: EmailAccount, guard: EmailGuard, input: { mailbox: string; uid: number }): Promise<boolean> {
+  return imapSession(account, guard, async (client) => {
+    const lock = await client.getMailboxLock(input.mailbox);
+    try {
+      const draft = await client.fetchOne(String(input.uid), { uid: true, flags: true }, { uid: true });
+      if (!draft) return false;
+      if (!draft.flags?.has("\\Draft")) return false;
+      return Boolean(await client.messageDelete(String(input.uid), { uid: true }).catch(() => false));
+    } finally { lock.release(); }
+  });
 }

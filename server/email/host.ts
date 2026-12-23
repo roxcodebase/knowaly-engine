@@ -13,7 +13,9 @@ import { conversationLanguage, serverLine } from "../server-lines.ts";
 import { boxUploadsDir } from "../bot-box/plan.ts";
 import { harnessMcpTokenEnv } from "../harness-mcp-token.ts";
 import { AGENTS_NODE_FLAG, SPAWNED_PROXIES } from "../proxy-paths.ts";
-import { EmailError, LASTING_SENDING_FAULTS, LIST_MAX, listMailboxes, MAX_FILE_ATTACHMENT_BYTES, listMessages, moveMessages, readMessage, saveDraft, searchMessages, sendMessage, SendingError, type FileAttachment } from "./client.ts";
+import { VAULT_LOCKED_MESSAGE } from "../../shared/vault.ts";
+import { VaultLockedError } from "../vault-store.ts";
+import { EmailError, LASTING_SENDING_FAULTS, LIST_MAX, listAttachmentParts, listMailboxes, labelMessages, MAX_FILE_ATTACHMENT_BYTES, listMessages, moveMessages, readMessage, replyAllRecipients, saveDraft, searchMessages, sendMessage, SendingError, type FileAttachment, type ReadMessage } from "./client.ts";
 import { EMAIL_CANT_SEND_PROMPT, EMAIL_CANT_SEND_TEXT, EMAIL_INSTRUCTIONS, EMAIL_NOT_CONNECTED_TEXT, EMAIL_NOT_SENT_TEXT, EMAIL_PROMPT, EMAIL_TO_CONNECT_PROMPT } from "./instructions.ts";
 import { sendingProblem, type EmailService } from "./service.ts";
 import type { EmailAccount } from "./store.ts";
@@ -26,6 +28,9 @@ export interface EmailBot {
   id: string;
   name: string;
   color?: string;
+  avatarUrl?: string;
+  notifications?: boolean;
+  outbound?: { policy?: string };
   composio?: boolean;
   connectorTools?: Record<string, ConnectorToolGrant>;
   connectorScopes?: ConnectorScopes;
@@ -42,8 +47,12 @@ export interface EmailHostDeps {
   appAllowed?(): boolean;
   /** Calls back on what the store changes. */
   onChange?(listener: (change: { type: string; threadId?: string; botId?: string }) => void): unknown;
+  /** Decides whether an agent send needs the approval card. None means no card (test hosts only); the server always sets it. */
+  sendRule?: (bot: EmailBot, recipients: readonly string[]) => "outbound" | "recipients" | null;
+  /** The Module 1 approval card for an agent send. */
+  approveSend?: (input: { botId: string; threadId: string; summary: string; active: () => boolean }) => Promise<{ ok: true; approved: boolean } | { ok: false; text: string }>;
   /** Test seams. */
-  run?: Partial<{ listMailboxes: typeof listMailboxes; listMessages: typeof listMessages; searchMessages: typeof searchMessages; readMessage: typeof readMessage; sendMessage: typeof sendMessage; saveDraft: typeof saveDraft; moveMessages: typeof moveMessages }>;
+  run?: Partial<{ listMailboxes: typeof listMailboxes; listMessages: typeof listMessages; searchMessages: typeof searchMessages; readMessage: typeof readMessage; sendMessage: typeof sendMessage; saveDraft: typeof saveDraft; moveMessages: typeof moveMessages; listAttachments: typeof listAttachmentParts; labelMessages: typeof labelMessages }>;
 }
 
 /** Reads one of the calling bot's own files for an attachment, by attach_file's rule (server/bot-attachment.ts readBotFile). */
@@ -84,17 +93,46 @@ export function createEmailHost(deps: EmailHostDeps) {
       for (const bot of bots) gone(join(root, bot, change.threadId));
     }
   });
-  const run = { listMailboxes, listMessages, readMessage, searchMessages, sendMessage, saveDraft, moveMessages, ...deps.run };
+  const run = { listMailboxes, listMessages, readMessage, searchMessages, sendMessage, saveDraft, moveMessages, listAttachments: listAttachmentParts, labelMessages, ...deps.run };
   const allowedHere = () => deps.appAllowed?.() ?? true;
   const shown = (bot: EmailBot) => emailAllowedFor(bot) && !serverTurnedOff(bot.toolsOff, "email");
   const mounts = (bot: EmailBot) => allowedHere() && service.mounted() && shown(bot);
 
   function account(address: unknown): EmailAccount | EmailToolResult {
-    const accounts = service.store.list();
+    let accounts: readonly EmailAccount[];
+    try { accounts = service.store.list(); }
+    catch (error) {
+      if (error instanceof VaultLockedError) return emailError(VAULT_LOCKED_MESSAGE);
+      return emailError(error instanceof Error ? error.message : "The mailbox could not be opened.");
+    }
     if (!accounts.length) return emailError(EMAIL_NOT_CONNECTED_TEXT);
-    if (typeof address === "string" && address) return service.store.get(address) ?? emailError(`No mailbox ${address} is connected. Connected: ${accounts.map((one) => one.address).join(", ")}.`);
+    if (typeof address === "string" && address) return accounts.find((one) => one.address.toLowerCase() === address.toLowerCase()) ?? emailError(`No mailbox ${address} is connected. Connected: ${accounts.map((one) => one.address).join(", ")}.`);
     if (accounts.length > 1) return emailError(`Say which mailbox with account: ${accounts.map((one) => one.address).join(", ")}.`);
     return accounts[0]!;
+  }
+
+  /** A send goes straight out only under the Worker's existing sending rule or an allowlisted recipient; otherwise the
+   * person answers the Module 1 approval card. Full access alone is never a sending rule here. */
+  async function approveSend(input: { mailbox: EmailAccount; to: readonly string[]; cc?: readonly string[]; bcc?: readonly string[]; subject: string; attachments: readonly string[]; capability: { botId: string; threadId: string }; assertActive: () => void }): Promise<void> {
+    if (!deps.sendRule || !deps.approveSend) return;
+    const bot = deps.bot(input.capability.botId);
+    if (!bot) throw new EmailError("refused", "This bot no longer exists.");
+    const recipients = [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])];
+    const rule = deps.sendRule(bot, recipients);
+    if (rule) {
+      appendDecision(deps.dataDir, { threadId: input.capability.threadId, botId: bot.id, botName: bot.name, tool: "EMAIL_SEND_MESSAGE", decision: "auto-approved", source: "outbound", rule });
+      return;
+    }
+    const lines = [
+      `From: ${input.mailbox.address}`,
+      `To: ${input.to.join(", ")}`,
+      ...(input.cc?.length ? [`Cc: ${input.cc.join(", ")}`] : []),
+      ...(input.bcc?.length ? [`Bcc: ${input.bcc.join(", ")}`] : []),
+      `Subject: ${input.subject || "(no subject)"}`,
+      ...(input.attachments.length ? [`Attachments: ${input.attachments.join(", ")}`] : []),
+    ];
+    const answer = await deps.approveSend({ botId: bot.id, threadId: input.capability.threadId, summary: lines.join("\n"), active: () => { input.assertActive(); return true; } });
+    if (!answer.ok) throw new EmailError("refused", answer.text);
   }
 
   async function files(paths: unknown, openFile: EmailFileReader | undefined): Promise<{ files?: FileAttachment[] }> {
@@ -124,16 +162,29 @@ export function createEmailHost(deps: EmailHostDeps) {
       case "EMAIL_LIST_MESSAGES": return { result: emailText({ account: from, mailbox: box, ...await run.listMessages(mailbox, guard, { mailbox: box, limit, ...(args.before_uid ? { beforeUid: args.before_uid } : {}) }) }) };
       case "EMAIL_SEARCH_MESSAGES": return { result: emailText({ account: from, mailbox: box, ...await run.searchMessages(mailbox, guard, { mailbox: box, limit, ...pick(args, ["text", "from", "to", "subject", "since", "before", "unread"]) }) }) };
       case "EMAIL_READ_MESSAGE": return { result: emailText({ account: from, mailbox: box, ...await run.readMessage(mailbox, guard, { mailbox: box, uid: args.uid, ...(args.save_attachments === true ? { saveTo: boxUploadsDir(deps.dataDir, capability.botId, capability.threadId) } : {}) }) }) };
+      case "EMAIL_LIST_ATTACHMENTS": return { result: emailText({ account: from, mailbox: box, uid: args.uid, attachments: await run.listAttachments(mailbox, guard, { mailbox: box, uid: args.uid }) }) };
       case "EMAIL_SEND_MESSAGE": {
         let threading = {};
+        let to: string[] = args.to;
+        let cc: string[] | undefined = args.cc;
         if (args.reply_to_uid) {
           const original = await run.readMessage(mailbox, guard, { mailbox: box, uid: args.reply_to_uid });
           // RFC 5322 section 3.6.4: keep the parent's ancestors, then append its own ID.
           const ancestors = original.references ?? (original.inReplyTo && /^<[^<>\s]+>$/u.test(original.inReplyTo) ? [original.inReplyTo] : []);
           const references = [...ancestors, ...(original.messageId ? [original.messageId] : [])];
           threading = { ...(original.messageId ? { inReplyTo: original.messageId } : {}), ...(references.length ? { references: references.join(" ") } : {}) };
+          if (args.reply_all === true) {
+            const derived = replyAllRecipients(original as ReadMessage, mailbox.address, args.to, args.cc ?? []);
+            to = derived.to;
+            cc = derived.cc.length ? derived.cc : undefined;
+          }
         }
-        return { result: emailText({ account: from, ...await run.sendMessage(mailbox, guard, { to: args.to, subject: args.subject, text: args.text, ...pick(args, ["cc", "bcc", "html", "inline_images"]), ...await files(args.attachments, openFile), ...threading }, assertActive) }) };
+        const loaded = await files(args.attachments, openFile);
+        await approveSend({
+          mailbox, to, ...(cc !== undefined ? { cc } : {}), ...(args.bcc !== undefined ? { bcc: args.bcc } : {}), subject: args.subject,
+          attachments: (loaded.files ?? []).map((file) => file.filename), capability, assertActive,
+        });
+        return { result: emailText({ account: from, ...await run.sendMessage(mailbox, guard, { to, subject: args.subject, text: args.text, ...pick(args, ["bcc", "html", "inline_images"]), ...(cc !== undefined ? { cc } : {}), ...loaded, ...threading }, assertActive) }) };
       }
       case "EMAIL_MOVE_MESSAGES": {
         const moved = await run.moveMessages(mailbox, guard, { mailbox: box, uids: args.uids, ...(args.to ? { to: args.to } : {}), ...(args.role ? { role: args.role } : {}) });
@@ -142,6 +193,8 @@ export function createEmailHost(deps: EmailHostDeps) {
           ...(moved.moved.length ? { activity: serverLine(conversationLanguage(capability.threadId), "server.email.moved", { address: from, count: moved.moved.length, mailbox: moved.to }) } : {}),
         };
       }
+      case "EMAIL_LABEL_MESSAGES":
+        return { result: emailText({ account: from, mailbox: box, ...await run.labelMessages(mailbox, guard, { mailbox: box, uids: args.uids, label: args.label, action: args.action === "remove" ? "remove" : "add" }) }) };
       case "EMAIL_SAVE_DRAFT":
         return { result: emailText({ account: from, ...await run.saveDraft(mailbox, guard, { subject: args.subject, text: args.text, ...pick(args, ["to", "cc", "bcc", "html", "inline_images", "mailbox"]), ...await files(args.attachments, openFile), ...(args.replace_uid ? { replaceUid: args.replace_uid } : {}) }) }) };
     }

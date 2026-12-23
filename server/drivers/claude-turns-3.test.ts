@@ -42,8 +42,11 @@ describe("ClaudeDriver turns (fake CLI)", () => {
 
     await fx.instance.adapter.sendTurn({ threadId: "t-email", text: "hi", cwd: fx.scratch, integrations: { email: stdio("email") } }).then(({ turnId }) => fx.recorder.until((e) => e.type === "turn.completed" && e.turnId === turnId));
     const allowedOf = () => { const argv = (JSON.parse(readFileSync(dump, "utf8")) as { argv: string[] }).argv; return argv[argv.indexOf("--allowedTools") + 1]!.split(","); };
-    expect(allowedOf(), "reading mail needs no card").toEqual(expect.arrayContaining(["mcp__email__EMAIL_LIST_MESSAGES", "mcp__email__EMAIL_SEARCH_MESSAGES", "mcp__email__EMAIL_READ_MESSAGE", "mcp__email__EMAIL_LIST_MAILBOXES"]));
-    expect(allowedOf().filter((name) => name.includes("SEND") || name === "mcp__email"), "a send asks as any tool of a person's own server does").toEqual([]);
+    expect(allowedOf(), "reading and drafting mail need no card").toEqual(expect.arrayContaining(["mcp__email__EMAIL_LIST_MESSAGES", "mcp__email__EMAIL_SEARCH_MESSAGES", "mcp__email__EMAIL_READ_MESSAGE", "mcp__email__EMAIL_LIST_MAILBOXES", "mcp__email__EMAIL_LIST_ATTACHMENTS", "mcp__email__EMAIL_SAVE_DRAFT"]));
+    expect(allowedOf(), "the email host itself shows the approval card for a send").toContain("mcp__email__EMAIL_SEND_MESSAGE");
+    expect(allowedOf(), "a move still asks").not.toContain("mcp__email__EMAIL_MOVE_MESSAGES");
+    expect(allowedOf(), "a label still asks").not.toContain("mcp__email__EMAIL_LABEL_MESSAGES");
+    expect(allowedOf().filter((name) => name === "mcp__email"), "only named tools are pre-allowed").toEqual([]);
 
     const browsing = await mounted("t-tool-search", true);
     expect(browsing.toolSearch).toBe("true");

@@ -50,9 +50,10 @@ export function baseDomain(host: string): string {
 const KNOWN: ReadonlyArray<{ domain?: RegExp; host?: RegExp; imap: string; smtp: string; smtps?: true; provider?: PasswordRule }> = [
   { domain: /^(?:gmail|googlemail)\.com$/u, host: /\.google(?:mail)?\.com$/u, imap: "imap.gmail.com", smtp: "smtp.gmail.com",
     provider: { rule: "app-password", hint: { provider: "Google", app: "gmail", appPasswordUrl: "https://myaccount.google.com/apppasswords" } } },
-  // Exchange Online has no password sign-in for reading, and turns it off for sending (by default from December 2026).
+  // Exchange Online accepts an app password where the account still allows password sign-in; the server's refusal is
+  // shown as it comes, with Connected apps offered instead.
   { domain: /^(?:outlook|hotmail|live|msn)\.[a-z.]+$/u, host: /\.protection\.outlook\.com$/u, imap: "outlook.office365.com", smtp: "smtp.office365.com",
-    provider: { rule: "no-password", hint: { provider: "Microsoft", app: "outlook" } } },
+    provider: { rule: "app-password", hint: { provider: "Microsoft", app: "outlook", appPasswordUrl: "https://account.microsoft.com/security" } } },
   { domain: /^(?:icloud|me|mac)\.com$/u, imap: "imap.mail.me.com", smtp: "smtp.mail.me.com",
     provider: { rule: "app-password", hint: { provider: "Apple", appPasswordUrl: "https://account.apple.com/account/manage" } } },
   { domain: /^yahoo\.[a-z.]+$/u, host: /\.yahoodns\.net$/u, imap: "imap.mail.yahoo.com", smtp: "smtp.mail.yahoo.com",
@@ -102,6 +103,28 @@ export function parseAutoconfig(xml: string, domain: string): MailCandidates {
   return out;
 }
 
+/** The servers in an Outlook-style Autodiscover XML answer, TLS only. `SSL` off means STARTTLS on the usual port, never
+ * plain text. A host or port that is not one is dropped, like the autoconfig reader. */
+export function parseAutodiscover(xml: string, domain: string): MailCandidates {
+  const out: MailCandidates = { imap: [], smtp: [] };
+  const tag = (block: string, name: string) => new RegExp(`<${name}>\\s*([^<]*?)\\s*</${name}>`, "iu").exec(block)?.[1]?.trim() ?? "";
+  for (const [, block] of xml.matchAll(/<Protocol\b[^>]*>([\s\S]*?)<\/Protocol>/giu)) {
+    const type = tag(block!, "Type").toUpperCase();
+    if (type !== "IMAP" && type !== "SMTP") continue;
+    const host = tag(block!, "Server").toLowerCase().replaceAll("%EMAILDOMAIN%", domain);
+    const port = Number(tag(block!, "Port"));
+    const ssl = tag(block!, "SSL").toLowerCase();
+    if (!validHost(host) || !Number.isInteger(port) || port < 1 || port > 65_535 || (ssl !== "on" && ssl !== "off" && ssl !== "true" && ssl !== "false")) continue;
+    // An SSL=off entry is accepted only on the STARTTLS ports; any other port is not guessed in the clear.
+    const secure = ssl === "on" || ssl === "true";
+    if (!secure && port !== IMAP_STARTTLS && port !== SUBMISSION) continue;
+    const server = { host, port, secure };
+    const list = type === "IMAP" ? out.imap : out.smtp;
+    if (!list.some((seen) => seen.host === server.host && seen.port === server.port)) list.push(server);
+  }
+  return out;
+}
+
 export const liveDiscoverDeps = (allowed: (url: URL) => Promise<boolean>): DiscoverDeps => ({
   async fetchText(address) {
     const url = new URL(address);
@@ -141,23 +164,28 @@ export async function discoverMailServers(address: string, deps: DiscoverDeps): 
   const list = (name: string) => autoconfig(`https://autoconfig.thunderbird.net/v1.1/${encodeURIComponent(name)}`);
   const alias = async (label: string) => (await deps.cname(`${label}.${domain}`).catch(() => [])).map(bare).filter(validHost);
   const mxHosts = deps.mx(domain).then((hosts) => hosts.map(bare).filter(validHost));
-  const [own, wellKnown, listed, mx, imaps, submission, imapAlias, smtpAlias, mailAlias, mxNames] = await Promise.all([
+  const autodiscover = async (url: string) => {
+    const xml = await deps.fetchText(url);
+    return xml ? parseAutodiscover(xml, domain) : { imap: [], smtp: [] };
+  };
+  const [own, wellKnown, listed, autoOne, autoTwo, mx, imaps, submission, imapAlias, smtpAlias, mailAlias, mxNames] = await Promise.all([
     autoconfig(`https://autoconfig.${domain}/mail/config-v1.1.xml`),
     autoconfig(`https://${domain}/.well-known/autoconfig/mail/config-v1.1.xml`),
     list(domain),
+    autodiscover(`https://autodiscover.${domain}/autodiscover/autodiscover.xml`),
+    autodiscover(`https://${domain}/autodiscover/autodiscover.xml`),
     mxHosts,
     deps.srv(`_imaps._tcp.${domain}`),
     deps.srv(`_submission._tcp.${domain}`),
     alias("imap"), alias("smtp"), alias("mail"),
     mxHosts.then(async (hosts) => (await Promise.all(hosts.slice(0, 2).map((host) => deps.reverse(host).catch(() => [])))).flat().map(bare).filter(validHost)),
   ]);
-  add(own); add(wellKnown);
+  add(own); add(wellKnown); add(listed); add(autoOne); add(autoTwo);
   const aliases = [...imapAlias, ...smtpAlias, ...mailAlias];
   const behind = [...mx, ...aliases, ...mxNames];
   const known = KNOWN.filter((entry) => entry.domain?.test(domain) || behind.some((host) => entry.host?.test(host)));
   for (const entry of known) add({ imap: imapOn(entry.imap), smtp: smtpOn(entry.smtp, entry.smtps) });
   out.provider = known.find((entry) => entry.provider)?.provider;
-  add(listed);
   // The domain's own aliases name the provider's servers, whose certificates are for those names.
   add({ imap: [...imapAlias, ...mailAlias].flatMap(imapOn), smtp: [...smtpAlias, ...mailAlias].flatMap((host) => smtpOn(host)) });
   const providers = [...new Set([...mx, ...aliases].flatMap((host) => [parent(host), baseDomain(host)]))].filter((base) => base !== domain && validHost(base)).slice(0, 4);

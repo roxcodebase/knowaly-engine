@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { baseDomain, discoverMailServers, parseAutoconfig, smtpBeside, type DiscoverDeps } from "./discover.ts";
+import { baseDomain, discoverMailServers, parseAutoconfig, parseAutodiscover, smtpBeside, type DiscoverDeps } from "./discover.ts";
 
 const AUTOCONFIG = `<?xml version="1.0"?><clientConfig version="1.1"><emailProvider id="x">
   <incomingServer type="pop3"><hostname>pop.example.com</hostname><port>995</port><socketType>SSL</socketType></incomingServer>
@@ -83,9 +83,29 @@ describe("where a mailbox's servers are", () => {
     expect(smtpBeside("imap.com").map((server) => server.host), "never a bare top-level name").not.toContain("smtp.com");
   });
 
-  it("Gmail and Outlook come with what they need instead of a password", async () => {
+  it("Gmail and Outlook ask for an app password", async () => {
     expect((await discoverMailServers("me@gmail.com", deps())).provider).toEqual({ rule: "app-password", hint: { provider: "Google", app: "gmail", appPasswordUrl: "https://myaccount.google.com/apppasswords" } });
-    expect((await discoverMailServers("me@company.example", deps({ mx: async () => ["company-example.mail.protection.outlook.com."] }))).provider).toMatchObject({ rule: "no-password", hint: { app: "outlook" } });
+    expect((await discoverMailServers("me@company.example", deps({ mx: async () => ["company-example.mail.protection.outlook.com."] }))).provider).toMatchObject({ rule: "app-password", hint: { provider: "Microsoft", app: "outlook" } });
+  });
+
+  it("reads an Autodiscover XML answer with TLS only, never a plain-text port", () => {
+    const xml = `<?xml version="1.0"?><Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006"><Response><Account><Protocol>
+      <Type>IMAP</Type><Server>imap.shop.example</Server><Port>993</Port><SSL>on</SSL></Protocol>
+      <Protocol><Type>SMTP</Type><Server>smtp.shop.example</Server><Port>587</Port><SSL>off</SSL></Protocol>
+      <Protocol><Type>SMTP</Type><Server>plain.shop.example</Server><Port>25</Port><SSL>off</SSL></Protocol>
+    </Account></Response></Autodiscover>`;
+    expect(parseAutodiscover(xml, "shop.example")).toEqual({
+      imap: [{ host: "imap.shop.example", port: 993, secure: true }],
+      smtp: [{ host: "smtp.shop.example", port: 587, secure: false }],
+    });
+  });
+
+  it("asks the domain's Autodiscover address after autoconfig", async () => {
+    const xml = `<Autodiscover><Response><Account><Protocol><Type>IMAP</Type><Server>post.shop.example</Server><Port>993</Port><SSL>on</SSL></Protocol></Account></Response></Autodiscover>`;
+    const asking = deps({ pages: { "https://autodiscover.shop.example/autodiscover/autodiscover.xml": xml } });
+    const found = await discoverMailServers("me@shop.example", asking);
+    expect(found.imap[0]).toEqual({ host: "post.shop.example", port: 993, secure: true });
+    expect(asking.asked).toContain("https://autodiscover.shop.example/autodiscover/autodiscover.xml");
   });
 
   it("asks Thunderbird's list about the provider behind an MX record it doesn't know", async () => {

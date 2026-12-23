@@ -6,4 +6,12 @@ attachments (EMAIL_SEND_MESSAGE and EMAIL_SAVE_DRAFT) is a list of at most 10 fi
 
 EMAIL_SAVE_DRAFT appends the message flagged \Draft and \Seen to the mailbox's Drafts folder: the one the server marks \Drafts (RFC 6154), else one named Drafts or INBOX.Drafts, else the mailbox named with mailbox. It needs no outgoing server and sends nothing; to is optional and Bcc is kept. replace_uid updates a draft: the old message must carry \Draft, the new one is saved first, then the old one removed.
 
+EMAIL_LIST_ATTACHMENTS reads one message's attachment list from its MIME structure only (filename, type, size) and downloads no body or attachment bytes.
+
+EMAIL_LABEL_MESSAGES copies messages into a Gmail-style label folder (`action: "add"`) or removes that copy (`action: "remove"`) using Message-ID and UIDPLUS. It refuses servers without `X-GM-EXT-1`; it never fakes labels with IMAP keywords or flags.
+
+EMAIL_SEND_MESSAGE asks the person on the Module 1 `Send this email?` approval card unless the Worker has the “Sending on your behalf” rule or its recipient/domain allowlist matches every recipient (To, Cc and Bcc). Full access alone does not bypass the card. The card summary has recipient, subject, attachment count and account, never the message body or password. The allowlist is edited under Worker About → Permissions and stored in `email-rules.json`.
+
+The Mail page keeps each mailbox password only in the existing Vault (`Work email` secrets); `email.json.enc` stores no password. An existing v1 `email.json.enc` with a password migrates to the Vault on first use without losing its connection, and the old file is rewritten without the password. The read cache is one encrypted `email-cache.enc` (same `email-key`) capped at about 8 MB, 40,000 body characters, 30 bodies, 150 headers per folder and 5 folders per account. Offline drafts stay in local storage and sync to IMAP Drafts only when online; they never send themselves.
+
 Offline acceptance: run vitest on server/email/. Tests use synthetic PNG bytes and fake SMTP/IMAP dependencies, including the native host-to-client path. Keep OMB_EMAIL_REAL_TEST unset unless a dedicated local test mail server was explicitly prepared.

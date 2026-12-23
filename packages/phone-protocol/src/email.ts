@@ -8,8 +8,10 @@ export const EMAIL_MCP_SERVER = "email";
 /** What a bot passes as request_credential's credential_id for the mailbox card. */
 export const EMAIL_CREDENTIAL = "email";
 
-export const EMAIL_READ_TOOL_NAMES = ["EMAIL_LIST_MAILBOXES", "EMAIL_LIST_MESSAGES", "EMAIL_SEARCH_MESSAGES", "EMAIL_READ_MESSAGE"] as const;
-export const EMAIL_TOOL_NAMES = [...EMAIL_READ_TOOL_NAMES, "EMAIL_SEND_MESSAGE", "EMAIL_SAVE_DRAFT", "EMAIL_MOVE_MESSAGES"] as const;
+export const EMAIL_READ_TOOL_NAMES = ["EMAIL_LIST_MAILBOXES", "EMAIL_LIST_MESSAGES", "EMAIL_SEARCH_MESSAGES", "EMAIL_READ_MESSAGE", "EMAIL_LIST_ATTACHMENTS"] as const;
+export const EMAIL_TOOL_NAMES = [...EMAIL_READ_TOOL_NAMES, "EMAIL_SEND_MESSAGE", "EMAIL_SAVE_DRAFT", "EMAIL_MOVE_MESSAGES", "EMAIL_LABEL_MESSAGES"] as const;
+/** Tools the harness pre-allows. A send is still gated by its own card in the email host; a draft and reads ask nothing. */
+export const EMAIL_PREALLOWED_TOOL_NAMES = [...EMAIL_READ_TOOL_NAMES, "EMAIL_SEND_MESSAGE", "EMAIL_SAVE_DRAFT"] as const;
 export type EmailToolName = (typeof EMAIL_TOOL_NAMES)[number];
 
 /** How a mail server speaks TLS: from the first byte, or upgraded with STARTTLS. Never in the clear. */
@@ -29,6 +31,7 @@ export interface EmailOutgoingFields {
 export interface EmailServerFields extends EmailOutgoingFields {
   imapHost?: string;
   imapPort?: number;
+  imapSecurity?: EmailSecurity;
   username?: string;
 }
 
@@ -83,6 +86,8 @@ export interface EmailStatus {
   accounts: EmailAccountView[];
   /** Why it is unavailable here. */
   reason?: string;
+  /** True when the mailbox passwords cannot be read until the Vault is unlocked. */
+  vaultLocked?: true;
 }
 
 /** What POST /api/email/accounts answers: read a real header, or why not. `needsServer`: nothing was found, so the person
@@ -90,3 +95,105 @@ export interface EmailStatus {
 export type EmailConnectAnswer =
   | { ok: true; account: EmailAccountView; inbox: { messages: number; newest?: { from: string; subject: string } }; sending: { ok: boolean; problem?: string; signIn?: EmailSignInHint } }
   | { ok: false; error: string; needsServer?: true; signIn?: EmailSignInHint };
+
+/** One folder in the mail client. */
+export interface EmailFolderView {
+  path: string;
+  name: string;
+  role?: string;
+  selectable: boolean;
+  unread: number;
+  total: number;
+}
+
+export interface EmailFolderAnswer {
+  account: string;
+  folders: EmailFolderView[];
+  /** Set when these are saved folders shown while the mail server cannot be reached. */
+  stale?: boolean;
+  cachedAt?: string;
+}
+
+export interface EmailMessageSummaryView {
+  uid: number;
+  from: string;
+  to: string[];
+  subject: string;
+  date: string | null;
+  unread: boolean;
+  size?: number;
+  messageId?: string;
+  inReplyTo?: string;
+  references?: string[];
+}
+
+export interface EmailMessageListAnswer {
+  account: string;
+  mailbox: string;
+  total: number;
+  messages: EmailMessageSummaryView[];
+  stale?: boolean;
+  cachedAt?: string;
+}
+
+export interface EmailAttachmentView {
+  index: number;
+  filename: string;
+  contentType: string;
+  size: number;
+}
+
+export interface EmailReadMessageView extends EmailMessageSummaryView {
+  cc: string[];
+  replyTo: string[];
+  text: string;
+  truncated: boolean;
+  attachments: EmailAttachmentView[];
+  stale?: boolean;
+  cachedAt?: string;
+}
+
+/** One Worker's allowed email recipients: full addresses or @domain patterns. */
+export interface EmailSendRuleView {
+  botId: string;
+  recipients: string[];
+  updatedAt: number;
+}
+
+export interface EmailRulesAnswer {
+  rules: EmailSendRuleView[];
+}
+
+/** A file already stored by the engine, attached to an app draft or send. */
+export interface EmailStoredFile {
+  path: string;
+  name: string;
+  mime?: string;
+}
+
+export interface EmailDraftRequest {
+  mailbox?: string;
+  replaceUid?: number;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  text: string;
+  html?: string;
+  attachments?: EmailStoredFile[];
+}
+
+export interface EmailSendRequest {
+  mailbox?: string;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  text: string;
+  html?: string;
+  attachments?: EmailStoredFile[];
+  replyToUid?: number;
+  replyAll?: boolean;
+  draftMailbox?: string;
+  draftUid?: number;
+}
