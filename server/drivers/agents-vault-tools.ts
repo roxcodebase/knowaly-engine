@@ -16,7 +16,7 @@ export const VAULT_TOOL_DEFINITIONS = [
   {
     name: "vault_use",
     description:
-      "Use one named Vault item: login signs in; card fills the card form in your own browser without submitting (first use asks the person); contact fills contact fields; type types one field into the focused field. Values stay hidden; never type a crypto seed or private key into a web page.",
+      "Use one named Vault item: login signs in; card fills the card form in your own browser without submitting (first use asks the person); contact fills contact fields; type types one field into the focused browser or desktop field (card and crypto desktop uses ask every time; screen reads pause for 60s after). Values stay hidden; never type a crypto seed or private key into a web page.",
     inputSchema: {
       type: "object",
       properties: {

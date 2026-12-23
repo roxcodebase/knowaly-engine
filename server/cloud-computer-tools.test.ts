@@ -121,7 +121,22 @@ describe("cloud computer tools", () => {
     expect(calls[0].body.command).toContain("exec env -i");
     expect(calls[0].body.command).toContain(expected);
     expect(calls[0].body.command).not.toContain("synthetic-box-key");
-    if (name === "type_text") expect(calls[0].body.command).not.toContain("$(echo unsafe)");
+    if (name === "type_text") {
+      expect(calls[0].body.command).not.toContain("$(echo unsafe)");
+      expect(calls[0].body.command).toContain("; typed=$?; sleep 0.1; printf");
+      expect(calls[0].body.command).toContain("xclip -selection clipboard; exit $typed");
+      expect(calls[0].body.command.split("xclip -selection clipboard").length - 1).toBe(2);
+    }
+  });
+
+  it("refuses a held screen read before the control gate or the Boat", async () => {
+    const call = tools.cloudComputerRpc({ method: "tools/call", params: { name: "screenshot", arguments: {} } }, {
+      cfg, boxId: () => "bx_23456789", signal: new AbortController().signal,
+      gate: async () => { throw new Error("gate must not be reached"); }, assertActive: () => { throw new Error("active check must not be reached"); },
+      screenRefusal: () => "held screen read",
+    });
+    expect(await call).toEqual({ isError: true, content: [{ type: "text", text: "held screen read" }] });
+    expect(calls).toHaveLength(0);
   });
 
   it("returns native-size screenshots as MCP images", async () => {

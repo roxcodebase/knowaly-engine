@@ -11,6 +11,8 @@ import type { BotRecord } from "../store.ts";
 import { TEAM_READER, VaultLockedError, type VaultReader } from "../vault-store.ts";
 import type { VaultItems } from "../vault-items.ts";
 import { fillVaultFields, typeFocusedVaultValue, type VaultFillOutcome } from "../vault-fill.ts";
+import { totpCode } from "../totp.ts";
+import { VAULT_DESKTOP_TYPED, VAULT_DESKTOP_TYPE_FAILED } from "../vault-desktop.ts";
 
 type Spec = { command: string; env: Record<string, string> };
 type Turn = { botId: string; threadId: string; generation: string };
@@ -30,10 +32,15 @@ export interface VaultToolTurnDeps {
   stepContext(bot: BotRecord, turn: Turn): StepContext;
   remember(value: string, kind: "password" | "code"): void;
   fillLogin(bot: BotRecord, turn: Turn, username: unknown, submit: unknown, email?: unknown, name?: unknown): Promise<Answer>;
+  desktopType?(bot: BotRecord, turn: Turn, value: string): Promise<Answer>;
   askApproval?(bot: BotRecord, turn: Turn, input: { title: string; detail: string }): Promise<boolean>;
 }
 
 const onlyInBrowser = "Vault fills saved cards and contact details only in your own browser, the one your browser tools drive, where it can check the page is https. Call request_sign_in on a screen instead.";
+const desktopCardFormRefusal = "Vault did not fill the card form on the desktop: it cannot reliably match a card's fields to the labels or order of a desktop app, so it will not guess and risk putting the card number in the wrong box. Click the right field and use vault_use action type for one field at a time, or call request_sign_in for the person to fill it.";
+const desktopContactFormRefusal = "Vault did not fill the contact form on the desktop: it cannot reliably match a contact's fields to the labels or order of a desktop app, so it will not guess and risk putting a detail in the wrong box. Click the right field and use vault_use action type for one field at a time, or call request_sign_in for the person to fill it.";
+const desktopUnavailable = "Vault cannot type on this desktop right now because no computer is available for this turn. Choose a computer or the browser, then try again.";
+const isDesktopPlace = (place: Surface | null): boolean => place === "local" || place === "vm" || place === "cloud";
 
 function answer(outcome: Answer): Answer { return { ok: outcome.ok, text: outcome.text }; }
 
@@ -98,7 +105,13 @@ export function createVaultToolsTurn(deps: VaultToolTurnDeps) {
   ): Promise<Answer> {
     const threadId = turn.threadId;
     const place = deps.place(bot, threadId);
-    if (place !== "browser") return { ok: false, text: onlyInBrowser };
+    if (place !== "browser") {
+      if (isDesktopPlace(place)) {
+        if (kind === "card") return { ok: false, text: desktopCardFormRefusal };
+        if (kind === "contact") return { ok: false, text: desktopContactFormRefusal };
+      }
+      return { ok: false, text: onlyInBrowser };
+    }
     const current = deps.current(bot, threadId);
     if (current.browser === false || current.computer === "off" || !deps.builtInBrowserOn()) {
       return { ok: false, text: "The built-in browser is off for you here, so Vault has nothing to fill." };
@@ -134,6 +147,30 @@ export function createVaultToolsTurn(deps: VaultToolTurnDeps) {
       const reason = error instanceof Error ? error.message : String(error);
       return { ok: false, text: `Could not fill from the Vault: ${redactSecretsInText(reason, bot.id)}` };
     }
+  }
+
+  async function desktopTypeForTurn(
+    bot: BotRecord, turn: Turn, item: VaultItemSummary, value: string,
+    options: { secretKind: "password" | "code"; needsApproval: boolean },
+  ): Promise<Answer> {
+    if (!deps.desktopType) return { ok: false, text: desktopUnavailable };
+    if (options.needsApproval) {
+      if (!deps.askApproval) {
+        return { ok: false, text: `Using the ${item.type === "card" ? "card" : "crypto"} item ${JSON.stringify(item.name)} on a desktop app needs the person's approval every time, but approval is not available here.` };
+      }
+      // Desktop card and crypto uses ask every time, even after a browser approval was cached.
+      const approved = await deps.askApproval(bot, turn, {
+        title: item.type === "card" ? `Use card “${item.name}”?` : `Use crypto item “${item.name}”?`,
+        detail: `The caller asked to type a field into the focused field of a desktop app. The server cannot prove which app has focus, so every desktop use of this item needs approval. ${item.type === "card" ? "The card contains no numbers, addresses or codes." : "The crypto item contains no secrets, seed phrase or private key."}`,
+      });
+      if (!approved) return { ok: false, text: "The person did not approve this use. Nothing was typed." };
+    }
+    deps.remember(value, options.secretKind);
+    const outcome = await deps.desktopType(bot, turn, value);
+    const leaked = value.length >= 4 && outcome.text.includes(value);
+    if (!outcome.ok) return { ok: false, text: leaked ? VAULT_DESKTOP_TYPE_FAILED : outcome.text };
+    deps.items.store.touchItem(item.id);
+    return { ok: true, text: leaked ? VAULT_DESKTOP_TYPED : outcome.text };
   }
 
   async function loginForTurn(bot: BotRecord, turn: Turn, rawName: unknown, rawUsername: unknown, rawSubmit: unknown, rawEmail?: unknown): Promise<Answer> {
@@ -201,18 +238,27 @@ export function createVaultToolsTurn(deps: VaultToolTurnDeps) {
       }
       const field = typeof args.field === "string" ? args.field.trim() : "";
       if (!field) return { ok: false, text: "vault_use with action type needs field: the name of the field to type." };
-      if (item.type === "login") return { ok: false, text: "Use vault_fill_login for a Login item. Vault never types a saved password or 2FA key as a single field." };
-      if (item.type === "crypto" && (field === "secret" || field.startsWith("extra:"))) {
+      const place = deps.place(bot, turn.threadId);
+      const desktop = isDesktopPlace(place);
+      if (item.type === "login" && !desktop) return { ok: false, text: "Use vault_fill_login for a Login item. Vault never types a saved password or 2FA key as a single field." };
+      if (item.type === "crypto" && !desktop && (field === "secret" || field.startsWith("extra:"))) {
         return { ok: false, text: "Vault never types a crypto secret or seed phrase into a web page. Use the wallet app through the computer tool with approval." };
       }
       let value: string | undefined;
-      if (field.startsWith("extra:")) {
+      let secretKind: "password" | "code" = "password";
+      if (desktop && item.type === "login" && field === "totp") {
+        const login = deps.items.store.get(item.id);
+        if (login?.totp) { value = totpCode(login.totp); secretKind = "code"; }
+      } else if (field.startsWith("extra:")) {
         const label = field.slice(6).toLowerCase();
         value = values.extra.find((one) => one.label.toLowerCase() === label)?.value;
       } else {
         value = values.fields[field];
       }
       if (!value) return { ok: false, text: `That item has no filled field named ${JSON.stringify(field)}.` };
+      if (desktop) {
+        return desktopTypeForTurn(bot, turn, item, value, { secretKind, needsApproval: item.type === "card" || item.type === "crypto" });
+      }
       return browserFill(bot, turn, item, "type", { [field]: value }, { approval: item.type === "card" || (item.type === "crypto" && field === "address") });
     } catch (error) {
       if (error instanceof VaultLockedError) return { ok: false, text: VAULT_LOCKED_MESSAGE };

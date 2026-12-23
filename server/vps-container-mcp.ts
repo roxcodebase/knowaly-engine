@@ -1,4 +1,5 @@
 // Stdio bridge to the Cua MCP server in a VPS container; auth is the user's SSH config and agent, and nothing is stored here.
+import { localComputerCallQuery } from "./local-computer-guidance.ts";
 import { runMcpBridge } from "./mcp-bridge.ts";
 import { vpsContainerMcpArgs, vpsDockerArgs } from "./vps-computer.ts";
 import { DATA_DIR } from "./config.ts";
@@ -34,5 +35,5 @@ runMcpBridge({
   consoleChild: true,
   // Probe the transport, not the driver: a busy desktop mid-tool-call must never look dead.
   liveness: { command: "docker", args: vpsDockerArgs(sshAlias, ["version", "--format", "{{.Server.Version}}"]) },
-  ...(controlUrl && controlToken ? { gate: { url: controlUrl, token: controlToken } } : {}),
+  ...(controlUrl && controlToken ? { gate: { url: controlUrl, token: controlToken, describe: localComputerCallQuery } } : {}),
 });

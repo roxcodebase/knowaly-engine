@@ -1,5 +1,6 @@
 // A stdio bridge into Cua Driver's MCP server in the Local VM.
 import { cuaExecArgs } from "./container-computer.ts";
+import { localComputerCallQuery } from "./local-computer-guidance.ts";
 import { runMcpBridge } from "./mcp-bridge.ts";
 import { bridgeJournal } from "./saved-steps/journal-tap.ts";
 
@@ -45,6 +46,6 @@ runMcpBridge({
   rewriteResponse: textInputResultLine,
   consoleChild: true,
   // No liveness watchdog: the runtime CLI talks to a local daemon and fails fast on its own.
-  ...(controlUrl && controlToken ? { gate: { url: controlUrl, token: controlToken } } : {}),
+  ...(controlUrl && controlToken ? { gate: { url: controlUrl, token: controlToken, describe: localComputerCallQuery } } : {}),
   ...(journal ? { journal } : {}),
 });

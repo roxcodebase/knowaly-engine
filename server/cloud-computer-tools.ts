@@ -140,7 +140,7 @@ export async function runCloudComputerTool(
     case "click": command = `${mouse} click --repeat ${a.count ?? 1} --delay 100 ${buttons[String(a.button ?? "left")]}`; break;
     case "move": command = mouse; break;
     case "drag": command = `${mouse} mousedown 1 mousemove --sync ${a.to_x} ${a.to_y} mouseup 1`; break;
-    case "type_text": command = `printf %s ${quote(Buffer.from(String(a.text)).toString("base64"))} | base64 -d | xclip -selection clipboard && xdotool key --clearmodifiers ctrl+v`; break;
+    case "type_text": command = `printf %s ${quote(Buffer.from(String(a.text)).toString("base64"))} | base64 -d | xclip -selection clipboard && xdotool key --clearmodifiers ctrl+v; typed=$?; sleep 0.1; printf '' | xclip -selection clipboard; exit $typed`; break;
     case "key_press": command = `xdotool key --clearmodifiers ${quote(String(a.key))}`; break;
     case "scroll": command = `${mouse} click --repeat ${a.amount ?? 3} --delay 80 ${scrollButtons[String(a.direction)]}`; break;
     case "open_url": command = `nohup xdg-open ${quote(String(a.url))} >/dev/null 2>&1 </dev/null &`; break;
@@ -203,6 +203,8 @@ export async function cloudComputerRpc(
     disk?: { began(cfg: AppConfig, boxId: string): void; ended(cfg: AppConfig, boxId: string): void; after(cfg: AppConfig, boxId: string, texts: readonly string[], failed: boolean): Promise<string | null> };
     /** Whether the computer answered this call: a call refused before it was sent, or one that got no answer, did not. */
     settled?(answered: boolean): void;
+    /** A server-side hold that refuses a screen read before the gate or the computer, or null. */
+    screenRefusal?(name: unknown): string | null;
   },
 ): Promise<{ tools: typeof CLOUD_COMPUTER_TOOLS } | CloudComputerResult> {
   const started = Date.now();
@@ -217,6 +219,8 @@ export async function cloudComputerRpc(
   const deadline = started + (deps.budgetMs ?? cloudComputerCallBudgetMs(params.name));
   const problem = cloudComputerCallProblem(params.name, args);
   if (problem) return { isError: true, content: [{ type: "text", text: problem }] };
+  const screenHeld = deps.screenRefusal?.(params.name);
+  if (screenHeld) return { isError: true, content: [{ type: "text", text: screenHeld }] };
   const control = await deps.gate();
   // A refusal acts on no Boat, so it answers even when the turn has ended meanwhile.
   if (control.held) return { isError: true, content: [{ type: "text", text: controlRefusal(control) }] };

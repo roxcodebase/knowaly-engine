@@ -68,7 +68,7 @@ export function localComputerCallQuery(frame: unknown): Record<string, string> {
   const name = (frame as { params?: { name?: unknown } } | null)?.params?.name;
   if (typeof name === "string" && HOST_FILE_TOOL_NAMES.has(name)) return { files: "1" };
   const { app, site } = describeComputerCall(frame);
-  return { ...(app ? { app } : {}), ...(site ? { site } : {}) };
+  return { ...(typeof name === "string" ? { tool: name } : {}), ...(app ? { app } : {}), ...(site ? { site } : {}) };
 }
 
 /** The calls this computer's driver gets in a form of its own. Only on Windows: there foreground text is typed one
