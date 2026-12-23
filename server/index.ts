@@ -115,7 +115,7 @@ import { boatCreateRecoverySnapshot } from "./boat-create-idempotency.ts";
 import { boatDeletionSnapshot } from "./boat-delete-journal.ts";
 import { liveDecisionRefusal } from "../shared/live-approval.ts"; import type { PersonWaitKind } from "../shared/person-wait.ts";
 import { vpsLeftBehindNotice, vpsNotChosenReason } from "./cloud-backend.ts";
-import * as composio from "./composio.ts"; import { createConnectorListingRoutes } from "./routes/connectors-listing.ts"; import { createConnectorRoutes } from "./routes/connectors.ts"; import { createRoutineRoutes } from "./routes/routines.ts"; import { createBotSoulHistoryRoutes } from "./routes/bot-soul-history.ts"; import { createComposioUserRoutes } from "./routes/composio-users.ts"; import { createComposioSignIn } from "./composio-sign-in.ts"; import { choosePersonalOrganization as choosePersonalComposioOrganization, personalOrganizations as personalComposioOrganizations, rediscoverUser as rediscoverComposioUser, sharedProject as sharedComposioProject, switchUser as switchComposioUser, usersState as composioUsersState } from "./composio-users.ts"; import { createGhTools } from "./github/gh-cli.ts"; import { createGithubSignIn } from "./github/sign-in.ts"; import { provideGithubSignIn } from "./github/token.ts"; import { createGitCredentialRoutes } from "./github/git-credential.ts"; import { gitAudience } from "./github/git-access.ts"; import { createGithubSignInRoutes, githubAudience } from "./routes/github-sign-in.ts"; import { createGithubSignInCards } from "./host/github-sign-in-cards.ts"; import { provideGithubSignInCards } from "./github/sign-in-card.ts";
+import * as composio from "./composio.ts"; import { createConnectorListingRoutes } from "./routes/connectors-listing.ts"; import { createConnectorRoutes } from "./routes/connectors.ts"; import { createRoutineRoutes } from "./routes/routines.ts"; import { createWorkflowRoutes, createWorkflowInternalRoutes } from "./workflows/index.ts"; import { WorkflowManager } from "./workflows/runner.ts"; import { createWorkflowMailTool } from "./workflow-mail-host.ts"; import { createBotSoulHistoryRoutes } from "./routes/bot-soul-history.ts"; import { createComposioUserRoutes } from "./routes/composio-users.ts"; import { createComposioSignIn } from "./composio-sign-in.ts"; import { choosePersonalOrganization as choosePersonalComposioOrganization, personalOrganizations as personalComposioOrganizations, rediscoverUser as rediscoverComposioUser, sharedProject as sharedComposioProject, switchUser as switchComposioUser, usersState as composioUsersState } from "./composio-users.ts"; import { createGhTools } from "./github/gh-cli.ts"; import { createGithubSignIn } from "./github/sign-in.ts"; import { provideGithubSignIn } from "./github/token.ts"; import { createGitCredentialRoutes } from "./github/git-credential.ts"; import { gitAudience } from "./github/git-access.ts"; import { createGithubSignInRoutes, githubAudience } from "./routes/github-sign-in.ts"; import { createGithubSignInCards } from "./host/github-sign-in-cards.ts"; import { provideGithubSignInCards } from "./github/sign-in-card.ts";
 import { appSandboxRule, connectorCallFromFrame, connectorRefusalText, connectorScopeRefusalText, connectorUnrecognizedText, evaluateConnectorTools } from "./connector-verdict.ts";
 import { signInCardText } from "./connector-card-text.ts";
 import { BOT_HELD_CODE, BOT_PAUSED_CODE } from "../shared/bot-limit.ts"; import { createBotHolds } from "./host/bot-holds.ts"; import { createBotHoldRoutes } from "./routes/bot-holds.ts"; import { createCliLogin } from "./routes/cli-login.ts"; import { createExtensionLogin } from "./routes/extension-login.ts"; import { extensionOrigins } from "../shared/mausbot-protocol.ts"; import { createStarterAwake } from "./host/starter-awake.ts"; import { useCloudTurnCap } from "./host/cloud-turn-cap.ts"; import { heldKind } from "./perf/turn-record.ts"; import { createStarterCaps } from "./host/starter-caps.ts"; import { createStarterRoutineWake, workInFlight, type StarterRoutineWake } from "./host/starter-routine-wake.ts"; import { createStarterAwakeRoutes } from "./routes/starter-awake.ts"; import { chiefOfStaffPrompt, chiefOfStaffSystemPrompt } from "./chief-of-staff.ts"; import { coordinateMessageMax, coordinateTooLong, reportBackTooLong } from "./too-long.ts"; import { chiefAbsentFrom, createChiefRooms } from "./host/chief-rooms.ts"; import { chiefLevel, readTeamRolesWith } from "./chief-level.ts"; import { defaultBotRefusal, ensureDefaultBot } from "./default-bot.ts";
@@ -5571,7 +5571,7 @@ const activityNotice = (threadId: string, text: string) => { store.appendMessage
   lentTerminal: () => sharedComputers.known(CLOUD_HOME_LENDER).some((lent) => lent.lent && lent.scopes.terminal), noComputer: (botId, threadId) => { const bot = store.bot(botId), place = bot && turnSurfacePlan(bot, undefined, threadId).computer; return Boolean(bot) && place !== "cloud" && !(place === undefined && bot!.cloudBackend === "vps") && !inheritedTeamComputer(bot!); },
   engine: (selection) => { const instance = registry.get(selection.instanceId); return instance ? { model: cloudEngine(instance, selection.model).name, shell: supportsWorkspaceFiles(instance.driverKind) } : undefined; }, bot: (botId) => store.bot(botId) ?? undefined, routines: (botId) => routines?.listRoutines().filter((routine) => routine.botId === botId) ?? [] });
 const placeMoves = createPlaceMoves({ home: CLOUD_PERSONAL ? "my-cloud" : CLOUD_HOME ? "team-cloud" : null, folder: (botId, threadId) => messageFileRootsForThread(botId, threadId)[0], vps: (botId) => store.bot(botId)?.cloudBackend === "vps", language: threadLanguage, notice: activityNotice });
-let routines: RoutineManager | null = null;
+let routines: RoutineManager | null = null; let workflows: WorkflowManager | null = null;
 const automationReports = createAutomationReports({ store, routines: () => routines, busy: threadBusy, wrote: markTaskContextExternallyUpdated, brief: (run, turnId) => proactive.runSettled(run, turnId), threadLanguage, notes: { has: (id) => refusedLending.notes.has(id) || noTerminal.notes.has(id), take: (id, language) => [refusedLending.notes.take(id, language), noTerminal.notes.take(id, language)].filter(Boolean).join("\n\n") || null },
   notify: (kind, bot, threadId, detail, run) => notify(buildNotification(kind, bot, threadId, detail, { avatarUrl: bot.avatarUrl, routine: isScheduledRun(run) }), { routine: true }) });
 const proactive = createProactive({ store, cfg, composio, registry, dataDir: DATA_DIR, ideas: (botId) => memoryUpkeep.ideas(botId), ...firstHourHooks.proactive, team: Boolean(HOSTED_WORKSPACE || CLOUD_TEAM), frozen: moveFreeze.frozen, routines: () => routines, routineModel: (routine) => routineRunModel(routine, { ...routineModelChecks, threadModel: turnSelection, givesWay: modelGivesWay, continued: (r) => { const thread = previousEventThread(routines?.listRuns() ?? [], { id: "", routineId: r.id, botId: r.botId }); return thread && store.taskByThread(r.botId, thread) ? thread : null; } }), mainThread: botMainThread, threadBusy, notify, helpers: { decider, extractor }, cloud: Boolean(CLOUD_HOME || HOSTED_WORKSPACE || CLOUD_TEAM),
@@ -6338,7 +6338,7 @@ bus.subscribe((event: RuntimeEvent) => {
     const publicEvent = event.type === "request.opened" ? { ...event, command: undefined, commandLine: undefined, reads: undefined } : publicReplyEvent(event, groupSpeakers.get(event.threadId)?.botId, eventBotId);
     broadcast({ kind: "runtime", event: publicEvent });
   }
-  if (event.type === "turn.completed") { const note = runComputers.turnEnded(event.threadId, event.ok); if (note) store.appendMessage(event.threadId, { role: "bot", kind: "activity", tool: { name: `recovery: ${note}`, ok: true } }); } const routineRun = privateImageEvent ? null : (routines?.handleRuntimeEvent(withHeldReason(event)) ?? null);
+  if (event.type === "turn.completed") { const note = runComputers.turnEnded(event.threadId, event.ok); if (note) store.appendMessage(event.threadId, { role: "bot", kind: "activity", tool: { name: `recovery: ${note}`, ok: true } }); } const routineRun = privateImageEvent ? null : (routines?.handleRuntimeEvent(withHeldReason(event)) ?? null); if (!privateImageEvent) workflows?.handleRuntimeEvent(event);
   const replayed = savedSteps.dispatch.answering(event); const turnEngine = runningTurnEngines.get(event.threadId)?.instanceId; limitClock.noteRuntimeEvent(replayed || runsOnOwnSubscription(turnEngine) ? undefined : turnEngine, event);
   const ownerBot = store.botByThread(event.threadId); // A quick route's model is the one this turn ran on, so its holds and its working turns are that model's.
   const bot = ownerBot ? botForThread(ownerBot.id, event.threadId) ?? undefined : undefined; if (bot && !replayed) limitTakeover.noteRuntimeEvent(bot.id, runsOnOwnSubscription(turnEngine ?? bot.modelSelection.instanceId) ? undefined : { ...bot.modelSelection, model: quickFallback.routedModel(event.threadId) ?? bot.modelSelection.model }, event);
@@ -8774,6 +8774,36 @@ routines = new RoutineManager({
     const detail = `${redactSecretsInText(run.routineName)}: ${alert?.detail ?? `target busy${minutes != null ? ` for ${minutes} minutes` : ""}`}`;
     notify(buildNotification("routine-deferred", routineSourceOwner(run)?.bot ?? bot, routineSourceThread(run) ?? bot.threadId, detail));
   },
+});
+workflows = new WorkflowManager({
+  dataDir: DATA_DIR,
+  worker: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; },
+  createThread: (workerId, title) => store.createTask(workerId, title, false)?.threadId ?? null,
+  startTurn: async ({ botId, threadId, prompt, runId }) => { await startTurn(botId, prompt, { threadId, automationSource: "manual", automationRunId: runId }); },
+  interruptTurn: async (botId, threadId) => {
+    const bot = botForThread(botId, threadId);
+    cancelDirectTurnDispatch(botId, threadId);
+    revokeInternalCapabilitiesForThread(threadId);
+    stopParkedCards(threadId);
+    coordinator.stopAwaitingDirect(threadId);
+    try { await runningTurnInstance(bot, threadId)?.adapter.interruptTurn(threadId); } finally { closeOpenApprovals(threadId); }
+  },
+  workerReply: (threadId) => {
+    const path = store.activePath(threadId);
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      const message = path[i]!;
+      if (message.role === "bot" && message.kind === "text") return message.text ?? "";
+    }
+    return "";
+  },
+  mailTool: createWorkflowMailTool({ service: emailService, dataDir: DATA_DIR, bot: (id) => store.bot(id), appAllowed: () => managedPolicy.appAllowed("email") }),
+  mailApproval: (workerId, recipients) => {
+    const bot = store.bot(workerId);
+    if (!bot) return "recipients";
+    if (bot.outbound?.policy === "allow") return null;
+    return emailService.rules.allows(bot.id, recipients) ? null : "recipients";
+  },
+  log: (line) => console.warn(line),
 });
 /** What start does with the routines once they are made, done again when routines.json could not be read at start and can be now. A Cloud home starts afresh instead (`restartsToReload`): who owns its routines is settled only at start. */ function routinesReadable() { phones.adoptRoutines(); routineHolds?.attach(routines!); tellTurnedBackOn(store, routines!.takeTurnedBackOn()); routines!.clearFrozenResultsThreads(); broadcast({ kind: "config", ...configStatus() }); }
 phones.adoptRoutines(); routineHolds?.attach(routines); tellTurnedBackOn(store, routines.takeTurnedBackOn());
@@ -12399,6 +12429,7 @@ ROUTES.push(createLiveRoutes({
     return liveSettingsFor(cfg);
   },
 }));
+ROUTES.push(createWorkflowRoutes({ workflows: () => workflows! }));
 ROUTES.push(
   createRoutineRoutes({
     routines: () => routines!,
@@ -13202,7 +13233,8 @@ const handleRequest = async (req: IncomingMessage, res: ServerResponse) => {
         return json(res, 200, { rooms: rooms.slice(0, 50), unpostable: unpostable.slice(0, 50) });
       }
       const triggerContext = { from: internalSender, threadId: internalCapability.threadId, ownsThread: (botId: string, threadId: string) => Boolean(connectorThread(botId, threadId)), guestDriven: cloudGuestDriven(internalCapability.threadId), outsideDriven: () => eventTurn(internalCapability.threadId), canCommit: () => internalCapabilityIsActive(internalCapability), routineShown: (routine: Routine) => teamRoutines.inTurn(routine, internalCapability.threadId) };
-      if (await dispatchRoutes([appTriggers.internalRoutes(triggerContext), skillBurgerRuns.routesFor(internalCapability, req.headers.authorization)], { req, res, url, path, method, auth, json, readBody })) return;
+      const flowInternalRoutes = createWorkflowInternalRoutes({ workflows: () => workflows, openAskCard: (botId, threadId, turnId, args) => askCardBridge.open(botId, threadId, turnId, args) });
+      if (await dispatchRoutes([appTriggers.internalRoutes(triggerContext), skillBurgerRuns.routesFor(internalCapability, req.headers.authorization), (routeCtx) => flowInternalRoutes({ method: routeCtx.method, path: routeCtx.path, res: routeCtx.res, json: routeCtx.json, botId: internalSender.id, threadId: internalCapability.threadId, turnId: internalCapability.generation, readBody: readInternalBody, requireActive: requireActiveInternalCapability })], { req, res, url, path, method, auth, json, readBody })) return;
       if (method === "POST" && path === "/api/internal/trigger-requests") {
         const from = internalSender;
         const fromThreadId = internalCapability.threadId;

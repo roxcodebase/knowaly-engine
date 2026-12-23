@@ -1,7 +1,7 @@
 {
   "default": {
-    "bytes": 66795,
-    "sha256": "0475dc6c820604b1b968693e66e89aec342209475867a195ff4346aad3f296b8",
+    "bytes": 68115,
+    "sha256": "0073b6cabdfed33fe31b36d2c107b8c4aeb990bb2ec2a29bb55f22774268f5a3",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -18,6 +18,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -69,8 +75,8 @@
     ]
   },
   "voice": {
-    "bytes": 68023,
-    "sha256": "e317f25848cf9aaa1405ebf81f0a0be19c9dea2820ecfb4e9f64af25f968c368",
+    "bytes": 69343,
+    "sha256": "7ecea9262fa68f62cb2cf4fc89182ee4311a8495d3ef48106d65929c234cf6f0",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -87,6 +93,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -140,8 +152,8 @@
     ]
   },
   "shared": {
-    "bytes": 69060,
-    "sha256": "c2c66e526807b1bf2e03c304bdbc9f03d3dd255273507eeca2dec701b2905a19",
+    "bytes": 70380,
+    "sha256": "f879cdb935e946142646d7e7ee3bfb6241d711baf4d3e7ae317d15e8d38166eb",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -160,6 +172,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -211,8 +229,8 @@
     ]
   },
   "shared+voice": {
-    "bytes": 70288,
-    "sha256": "18d644459742ef799ce7f55596c31298f5023a5bc2e49183562cd2fd11fbb788",
+    "bytes": 71608,
+    "sha256": "fc30aca64b6ce183ee76ca753de70528dfdc579db1a32c8c7a5be0da458ef2fa",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -231,6 +249,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -284,8 +308,8 @@
     ]
   },
   "skills": {
-    "bytes": 71422,
-    "sha256": "8e7b38e1c87cda5d92addbef2b62ae75c63fa3b5e2d17b84b76e107e37508071",
+    "bytes": 72742,
+    "sha256": "92107274bd20238642a0152407c8d0a280b1a64a73e5e451b2cd36ff40333a1e",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -302,6 +326,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -355,8 +385,8 @@
     ]
   },
   "skills+voice": {
-    "bytes": 72650,
-    "sha256": "60a3a88159d6449da68c4e65842fa2081a87ca37991342579d3da3c85c7bcf8f",
+    "bytes": 73970,
+    "sha256": "7838f9e82b2628239d2bf5b2903e4f72af53654c3c60574a3e137e0ae03158e1",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -373,6 +403,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -428,8 +464,8 @@
     ]
   },
   "skills+shared": {
-    "bytes": 73687,
-    "sha256": "3357f4a229c929f9b82058c85b608852678d9af234f6083afd906251231fd281",
+    "bytes": 75007,
+    "sha256": "bced90b33e901d708dc398f763e118c571f86400eeb726d9f55529ad1a544bc2",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -448,6 +484,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -501,8 +543,8 @@
     ]
   },
   "skills+shared+voice": {
-    "bytes": 74915,
-    "sha256": "12447dfbbf283e485ada46ba6e8708e5b5085ebc59de1c26a58f8db356237e4c",
+    "bytes": 76235,
+    "sha256": "d688b1d9e82c96f1cf597d19efbd5f8542cf9ae26cbe2531d0d09cc3e912e354",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -521,6 +563,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -576,8 +624,8 @@
     ]
   },
   "non-chief": {
-    "bytes": 58261,
-    "sha256": "90b38032ff37c8cb8b3248fdc74632b9574596d198f04e147a710156d7db834d",
+    "bytes": 59581,
+    "sha256": "d508d70380390ee315702802da6ddf86449dc1277f6b4160fc2995894d0298a4",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -594,6 +642,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -638,8 +692,8 @@
     ]
   },
   "voice+non-chief": {
-    "bytes": 59489,
-    "sha256": "c7c5ad29d833adfcf7aa8696d3d046aedb510f2dcb63372d877ee5aa53a6100b",
+    "bytes": 60809,
+    "sha256": "786beb56ea340b14cdf0e7da58d41a4a7da46b9f27c819dbd57ecc0d09850187",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -656,6 +710,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -702,8 +762,8 @@
     ]
   },
   "shared+non-chief": {
-    "bytes": 60526,
-    "sha256": "d6f5aa396d40ba4fb114ecd9bc60a46bc42577fa53dcc872b3072a6118e720fa",
+    "bytes": 61846,
+    "sha256": "f874687fea7206d361901c9a365143e21bd3692800b07bd8960cc8f3be6ef5db",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -722,6 +782,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -766,8 +832,8 @@
     ]
   },
   "shared+voice+non-chief": {
-    "bytes": 61754,
-    "sha256": "079113aec5d7f85dbdc2d83672b62444b5ad861e74f3ec8928354536fe624b3a",
+    "bytes": 63074,
+    "sha256": "27c70908af1e5ad072568681da0e3af2d8eb8a528f9858ab8e0c5fc405f9f296",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -786,6 +852,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -832,8 +904,8 @@
     ]
   },
   "skills+non-chief": {
-    "bytes": 62500,
-    "sha256": "dab90546cd32c773c9200f853c41c60d87d792819e90e5bc0f384d6319fe24d6",
+    "bytes": 63820,
+    "sha256": "d6db6da66b2bc5cfbbcc36a61190b3b2e3b3e7249f114dbd0885109e31cb09b2",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -850,6 +922,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -896,8 +974,8 @@
     ]
   },
   "skills+voice+non-chief": {
-    "bytes": 63728,
-    "sha256": "a32790c68ff0e2239d7bb972d7a5f485ca80826215b274cac8dd827869beaab3",
+    "bytes": 65048,
+    "sha256": "c8636ac06671f459029cd413ae3dcd3c6778079e7fb9db9a814c6d95bb176e64",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -914,6 +992,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -962,8 +1046,8 @@
     ]
   },
   "skills+shared+non-chief": {
-    "bytes": 64765,
-    "sha256": "cafca7a8ff9a4030b45dc668342b6ca9331c0a706f5134609065098805eefb2c",
+    "bytes": 66085,
+    "sha256": "281bca13fc39af14677966d9476908bc1f483a2f37c237c2a74d0c7b0ed6501a",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -982,6 +1066,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1028,8 +1118,8 @@
     ]
   },
   "skills+shared+voice+non-chief": {
-    "bytes": 65993,
-    "sha256": "fa4fcafef22351f128e6ce06ffc4b351b1ee4ee4ac3a73d36fb8bf512fb5b08a",
+    "bytes": 67313,
+    "sha256": "7615bfb6a415d1d3b4e75cf3e12df13bf423b87d50f50a023086c6cc657ae38c",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1048,6 +1138,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1096,8 +1192,8 @@
     ]
   },
   "skills+shared+voice+cloud-home": {
-    "bytes": 74671,
-    "sha256": "987161837bea85db7beb7ba9207bbfaaa0f21608e80bc2f40a5c9cff1b42d53c",
+    "bytes": 75991,
+    "sha256": "e62e3e1c7c4c49cb64e848a113a5df9a4d84aeb2acff2be056c2518f52393f4c",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1116,6 +1212,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1171,8 +1273,8 @@
     ]
   },
   "skills+shared+voice+non-chief+cloud-home": {
-    "bytes": 65749,
-    "sha256": "12677ce61b02a2d6f170a66c8026ecf00ba4886680e7a333946479a9dc09ecf7",
+    "bytes": 67069,
+    "sha256": "d791450239529533d5b34417fcdf8be76b0e14b8802696ccd065628de6faf2f2",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1191,6 +1293,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1239,8 +1347,8 @@
     ]
   },
   "skills+shared+voice+x": {
-    "bytes": 78754,
-    "sha256": "d0ee6706edf0926aeb8f1bdd4809f7501f8f0d6194dfd6d118b3e723f06d1d8e",
+    "bytes": 80074,
+    "sha256": "d9cf067b347e8f78ae068aee7220ae6dd7bc0adef0dc4dbc8c3ddb67a45dd565",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1259,6 +1367,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1318,8 +1432,8 @@
     ]
   },
   "skills+shared+voice+x+team": {
-    "bytes": 78754,
-    "sha256": "d0ee6706edf0926aeb8f1bdd4809f7501f8f0d6194dfd6d118b3e723f06d1d8e",
+    "bytes": 80074,
+    "sha256": "d9cf067b347e8f78ae068aee7220ae6dd7bc0adef0dc4dbc8c3ddb67a45dd565",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1338,6 +1452,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1397,8 +1517,8 @@
     ]
   },
   "skills+shared+voice+x+team+images": {
-    "bytes": 81072,
-    "sha256": "b12dc17453cb5caf130f13001d3ebe957678fec6eac3f411c995d693a24bc458",
+    "bytes": 82392,
+    "sha256": "70b1c6c967ecf54389b0c8a271bd02c88f2b669c5550f88fc6023ecc816bcce0",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1417,6 +1537,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1478,8 +1604,8 @@
     ]
   },
   "default+legacy-switches": {
-    "bytes": 66795,
-    "sha256": "0475dc6c820604b1b968693e66e89aec342209475867a195ff4346aad3f296b8",
+    "bytes": 68115,
+    "sha256": "0073b6cabdfed33fe31b36d2c107b8c4aeb990bb2ec2a29bb55f22774268f5a3",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1496,6 +1622,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1547,8 +1679,8 @@
     ]
   },
   "default+mausbot": {
-    "bytes": 67446,
-    "sha256": "c099c7723c5298f1a2d5f883fbb5018b2dc56cde7ac5edb51f5942fec34519f6",
+    "bytes": 68766,
+    "sha256": "306104cb8d6f8e7c75a2e81af4f4f35d7fa048787d3967f2850b3c57df9c80b5",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1565,6 +1697,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1618,8 +1756,8 @@
     ]
   },
   "skills+shared+voice+mausbot": {
-    "bytes": 75566,
-    "sha256": "56b25a6d95962e3543c4e36d4d1b0a1de28acd3b7ff65a3a7fe9d0b7967c8b15",
+    "bytes": 76886,
+    "sha256": "fd461cf3577ce218f5e224c475ede9c1de2400221d1c796a5effbac5adb83da2",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1638,6 +1776,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1695,8 +1839,8 @@
     ]
   },
   "default+no-computer-pick": {
-    "bytes": 65583,
-    "sha256": "bb73e5b0d8f446f5c5d75416bb032763442e634b5f906a07004fde573a3ada84",
+    "bytes": 66903,
+    "sha256": "86ea5c7deda4ff0a6e69dc8501587114394398a6a524423fc5b2b262c9350336",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1712,6 +1856,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1763,8 +1913,8 @@
     ]
   },
   "default+room": {
-    "bytes": 60976,
-    "sha256": "e10821c3a6ee841a054fdf2b19a14c952857ab9a001b78cb3e5d4b51186cff9c",
+    "bytes": 62296,
+    "sha256": "4e8100da34337467958be753f399545bc5cae064a35c5a60eb732e71c6759d67",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1777,6 +1927,12 @@
       "close_thread",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "list_models",
       "vm_exec",
@@ -1823,8 +1979,8 @@
     ]
   },
   "non-chief+room": {
-    "bytes": 52442,
-    "sha256": "54957894898bb761fd075b06c0d9a13735aef9ef4f47214273326b4bed216177",
+    "bytes": 53762,
+    "sha256": "cdb92d0ef4fc9ce1bae9ba542ca7147014e5a78339b65569ad48ed016c44b10d",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1837,6 +1993,12 @@
       "close_thread",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "list_models",
       "vm_exec",
@@ -1876,8 +2038,8 @@
     ]
   },
   "default+images": {
-    "bytes": 69113,
-    "sha256": "e2368bfbb2132c7f1d9534d0d3fe281b39d5daff3109482847ddd04df584074d",
+    "bytes": 70433,
+    "sha256": "c6fd4bd5895f4b8ef4e716793b01ddb2e4217f7b43b3c4a23a5b9cab5e95a802",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1894,6 +2056,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -1947,8 +2115,8 @@
     ]
   },
   "skills+shared+voice+x+team+images+hosting": {
-    "bytes": 82996,
-    "sha256": "3a812f4f8a09c3ed94b230c3254c458a4165312a19d1eca9ecfbd47176da3ccc",
+    "bytes": 84316,
+    "sha256": "663e9e56a1535447a62c40b445408c7886bd02e6c39c8b7d39c7fe57da5a7c5c",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1967,6 +2135,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2030,8 +2204,8 @@
     ]
   },
   "default+hosting": {
-    "bytes": 68719,
-    "sha256": "2912f7b59accca208c3f28d8c05e094548bd0996f9c14ec313f430f8d9f33588",
+    "bytes": 70039,
+    "sha256": "1045dfdb6f6a3f7989c6a1e74b86a47a59a1bd536f8471687cbf2a548d2ea996",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2048,6 +2222,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2101,8 +2281,8 @@
     ]
   },
   "skills+shared+voice+x+team+images+hosting+video": {
-    "bytes": 84921,
-    "sha256": "e9601208ec4430a484eb7be3fe7efafb89876953dfbf8c5c548bb0c826e6c992",
+    "bytes": 86241,
+    "sha256": "c19ce6bffac1af9ac371144b94f5ef3edf8641f58554f354be300a537e4cd4fa",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -2121,6 +2301,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2185,8 +2371,8 @@
     ]
   },
   "default+video": {
-    "bytes": 68720,
-    "sha256": "b3c4220dcd5f75eaadd9f7acbdbc48a9b7f9f66fbad2830c730f3b872d559f59",
+    "bytes": 70040,
+    "sha256": "30cf21e0ef1c56f00757cb156aba0cf0a4016395b299a05bce2a266dcd29b9f9",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2203,6 +2389,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2255,8 +2447,8 @@
     ]
   },
   "skills+shared+voice+x+team+board": {
-    "bytes": 80843,
-    "sha256": "42562d031b399fb8ae6900e12c910c9256bdc732c78c2f4df27588c073506a78",
+    "bytes": 82163,
+    "sha256": "4ef2d41d38b5585e99cd6ecfeedb923b01ef687434df52fef35c9a1bdf1c5aaf",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -2275,6 +2467,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2337,8 +2535,8 @@
     ]
   },
   "default+room+board": {
-    "bytes": 63065,
-    "sha256": "9a575d891548a42ed6d1af6504454fb9e7a7c4c63db78e3b3486b82ad494562a",
+    "bytes": 64385,
+    "sha256": "beb9ca9950252ce3ee93b9da8ab5aa0cf9ee6120b9df18a705172d27037fb291",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2351,6 +2549,12 @@
       "close_thread",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "list_models",
       "vm_exec",
@@ -2400,8 +2604,8 @@
     ]
   },
   "default+tools-off": {
-    "bytes": 61891,
-    "sha256": "0e4892b9839b692f836b73987f117f6a237bff1a0edf7eb83aa8ad5874f2c6aa",
+    "bytes": 63211,
+    "sha256": "d97e4d2db0b5c3dc32f3e4d4b6709271a45651c8e7866536ea23eac7afbecd2e",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2418,6 +2622,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
@@ -2465,8 +2675,8 @@
     ]
   },
   "skills+teammates-off": {
-    "bytes": 71034,
-    "sha256": "66db6a58cd3adc81a24d64b0274c22f5f84804fc3bbf8ef2b88e6dd60d4438b9",
+    "bytes": 72354,
+    "sha256": "8cdd97a9b1bea6a8af44bcdc0651755d94ba0d1bf3f4d76a027b3aa500b13fce",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2483,6 +2693,12 @@
       "chat_folders",
       "run_workflow",
       "workflow_edit",
+      "workflow_list",
+      "workflow_run",
+      "workflow_status",
+      "workflow_cancel",
+      "workflow_answer",
+      "workflow_save",
       "start_thread",
       "burst",
       "list_models",
