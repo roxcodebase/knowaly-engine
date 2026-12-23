@@ -1,0 +1,2818 @@
+// Built-in CRM store: one SQLite database (crm.db) per engine organisation folder.
+// Every screen and tool goes through this manager, which checks roles and scope.
+import { chmodSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
+
+import { DATA_DIR } from "./config.ts";
+import {
+  CRM_CSV_COLUMNS,
+  CRM_DEFAULT_CURRENCY,
+  CRM_DEFAULT_STAGES,
+  CRM_DEFAULT_WORKSPACE,
+  CRM_EXPORT_FORMAT,
+  CRM_MAX_EXPORT_ROWS,
+  CRM_MAX_IMPORT_BYTES,
+  CRM_MAX_IMPORT_ROWS,
+  CRM_MAX_PAGE_SIZE,
+  CRM_MAX_PIPELINES,
+  CRM_MAX_STAGES,
+  CRM_PAGE_SIZE,
+  CRM_SCHEMA_VERSION,
+  contactDisplayName,
+  csvColumn,
+  crmPermissions,
+  formatMinorInput,
+  isCrmId,
+  normalizeCsvHeader,
+  normalizeCurrency,
+  normalizeDate,
+  normalizeDomain,
+  normalizeEmail,
+  parseCsv,
+  parseMoneyInput,
+  toCsv,
+  validateCompanyInput,
+  validateContactInput,
+  validateDealInput,
+  validateMailLinkInput,
+  validateNoteInput,
+  validatePipelineName,
+  validateStageName,
+  type CrmActor,
+  type CrmAuditEntry,
+  type CrmBoard,
+  type CrmCompany,
+  type CrmCompanyDetail,
+  type CrmContact,
+  type CrmContactDetail,
+  type CrmCounts,
+  type CrmCsvPreview,
+  type CrmCsvPreviewRow,
+  type CrmDeal,
+  type CrmDealDetail,
+  type CrmExport,
+  type CrmImportResult,
+  type CrmImportType,
+  type CrmJsonImportResult,
+  type CrmList,
+  type CrmMailAddResult,
+  type CrmMailLink,
+  type CrmMailLookup,
+  type CrmNote,
+  type CrmPipeline,
+  type CrmRecordType,
+  type CrmScope,
+  type CrmStage,
+  type CrmState,
+  type CrmWorkspaceExport,
+} from "../shared/crm.ts";
+
+export class CrmError extends Error {
+  readonly status: number;
+  readonly errors?: Record<string, string>;
+
+  constructor(status: number, message: string, errors?: Record<string, string>) {
+    super(message);
+    this.name = "CrmError";
+    this.status = status;
+    this.errors = errors;
+  }
+}
+
+export interface CrmManagerOptions {
+  /** Defaults to crm.db in the engine's data folder. */
+  file?: string;
+  now?: () => number;
+}
+
+type Row = Record<string, unknown>;
+type SqlParam = string | number | null;
+
+export interface CrmListQuery {
+  q?: string;
+  page?: number;
+  limit?: number;
+  companyId?: string;
+  status?: string;
+  pipelineId?: string;
+  stageId?: string;
+  contactId?: string;
+  recordType?: string;
+  recordId?: string;
+}
+
+export interface CrmStageInput {
+  stageId: string;
+  pipelineId?: string;
+}
+
+export interface CrmNoteInput {
+  recordType: string;
+  recordId: string;
+  body: string;
+  pinned?: boolean;
+}
+
+export interface CrmToolEnvelope {
+  tool?: unknown;
+  args?: unknown;
+  [key: string]: unknown;
+}
+
+function normalizeWorkspaceId(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === "") return CRM_DEFAULT_WORKSPACE;
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(value)) return null;
+  return value;
+}
+
+export function crmWorkspaceId(raw: unknown): string {
+  const value = normalizeWorkspaceId(raw);
+  if (!value) throw new CrmError(400, "Workspace id is not valid.");
+  return value;
+}
+
+function requireActor(actor: CrmActor): CrmActor {
+  if (!actor || typeof actor.id !== "string" || !actor.id.trim()) {
+    throw new CrmError(401, "Sign in to use the CRM.");
+  }
+  if (actor.role !== "owner" && actor.role !== "admin" && actor.role !== "member") {
+    throw new CrmError(403, "This role cannot use the CRM.");
+  }
+  if (actor.kind !== "person" && actor.kind !== "agent" && actor.kind !== "worker") {
+    throw new CrmError(403, "This actor cannot use the CRM.");
+  }
+  return actor;
+}
+
+function effectiveRole(actor: CrmActor): CrmActor["role"] {
+  return actor.kind === "person" ? actor.role : "member";
+}
+
+function isAdmin(actor: CrmActor): boolean {
+  return actor.kind === "person" && (actor.role === "owner" || actor.role === "admin");
+}
+
+function requireAdmin(actor: CrmActor, action: string): void {
+  if (!isAdmin(actor)) throw new CrmError(403, `Only an owner or admin can ${action}.`);
+}
+
+function requirePerson(actor: CrmActor, action: string): void {
+  if (actor.kind !== "person") throw new CrmError(403, `Only people can ${action}.`);
+}
+
+function requireWritable(actor: CrmActor): void {
+  requireActor(actor);
+}
+
+function sourceOf(actor: CrmActor, source?: string): string {
+  if (source) return source.slice(0, 40);
+  return actor.kind === "agent" || actor.kind === "worker" ? actor.kind : "person";
+}
+
+function jsonArray(value: unknown): string[] {
+  if (typeof value !== "string" || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function str(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+function num(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function intOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function nullableStr(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function normalizePage(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 1;
+}
+
+function normalizeLimit(value: unknown, fallback = CRM_PAGE_SIZE, max = CRM_MAX_PAGE_SIZE): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(max, Math.floor(n));
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function searchTerms(q: unknown): string[] {
+  const text = typeof q === "string" ? q.trim().toLowerCase() : "";
+  if (!text) return [];
+  return text.split(/\s+/).filter(Boolean).slice(0, 8);
+}
+
+function contactSearchText(input: {
+  name: string;
+  email: string;
+  emails: string[];
+  phones: string[];
+  title: string;
+  status: string;
+  tags: string[];
+}): string {
+  return [
+    input.name,
+    input.email,
+    input.emails.join(" "),
+    input.phones.join(" "),
+    input.title,
+    input.status,
+    input.tags.join(" "),
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+function companySearchText(input: {
+  name: string;
+  domain: string;
+  website: string;
+  phone: string;
+  address: string;
+  tags: string[];
+}): string {
+  return [input.name, input.domain, input.website, input.phone, input.address, input.tags.join(" ")]
+    .join(" ")
+    .toLowerCase();
+}
+
+function dealSearchText(input: { title: string; currency: string; source: string }): string {
+  return [input.title, input.currency, input.source].join(" ").toLowerCase();
+}
+
+function rowToContact(row: Row): CrmContact {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    scope: (row.scope === "organisation" ? "organisation" : "workspace") as CrmScope,
+    name: str(row.name),
+    email: str(row.email),
+    emails: jsonArray(row.emails),
+    phones: jsonArray(row.phones),
+    title: str(row.title),
+    companyId: nullableStr(row.company_id),
+    ownerId: nullableStr(row.owner_id),
+    status: row.status === "customer" ? "customer" : "lead",
+    tags: jsonArray(row.tags),
+    source: str(row.source, "person"),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToCompany(row: Row): CrmCompany {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    scope: (row.scope === "organisation" ? "organisation" : "workspace") as CrmScope,
+    name: str(row.name),
+    domain: str(row.domain),
+    website: str(row.website),
+    phone: str(row.phone),
+    address: str(row.address),
+    ownerId: nullableStr(row.owner_id),
+    tags: jsonArray(row.tags),
+    source: str(row.source, "person"),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToStage(row: Row): CrmStage {
+  return {
+    id: str(row.id),
+    pipelineId: str(row.pipeline_id),
+    name: str(row.name),
+    position: num(row.position),
+  };
+}
+
+function rowToDeal(row: Row): CrmDeal {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    title: str(row.title),
+    amount: intOrNull(row.amount),
+    currency: str(row.currency, CRM_DEFAULT_CURRENCY),
+    closeDate: nullableStr(row.close_date),
+    contactId: nullableStr(row.contact_id),
+    companyId: nullableStr(row.company_id),
+    ownerId: nullableStr(row.owner_id),
+    pipelineId: str(row.pipeline_id),
+    stageId: str(row.stage_id),
+    source: str(row.source, "person"),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToNote(row: Row): CrmNote {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    recordType: str(row.record_type) as CrmRecordType,
+    recordId: str(row.record_id),
+    body: str(row.body),
+    pinned: num(row.pinned) === 1,
+    authorId: str(row.author_id),
+    authorName: str(row.author_name),
+    source: str(row.source, "person"),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToMailLink(row: Row): CrmMailLink {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    contactId: str(row.contact_id),
+    mailbox: str(row.mailbox),
+    folder: str(row.folder, "INBOX"),
+    uid: num(row.uid),
+    threadKey: str(row.thread_key),
+    subject: str(row.subject),
+    lastAt: num(row.last_at),
+    createdBy: str(row.created_by),
+    createdAt: num(row.created_at),
+  };
+}
+
+function rowToAudit(row: Row): CrmAuditEntry {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    action: str(row.action),
+    recordType: str(row.record_type) as CrmRecordType,
+    recordId: str(row.record_id),
+    actorId: str(row.actor_id),
+    actorRole: str(row.actor_role),
+    actorKind: str(row.actor_kind),
+    source: str(row.source),
+    summary: str(row.summary),
+    at: num(row.at),
+  };
+}
+
+export class CrmManager {
+  readonly file: string;
+  private readonly db: DatabaseSync;
+  private readonly now: () => number;
+
+  constructor(options: CrmManagerOptions = {}) {
+    this.file = options.file ?? join(DATA_DIR, "crm.db");
+    this.now = options.now ?? Date.now;
+    mkdirSync(dirname(this.file), { recursive: true });
+    this.db = new DatabaseSync(this.file);
+    this.db.exec("PRAGMA journal_mode = WAL");
+    this.db.exec("PRAGMA synchronous = NORMAL");
+    this.db.exec("PRAGMA foreign_keys = ON");
+    this.db.exec("PRAGMA busy_timeout = 2000");
+    this.migrate();
+    try {
+      // Best effort: keep the CRM database readable only by this account.
+      chmodSync(this.file, 0o600);
+    } catch {
+      // Ignore filesystems without POSIX modes.
+    }
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // Already closed.
+    }
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS crm_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_contacts (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'workspace',
+        name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        emails TEXT NOT NULL DEFAULT '[]',
+        phones TEXT NOT NULL DEFAULT '[]',
+        title TEXT NOT NULL DEFAULT '',
+        company_id TEXT,
+        owner_id TEXT,
+        status TEXT NOT NULL DEFAULT 'lead',
+        tags TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'person',
+        search_text TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_contacts_email_idx
+        ON crm_contacts(workspace_id, email)
+        WHERE deleted_at IS NULL AND email <> '';
+      CREATE INDEX IF NOT EXISTS crm_contacts_ws_idx
+        ON crm_contacts(workspace_id, deleted_at, updated_at);
+      CREATE INDEX IF NOT EXISTS crm_contacts_company_idx
+        ON crm_contacts(workspace_id, company_id);
+      CREATE INDEX IF NOT EXISTS crm_contacts_org_idx
+        ON crm_contacts(scope, deleted_at);
+      CREATE TABLE IF NOT EXISTS crm_companies (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'workspace',
+        name TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT '',
+        website TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        address TEXT NOT NULL DEFAULT '',
+        owner_id TEXT,
+        tags TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'person',
+        search_text TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_companies_domain_idx
+        ON crm_companies(workspace_id, domain)
+        WHERE deleted_at IS NULL AND domain <> '';
+      CREATE INDEX IF NOT EXISTS crm_companies_ws_idx
+        ON crm_companies(workspace_id, deleted_at, updated_at);
+      CREATE INDEX IF NOT EXISTS crm_companies_org_idx
+        ON crm_companies(scope, deleted_at);
+      CREATE TABLE IF NOT EXISTS crm_pipelines (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        is_default INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_pipelines_ws_idx
+        ON crm_pipelines(workspace_id, deleted_at, position);
+      CREATE TABLE IF NOT EXISTS crm_stages (
+        id TEXT PRIMARY KEY,
+        pipeline_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS crm_stages_pipeline_idx
+        ON crm_stages(pipeline_id, position);
+      CREATE TABLE IF NOT EXISTS crm_deals (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        amount INTEGER,
+        currency TEXT NOT NULL DEFAULT 'ZAR',
+        close_date TEXT,
+        contact_id TEXT,
+        company_id TEXT,
+        owner_id TEXT,
+        pipeline_id TEXT NOT NULL,
+        stage_id TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'person',
+        search_text TEXT NOT NULL DEFAULT '',
+        created_by TEXT NOT NULL,
+        updated_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_deals_ws_idx
+        ON crm_deals(workspace_id, deleted_at, updated_at);
+      CREATE INDEX IF NOT EXISTS crm_deals_pipeline_idx
+        ON crm_deals(workspace_id, pipeline_id, stage_id, deleted_at);
+      CREATE INDEX IF NOT EXISTS crm_deals_contact_idx
+        ON crm_deals(workspace_id, contact_id);
+      CREATE INDEX IF NOT EXISTS crm_deals_company_idx
+        ON crm_deals(workspace_id, company_id);
+      CREATE TABLE IF NOT EXISTS crm_notes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        author_id TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'person',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        deleted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_notes_record_idx
+        ON crm_notes(workspace_id, record_type, record_id, deleted_at);
+      CREATE TABLE IF NOT EXISTS crm_mail_links (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        contact_id TEXT NOT NULL,
+        mailbox TEXT NOT NULL,
+        folder TEXT NOT NULL DEFAULT 'INBOX',
+        uid INTEGER NOT NULL DEFAULT 0,
+        thread_key TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        last_at INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_mail_links_unique_idx
+        ON crm_mail_links(workspace_id, mailbox, thread_key, contact_id);
+      CREATE INDEX IF NOT EXISTS crm_mail_links_thread_idx
+        ON crm_mail_links(workspace_id, mailbox, thread_key);
+      CREATE INDEX IF NOT EXISTS crm_mail_links_contact_idx
+        ON crm_mail_links(contact_id);
+      CREATE TABLE IF NOT EXISTS crm_audit (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        actor_kind TEXT NOT NULL,
+        source TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS crm_audit_record_idx
+        ON crm_audit(workspace_id, record_type, record_id, at);
+    `);
+    const version = this.db.prepare("SELECT value FROM crm_meta WHERE key = 'schema_version'").get() as Row | undefined;
+    if (!version) {
+      this.db.prepare("INSERT INTO crm_meta (key, value) VALUES ('schema_version', ?)").run(String(CRM_SCHEMA_VERSION));
+    }
+  }
+
+  private get<T = Row>(sql: string, ...params: SqlParam[]): T | undefined {
+    return this.db.prepare(sql).get(...params) as unknown as T | undefined;
+  }
+
+  private all(sql: string, ...params: SqlParam[]): Row[] {
+    return this.db.prepare(sql).all(...params) as unknown as Row[];
+  }
+
+  private run(sql: string, ...params: SqlParam[]): void {
+    this.db.prepare(sql).run(...params);
+  }
+
+  private audit(
+    workspaceId: string,
+    action: string,
+    recordType: string,
+    recordId: string,
+    actor: CrmActor,
+    summary = "",
+    source = "",
+  ): void {
+    this.run(
+      `INSERT INTO crm_audit (id, workspace_id, action, record_type, record_id, actor_id, actor_role, actor_kind, source, summary, at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      randomUUID(),
+      workspaceId,
+      action,
+      recordType,
+      recordId,
+      actor.id,
+      effectiveRole(actor),
+      actor.kind,
+      source || sourceOf(actor),
+      summary.slice(0, 300),
+      this.now(),
+    );
+  }
+
+  private ensureWorkspace(workspaceId: string, actor?: CrmActor): void {
+    const existing = this.get("SELECT id FROM crm_pipelines WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1", workspaceId);
+    if (existing) return;
+    const at = this.now();
+    const by = actor?.id ?? "system";
+    const pipelineId = randomUUID();
+    this.run(
+      `INSERT INTO crm_pipelines (id, workspace_id, name, is_default, position, created_by, updated_by, created_at, updated_at, revision)
+       VALUES (?, ?, ?, 1, 0, ?, ?, ?, ?, 1)`,
+      pipelineId,
+      workspaceId,
+      "Sales pipeline",
+      by,
+      by,
+      at,
+      at,
+    );
+    CRM_DEFAULT_STAGES.forEach((name, position) => {
+      this.run(
+        "INSERT INTO crm_stages (id, pipeline_id, workspace_id, name, position) VALUES (?, ?, ?, ?, ?)",
+        randomUUID(),
+        pipelineId,
+        workspaceId,
+        name,
+        position,
+      );
+    });
+  }
+
+  private stageRows(pipelineId: string): Row[] {
+    return this.all("SELECT * FROM crm_stages WHERE pipeline_id = ? ORDER BY position, name", pipelineId);
+  }
+
+  private stageRowsForWorkspace(workspaceId: string): Row[] {
+    return this.all(
+      `SELECT s.* FROM crm_stages s JOIN crm_pipelines p ON p.id = s.pipeline_id
+       WHERE p.workspace_id = ? AND p.deleted_at IS NULL ORDER BY s.pipeline_id, s.position, s.name`,
+      workspaceId,
+    );
+  }
+
+  private pipelinesOf(workspaceId: string): CrmPipeline[] {
+    const rows = this.all(
+      "SELECT * FROM crm_pipelines WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY is_default DESC, position, created_at",
+      workspaceId,
+    );
+    const stages = this.stageRowsForWorkspace(workspaceId);
+    const byPipeline = new Map<string, CrmStage[]>();
+    for (const row of stages) {
+      const stage = rowToStage(row);
+      const list = byPipeline.get(stage.pipelineId);
+      if (list) list.push(stage);
+      else byPipeline.set(stage.pipelineId, [stage]);
+    }
+    return rows.map((row) => ({
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      name: str(row.name),
+      isDefault: num(row.is_default) === 1,
+      position: num(row.position),
+      stages: byPipeline.get(str(row.id)) ?? [],
+      createdBy: str(row.created_by),
+      updatedBy: str(row.updated_by),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+      revision: num(row.revision, 1),
+    }));
+  }
+
+  private pipelineOf(workspaceId: string, id: string): CrmPipeline | null {
+    const row = this.get(
+      "SELECT * FROM crm_pipelines WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+      id,
+      workspaceId,
+    );
+    if (!row) return null;
+    return {
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      name: str(row.name),
+      isDefault: num(row.is_default) === 1,
+      position: num(row.position),
+      stages: this.stageRows(id).map(rowToStage),
+      createdBy: str(row.created_by),
+      updatedBy: str(row.updated_by),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+      revision: num(row.revision, 1),
+    };
+  }
+
+  private requirePipeline(workspaceId: string, id: string): CrmPipeline {
+    const pipeline = isCrmId(id) ? this.pipelineOf(workspaceId, id) : null;
+    if (!pipeline) throw new CrmError(404, "Pipeline not found.");
+    return pipeline;
+  }
+
+  private defaultPipeline(workspaceId: string): CrmPipeline {
+    this.ensureWorkspace(workspaceId);
+    const pipelines = this.pipelinesOf(workspaceId);
+    return pipelines.find((pipeline) => pipeline.isDefault) ?? pipelines[0]!;
+  }
+
+  private requireStageInPipeline(pipeline: CrmPipeline, stageId: string): CrmStage {
+    const stage = pipeline.stages.find((item) => item.id === stageId);
+    if (!stage) throw new CrmError(400, "Choose a stage in this pipeline.", { stageId: "Choose a stage in this pipeline." });
+    return stage;
+  }
+
+  private stageName(stageId: string): string {
+    const row = this.get("SELECT name FROM crm_stages WHERE id = ?", stageId);
+    return str(row?.name);
+  }
+
+  private contactRowHome(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_contacts WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private contactRowVisible(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_contacts WHERE id = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private companyRowHome(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_companies WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private companyRowVisible(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_companies WHERE id = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private dealRowHome(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_deals WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private noteRow(workspaceId: string, id: string): Row | null {
+    return (
+      this.get(
+        "SELECT * FROM crm_notes WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+        id,
+        workspaceId,
+      ) ?? null
+    );
+  }
+
+  private contactByEmail(workspaceId: string, email: string, includeShared = false): CrmContact | null {
+    if (!email) return null;
+    const row = includeShared
+      ? this.get(
+          "SELECT * FROM crm_contacts WHERE lower(email) = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY workspace_id = ? DESC, updated_at DESC LIMIT 1",
+          email,
+          workspaceId,
+          workspaceId,
+        )
+      : this.get(
+          "SELECT * FROM crm_contacts WHERE lower(email) = ? AND workspace_id = ? AND deleted_at IS NULL LIMIT 1",
+          email,
+          workspaceId,
+        );
+    return row ? rowToContact(row) : null;
+  }
+
+  private contactsMatchingEmail(workspaceId: string, email: string, limit = 5): CrmContact[] {
+    if (!email) return [];
+    const escaped = escapeLike(email);
+    const rows = this.all(
+      `SELECT * FROM crm_contacts WHERE deleted_at IS NULL
+       AND (workspace_id = ? OR scope = 'organisation')
+       AND (lower(email) = ? OR lower(emails) LIKE ? ESCAPE '\\')
+       ORDER BY workspace_id = ? DESC, updated_at DESC LIMIT ?`,
+      workspaceId,
+      email,
+      `%"${escaped}"%`,
+      workspaceId,
+      limit,
+    );
+    return rows.map(rowToContact);
+  }
+
+  private companyByName(workspaceId: string, name: string): CrmCompany | null {
+    const trimmed = name.trim().toLowerCase();
+    if (!trimmed) return null;
+    const rows = this.all(
+      "SELECT * FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY workspace_id = ? DESC",
+      workspaceId,
+      workspaceId,
+    );
+    const found = rows.find((row) => str(row.name).trim().toLowerCase() === trimmed);
+    return found ? rowToCompany(found) : null;
+  }
+
+  private companyByDomain(workspaceId: string, domain: string, includeShared = true): CrmCompany | null {
+    if (!domain) return null;
+    const row = includeShared
+      ? this.get(
+          "SELECT * FROM crm_companies WHERE lower(domain) = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY workspace_id = ? DESC, updated_at DESC LIMIT 1",
+          domain,
+          workspaceId,
+          workspaceId,
+        )
+      : this.get(
+          "SELECT * FROM crm_companies WHERE lower(domain) = ? AND workspace_id = ? AND deleted_at IS NULL LIMIT 1",
+          domain,
+          workspaceId,
+        );
+    return row ? rowToCompany(row) : null;
+  }
+
+  private auditFor(workspaceId: string, recordType: string, recordId: string, limit = 30): CrmAuditEntry[] {
+    return this.all(
+      "SELECT * FROM crm_audit WHERE workspace_id = ? AND record_type = ? AND record_id = ? ORDER BY at DESC LIMIT ?",
+      workspaceId,
+      recordType,
+      recordId,
+      limit,
+    ).map(rowToAudit);
+  }
+
+  private notesForRecord(workspaceId: string, recordType: string, recordId: string, limit = 100): CrmNote[] {
+    return this.all(
+      "SELECT * FROM crm_notes WHERE workspace_id = ? AND record_type = ? AND record_id = ? AND deleted_at IS NULL ORDER BY pinned DESC, created_at DESC LIMIT ?",
+      workspaceId,
+      recordType,
+      recordId,
+      limit,
+    ).map(rowToNote);
+  }
+
+  state(workspaceId: string, actor: CrmActor): CrmState {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const pipelines = this.pipelinesOf(workspaceId);
+    const contacts = num(
+      this.get(
+        "SELECT COUNT(*) AS n FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+        workspaceId,
+      )?.n,
+    );
+    const companies = num(
+      this.get(
+        "SELECT COUNT(*) AS n FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+        workspaceId,
+      )?.n,
+    );
+    const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
+    const notes = num(this.get("SELECT COUNT(*) AS n FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
+    const allDeals = this.all("SELECT amount, stage_id FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId);
+    const wonIds = new Set<string>();
+    const lostIds = new Set<string>();
+    for (const pipeline of pipelines) {
+      for (const stage of pipeline.stages) {
+        if (/^(won|closed won|closed)$/i.test(stage.name.trim())) wonIds.add(stage.id);
+        if (/^(lost|closed lost)$/i.test(stage.name.trim())) lostIds.add(stage.id);
+      }
+    }
+    let openDeals = 0;
+    let openValue = 0;
+    let wonValue = 0;
+    for (const row of allDeals) {
+      const stageId = str(row.stage_id);
+      const amount = intOrNull(row.amount) ?? 0;
+      if (wonIds.has(stageId)) {
+        wonValue += amount;
+        continue;
+      }
+      if (lostIds.has(stageId)) continue;
+      openDeals += 1;
+      openValue += amount;
+    }
+    const counts: CrmCounts = { contacts, companies, deals, notes, openDeals, openValue, wonValue };
+    return {
+      workspaceId,
+      pipelines,
+      counts,
+      permissions: crmPermissions({ ...actor, role: effectiveRole(actor) }),
+      defaultCurrency: CRM_DEFAULT_CURRENCY,
+    };
+  }
+
+  listContacts(workspaceId: string, query: CrmListQuery = {}): CrmList<CrmContact> {
+    this.ensureWorkspace(workspaceId);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["c.deleted_at IS NULL", "(c.workspace_id = ? OR c.scope = 'organisation')"];
+    const params: SqlParam[] = [workspaceId];
+    if (query.companyId && isCrmId(query.companyId)) {
+      where.push("c.company_id = ?");
+      params.push(query.companyId);
+    }
+    if (query.status === "lead" || query.status === "customer") {
+      where.push("c.status = ?");
+      params.push(query.status);
+    }
+    for (const term of searchTerms(query.q)) {
+      const pattern = `%${escapeLike(term)}%`;
+      where.push(
+        `(c.search_text LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM crm_companies co WHERE co.id = c.company_id AND co.deleted_at IS NULL AND lower(co.name) LIKE ? ESCAPE '\\'))`,
+      );
+      params.push(pattern, pattern);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_contacts c WHERE ${clause}`, ...params)?.n);
+    const rows = this.all(
+      `SELECT c.* FROM crm_contacts c WHERE ${clause} ORDER BY c.updated_at DESC, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map(rowToContact), total, page, limit, hasMore: page * limit < total };
+  }
+
+  private visibleContacts(workspaceId: string, limit: number): CrmContact[] {
+    return this.all(
+      "SELECT * FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY updated_at DESC LIMIT ?",
+      workspaceId,
+      limit,
+    ).map(rowToContact);
+  }
+
+  private visibleCompanies(workspaceId: string, limit: number): CrmCompany[] {
+    return this.all(
+      "SELECT * FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY updated_at DESC LIMIT ?",
+      workspaceId,
+      limit,
+    ).map(rowToCompany);
+  }
+
+  getContact(workspaceId: string, id: string): CrmContactDetail {
+    this.ensureWorkspace(workspaceId);
+    const row = isCrmId(id) ? this.contactRowVisible(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Contact not found.");
+    const contact = rowToContact(row);
+    const companyRow = contact.companyId ? this.companyRowVisible(workspaceId, contact.companyId) : null;
+    const company = companyRow ? rowToCompany(companyRow) : null;
+    const deals = this.all(
+      "SELECT * FROM crm_deals WHERE workspace_id = ? AND contact_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+      workspaceId,
+      contact.id,
+    ).map(rowToDeal);
+    const mailLinks = this.all(
+      "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND contact_id = ? ORDER BY last_at DESC, created_at DESC LIMIT 100",
+      workspaceId,
+      contact.id,
+    ).map(rowToMailLink);
+    const notes = this.notesForRecord(workspaceId, "contact", contact.id);
+    const activity = contact.workspaceId === workspaceId ? this.auditFor(workspaceId, "contact", contact.id) : [];
+    return { contact, company, deals, mailLinks, notes, activity };
+  }
+
+  saveContact(
+    workspaceId: string,
+    id: string | null,
+    payload: Record<string, unknown>,
+    actor: CrmActor,
+    options: { source?: string } = {},
+  ): CrmContact {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (actor.kind !== "person") {
+      if (payload.scope !== undefined) throw new CrmError(403, "Agents and workers cannot change sharing scope.");
+      if (payload.ownerId !== undefined) throw new CrmError(403, "Agents and workers cannot change owners.");
+    }
+    const existingRow = id ? this.contactRowHome(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Contact not found in this workspace.");
+    const existing = existingRow ? rowToContact(existingRow) : null;
+    const incomingScope = payload.scope !== undefined ? payload.scope : existing?.scope ?? "workspace";
+    if (existing && incomingScope !== existing.scope) {
+      requireAdmin(actor, "change sharing scope");
+    } else if (!existing && incomingScope === "organisation") {
+      requireAdmin(actor, "share contacts with the organisation");
+    }
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existing?.name ?? "",
+      email: payload.email !== undefined ? payload.email : existing?.email ?? "",
+      emails: payload.emails !== undefined ? payload.emails : existing?.emails ?? [],
+      phones: payload.phones !== undefined ? payload.phones : existing?.phones ?? [],
+      title: payload.title !== undefined ? payload.title : existing?.title ?? "",
+      companyId: payload.companyId !== undefined ? payload.companyId : existing?.companyId ?? null,
+      ownerId:
+        payload.ownerId !== undefined
+          ? payload.ownerId
+          : existing?.ownerId ?? (actor.kind === "person" ? actor.id : null),
+      status: payload.status !== undefined ? payload.status : existing?.status ?? "lead",
+      tags: payload.tags !== undefined ? payload.tags : existing?.tags ?? [],
+      scope: incomingScope,
+    };
+    const checked = validateContactInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the contact details.", checked.errors);
+    const value = checked.value;
+    const scope: CrmScope = value.scope ?? existing?.scope ?? "workspace";
+    if (value.companyId) {
+      const company = this.companyRowVisible(workspaceId, value.companyId);
+      if (!company) throw new CrmError(400, "Choose a company in this workspace.", { companyId: "Company not found." });
+    }
+    if (value.email) {
+      const duplicate = this.get(
+        "SELECT id FROM crm_contacts WHERE workspace_id = ? AND lower(email) = ? AND deleted_at IS NULL AND id <> ?",
+        workspaceId,
+        value.email,
+        id ?? "",
+      );
+      if (duplicate) {
+        throw new CrmError(409, "A contact with this email already exists in this workspace.", { email: "This email is already in use." });
+      }
+    }
+    const at = this.now();
+    const text = contactSearchText(value);
+    const source = sourceOf(actor, options.source);
+    let contactId: string;
+    if (existing) {
+      contactId = existing.id;
+      const scopeChanged = scope !== existing.scope;
+      this.run(
+        `UPDATE crm_contacts SET scope = ?, name = ?, email = ?, emails = ?, phones = ?, title = ?, company_id = ?, owner_id = ?, status = ?, tags = ?, search_text = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+        scope,
+        value.name,
+        value.email,
+        JSON.stringify(value.emails),
+        JSON.stringify(value.phones),
+        value.title,
+        value.companyId,
+        value.ownerId,
+        value.status,
+        JSON.stringify(value.tags),
+        text,
+        actor.id,
+        at,
+        contactId,
+      );
+      this.audit(
+        workspaceId,
+        scopeChanged ? "scope" : "update",
+        "contact",
+        contactId,
+        actor,
+        scopeChanged
+          ? `Sharing: ${scope === "organisation" ? "organisation" : "workspace"}`
+          : `Updated ${contactDisplayName(value)}`,
+      );
+    } else {
+      contactId = randomUUID();
+      this.run(
+        `INSERT INTO crm_contacts (id, workspace_id, scope, name, email, emails, phones, title, company_id, owner_id, status, tags, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        contactId,
+        workspaceId,
+        scope,
+        value.name,
+        value.email,
+        JSON.stringify(value.emails),
+        JSON.stringify(value.phones),
+        value.title,
+        value.companyId,
+        value.ownerId,
+        value.status,
+        JSON.stringify(value.tags),
+        source,
+        text,
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "contact", contactId, actor, `Added ${contactDisplayName(value)}`);
+    }
+    return rowToContact(this.contactRowHome(workspaceId, contactId)!);
+  }
+
+  removeContact(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "delete contacts");
+    const row = isCrmId(id) ? this.contactRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Contact not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_deals SET contact_id = NULL, updated_at = ? WHERE contact_id = ? AND deleted_at IS NULL", at, id);
+    this.run("DELETE FROM crm_mail_links WHERE contact_id = ?", id);
+    this.run("UPDATE crm_notes SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", at, at, id);
+    this.run("UPDATE crm_contacts SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
+    this.audit(workspaceId, "delete", "contact", id, actor, `Deleted ${contactDisplayName(rowToContact(row))}`);
+    return { ok: true };
+  }
+
+  listCompanies(workspaceId: string, query: CrmListQuery = {}): CrmList<CrmCompany> {
+    this.ensureWorkspace(workspaceId);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["c.deleted_at IS NULL", "(c.workspace_id = ? OR c.scope = 'organisation')"];
+    const params: SqlParam[] = [workspaceId];
+    for (const term of searchTerms(query.q)) {
+      where.push("c.search_text LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(term)}%`);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_companies c WHERE ${clause}`, ...params)?.n);
+    const rows = this.all(
+      `SELECT c.* FROM crm_companies c WHERE ${clause} ORDER BY c.updated_at DESC, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map(rowToCompany), total, page, limit, hasMore: page * limit < total };
+  }
+
+  getCompany(workspaceId: string, id: string): CrmCompanyDetail {
+    this.ensureWorkspace(workspaceId);
+    const row = isCrmId(id) ? this.companyRowVisible(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Company not found.");
+    const company = rowToCompany(row);
+    const contacts = this.all(
+      "SELECT * FROM crm_contacts WHERE company_id = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY updated_at DESC LIMIT 200",
+      company.id,
+      workspaceId,
+    ).map(rowToContact);
+    const deals = this.all(
+      "SELECT * FROM crm_deals WHERE workspace_id = ? AND company_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+      workspaceId,
+      company.id,
+    ).map(rowToDeal);
+    const notes = this.notesForRecord(workspaceId, "company", company.id);
+    const activity = company.workspaceId === workspaceId ? this.auditFor(workspaceId, "company", company.id) : [];
+    return { company, contacts, deals, notes, activity };
+  }
+
+  saveCompany(
+    workspaceId: string,
+    id: string | null,
+    payload: Record<string, unknown>,
+    actor: CrmActor,
+    options: { source?: string } = {},
+  ): CrmCompany {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (actor.kind !== "person") {
+      if (payload.scope !== undefined) throw new CrmError(403, "Agents and workers cannot change sharing scope.");
+      if (payload.ownerId !== undefined) throw new CrmError(403, "Agents and workers cannot change owners.");
+    }
+    const existingRow = id ? this.companyRowHome(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Company not found in this workspace.");
+    const existing = existingRow ? rowToCompany(existingRow) : null;
+    const incomingScope = payload.scope !== undefined ? payload.scope : existing?.scope ?? "workspace";
+    if (existing && incomingScope !== existing.scope) requireAdmin(actor, "change sharing scope");
+    else if (!existing && incomingScope === "organisation") requireAdmin(actor, "share companies with the organisation");
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existing?.name ?? "",
+      domain: payload.domain !== undefined ? payload.domain : existing?.domain ?? "",
+      website: payload.website !== undefined ? payload.website : existing?.website ?? "",
+      phone: payload.phone !== undefined ? payload.phone : existing?.phone ?? "",
+      address: payload.address !== undefined ? payload.address : existing?.address ?? "",
+      ownerId:
+        payload.ownerId !== undefined
+          ? payload.ownerId
+          : existing?.ownerId ?? (actor.kind === "person" ? actor.id : null),
+      tags: payload.tags !== undefined ? payload.tags : existing?.tags ?? [],
+      scope: incomingScope,
+    };
+    const checked = validateCompanyInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the company details.", checked.errors);
+    const value = checked.value;
+    const scope: CrmScope = value.scope ?? existing?.scope ?? "workspace";
+    if (value.domain) {
+      const duplicate = this.get(
+        "SELECT id FROM crm_companies WHERE workspace_id = ? AND lower(domain) = ? AND deleted_at IS NULL AND id <> ?",
+        workspaceId,
+        value.domain,
+        id ?? "",
+      );
+      if (duplicate) {
+        throw new CrmError(409, "A company with this domain already exists in this workspace.", { domain: "This domain is already in use." });
+      }
+    }
+    const at = this.now();
+    const source = sourceOf(actor, options.source);
+    const text = companySearchText(value);
+    let companyId: string;
+    if (existing) {
+      companyId = existing.id;
+      const scopeChanged = scope !== existing.scope;
+      this.run(
+        `UPDATE crm_companies SET scope = ?, name = ?, domain = ?, website = ?, phone = ?, address = ?, owner_id = ?, tags = ?, search_text = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+        scope,
+        value.name,
+        value.domain,
+        value.website,
+        value.phone,
+        value.address,
+        value.ownerId,
+        JSON.stringify(value.tags),
+        text,
+        actor.id,
+        at,
+        companyId,
+      );
+      this.audit(
+        workspaceId,
+        scopeChanged ? "scope" : "update",
+        "company",
+        companyId,
+        actor,
+        scopeChanged
+          ? `Sharing: ${scope === "organisation" ? "organisation" : "workspace"}`
+          : `Updated ${value.name}`,
+      );
+    } else {
+      companyId = randomUUID();
+      this.run(
+        `INSERT INTO crm_companies (id, workspace_id, scope, name, domain, website, phone, address, owner_id, tags, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        companyId,
+        workspaceId,
+        scope,
+        value.name,
+        value.domain,
+        value.website,
+        value.phone,
+        value.address,
+        value.ownerId,
+        JSON.stringify(value.tags),
+        source,
+        text,
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "company", companyId, actor, `Added ${value.name}`);
+    }
+    return rowToCompany(this.companyRowHome(workspaceId, companyId)!);
+  }
+
+  removeCompany(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "delete companies");
+    const row = isCrmId(id) ? this.companyRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Company not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_contacts SET company_id = NULL, updated_at = ?, revision = revision + 1 WHERE company_id = ? AND deleted_at IS NULL", at, id);
+    this.run("UPDATE crm_deals SET company_id = NULL, updated_at = ? WHERE company_id = ? AND deleted_at IS NULL", at, id);
+    this.run("UPDATE crm_notes SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE record_type = 'company' AND record_id = ? AND deleted_at IS NULL", at, at, id);
+    this.run("UPDATE crm_companies SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
+    this.audit(workspaceId, "delete", "company", id, actor, `Deleted ${str(row.name)}`);
+    return { ok: true };
+  }
+
+  listDeals(workspaceId: string, query: CrmListQuery = {}): CrmList<CrmDeal> {
+    this.ensureWorkspace(workspaceId);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["d.deleted_at IS NULL", "d.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    if (query.pipelineId && isCrmId(query.pipelineId)) {
+      where.push("d.pipeline_id = ?");
+      params.push(query.pipelineId);
+    }
+    if (query.stageId && isCrmId(query.stageId)) {
+      where.push("d.stage_id = ?");
+      params.push(query.stageId);
+    }
+    if (query.contactId && isCrmId(query.contactId)) {
+      where.push("d.contact_id = ?");
+      params.push(query.contactId);
+    }
+    if (query.companyId && isCrmId(query.companyId)) {
+      where.push("d.company_id = ?");
+      params.push(query.companyId);
+    }
+    for (const term of searchTerms(query.q)) {
+      where.push("d.search_text LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(term)}%`);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_deals d WHERE ${clause}`, ...params)?.n);
+    const rows = this.all(
+      `SELECT d.* FROM crm_deals d WHERE ${clause} ORDER BY d.updated_at DESC, d.title COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map(rowToDeal), total, page, limit, hasMore: page * limit < total };
+  }
+
+  board(workspaceId: string, query: { pipelineId?: string; q?: string } = {}): CrmBoard {
+    this.ensureWorkspace(workspaceId);
+    const pipeline = query.pipelineId ? this.requirePipeline(workspaceId, query.pipelineId) : this.defaultPipeline(workspaceId);
+    const terms = searchTerms(query.q);
+    const params: SqlParam[] = [workspaceId, pipeline.id];
+    let searchSql = "";
+    for (const term of terms) {
+      searchSql += " AND d.search_text LIKE ? ESCAPE '\\'";
+      params.push(`%${escapeLike(term)}%`);
+    }
+    let totalAmount = 0;
+    const stages = pipeline.stages.map((stage) => {
+      const aggregate = this.get(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(d.amount), 0) AS total FROM crm_deals d WHERE d.workspace_id = ? AND d.pipeline_id = ? AND d.stage_id = ? AND d.deleted_at IS NULL${searchSql}`,
+        ...params,
+        stage.id,
+      );
+      const count = num(aggregate?.n);
+      const stageTotal = num(aggregate?.total);
+      totalAmount += stageTotal;
+      const rows = this.all(
+        `SELECT d.* FROM crm_deals d WHERE d.workspace_id = ? AND d.pipeline_id = ? AND d.stage_id = ? AND d.deleted_at IS NULL${searchSql}
+         ORDER BY d.updated_at DESC LIMIT 10`,
+        ...params,
+        stage.id,
+      );
+      return {
+        stageId: stage.id,
+        name: stage.name,
+        position: stage.position,
+        count,
+        totalAmount: stageTotal,
+        deals: rows.map(rowToDeal),
+        hasMore: count > rows.length,
+      };
+    });
+    return { pipeline, stages, totalAmount };
+  }
+
+  getDeal(workspaceId: string, id: string): CrmDealDetail {
+    this.ensureWorkspace(workspaceId);
+    const row = isCrmId(id) ? this.dealRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Deal not found.");
+    const deal = rowToDeal(row);
+    const contactRow = deal.contactId ? this.contactRowVisible(workspaceId, deal.contactId) : null;
+    const companyRow = deal.companyId ? this.companyRowVisible(workspaceId, deal.companyId) : null;
+    const pipeline = this.pipelineOf(workspaceId, deal.pipelineId);
+    return {
+      deal,
+      contact: contactRow ? rowToContact(contactRow) : null,
+      company: companyRow ? rowToCompany(companyRow) : null,
+      pipeline,
+      notes: this.notesForRecord(workspaceId, "deal", deal.id),
+      activity: this.auditFor(workspaceId, "deal", deal.id),
+    };
+  }
+
+  saveDeal(
+    workspaceId: string,
+    id: string | null,
+    payload: Record<string, unknown>,
+    actor: CrmActor,
+    options: { source?: string } = {},
+  ): CrmDeal {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (actor.kind !== "person" && payload.ownerId !== undefined) {
+      throw new CrmError(403, "Agents and workers cannot change deal owners.");
+    }
+    const existingRow = id ? this.dealRowHome(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Deal not found in this workspace.");
+    const existing = existingRow ? rowToDeal(existingRow) : null;
+    const fallbackPipeline = this.defaultPipeline(workspaceId);
+    const pipelineId =
+      typeof payload.pipelineId === "string" && payload.pipelineId
+        ? payload.pipelineId
+        : existing?.pipelineId ?? fallbackPipeline.id;
+    const pipeline = this.requirePipeline(workspaceId, pipelineId);
+    const stageId =
+      typeof payload.stageId === "string" && payload.stageId
+        ? payload.stageId
+        : existing && existing.pipelineId === pipeline.id
+          ? existing.stageId
+          : pipeline.stages[0]?.id ?? "";
+    const merged = {
+      title: payload.title !== undefined ? payload.title : existing?.title ?? "",
+      amount:
+        payload.amount !== undefined
+          ? payload.amount
+          : existing?.amount !== null && existing?.amount !== undefined
+            ? formatMinorInput(existing.amount)
+            : null,
+      currency: payload.currency !== undefined ? payload.currency : existing?.currency ?? CRM_DEFAULT_CURRENCY,
+      closeDate: payload.closeDate !== undefined ? payload.closeDate : existing?.closeDate ?? null,
+      contactId: payload.contactId !== undefined ? payload.contactId : existing?.contactId ?? null,
+      companyId: payload.companyId !== undefined ? payload.companyId : existing?.companyId ?? null,
+      ownerId:
+        payload.ownerId !== undefined
+          ? payload.ownerId
+          : existing?.ownerId ?? (actor.kind === "person" ? actor.id : null),
+      pipelineId,
+      stageId,
+    };
+    const checked = validateDealInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the deal details.", checked.errors);
+    const value = checked.value;
+    this.requireStageInPipeline(pipeline, value.stageId);
+    if (value.contactId && !this.contactRowVisible(workspaceId, value.contactId)) {
+      throw new CrmError(400, "Choose a contact in this workspace.", { contactId: "Contact not found." });
+    }
+    if (value.companyId && !this.companyRowVisible(workspaceId, value.companyId)) {
+      throw new CrmError(400, "Choose a company in this workspace.", { companyId: "Company not found." });
+    }
+    const at = this.now();
+    const source = sourceOf(actor, options.source);
+    let dealId: string;
+    if (existing) {
+      dealId = existing.id;
+      this.run(
+        `UPDATE crm_deals SET title = ?, amount = ?, currency = ?, close_date = ?, contact_id = ?, company_id = ?, owner_id = ?, pipeline_id = ?, stage_id = ?, search_text = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+        value.title,
+        value.amount,
+        value.currency,
+        value.closeDate,
+        value.contactId,
+        value.companyId,
+        value.ownerId,
+        value.pipelineId,
+        value.stageId,
+        dealSearchText({ title: value.title, currency: value.currency, source: existing.source }),
+        actor.id,
+        at,
+        dealId,
+      );
+      if (existing.stageId !== value.stageId || existing.pipelineId !== value.pipelineId) {
+        this.audit(
+          workspaceId,
+          "stage_move",
+          "deal",
+          dealId,
+          actor,
+          `${this.stageName(existing.stageId) || "Previous"} → ${this.stageName(value.stageId)}`,
+        );
+      } else {
+        this.audit(workspaceId, "update", "deal", dealId, actor, `Updated ${value.title}`);
+      }
+    } else {
+      dealId = randomUUID();
+      this.run(
+        `INSERT INTO crm_deals (id, workspace_id, title, amount, currency, close_date, contact_id, company_id, owner_id, pipeline_id, stage_id, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        dealId,
+        workspaceId,
+        value.title,
+        value.amount,
+        value.currency,
+        value.closeDate,
+        value.contactId,
+        value.companyId,
+        value.ownerId,
+        value.pipelineId,
+        value.stageId,
+        source,
+        dealSearchText({ title: value.title, currency: value.currency, source }),
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "deal", dealId, actor, `Added ${value.title}`);
+    }
+    return rowToDeal(this.dealRowHome(workspaceId, dealId)!);
+  }
+
+  moveDealStage(workspaceId: string, dealId: string, input: CrmStageInput, actor: CrmActor): CrmDeal {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(dealId) ? this.dealRowHome(workspaceId, dealId) : null;
+    if (!row) throw new CrmError(404, "Deal not found in this workspace.");
+    const existing = rowToDeal(row);
+    const pipelineId = input.pipelineId || existing.pipelineId;
+    const pipeline = this.requirePipeline(workspaceId, pipelineId);
+    const stageId = typeof input.stageId === "string" ? input.stageId : "";
+    if (!isCrmId(stageId)) throw new CrmError(400, "Choose a stage.", { stageId: "Choose a stage." });
+    const stage = this.requireStageInPipeline(pipeline, stageId);
+    if (existing.pipelineId === pipeline.id && existing.stageId === stage.id) return existing;
+    const oldName = this.stageName(existing.stageId) || "Previous";
+    const at = this.now();
+    this.run(
+      "UPDATE crm_deals SET pipeline_id = ?, stage_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      pipeline.id,
+      stage.id,
+      actor.id,
+      at,
+      existing.id,
+    );
+    this.audit(workspaceId, "stage_move", "deal", existing.id, actor, `${oldName} → ${stage.name}`);
+    return rowToDeal(this.dealRowHome(workspaceId, existing.id)!);
+  }
+
+  removeDeal(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "delete deals");
+    const row = isCrmId(id) ? this.dealRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Deal not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_notes SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE record_type = 'deal' AND record_id = ? AND deleted_at IS NULL", at, at, id);
+    this.run("UPDATE crm_deals SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
+    this.audit(workspaceId, "delete", "deal", id, actor, `Deleted ${str(row.title)}`);
+    return { ok: true };
+  }
+
+  listPipelines(workspaceId: string): CrmPipeline[] {
+    this.ensureWorkspace(workspaceId);
+    return this.pipelinesOf(workspaceId);
+  }
+
+  createPipeline(workspaceId: string, name: unknown, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "add pipelines");
+    this.ensureWorkspace(workspaceId, actor);
+    const checked = validatePipelineName(name);
+    if (!checked.ok) throw new CrmError(400, checked.error, { name: checked.error });
+    const pipelines = this.pipelinesOf(workspaceId);
+    if (pipelines.length >= CRM_MAX_PIPELINES) throw new CrmError(400, `Use at most ${CRM_MAX_PIPELINES} pipelines.`);
+    if (pipelines.some((item) => item.name.toLowerCase() === checked.value.toLowerCase())) {
+      throw new CrmError(409, "A pipeline with this name already exists.", { name: "Choose another name." });
+    }
+    const id = randomUUID();
+    const at = this.now();
+    const position = pipelines.reduce((max, item) => Math.max(max, item.position), -1) + 1;
+    this.run(
+      `INSERT INTO crm_pipelines (id, workspace_id, name, is_default, position, created_by, updated_by, created_at, updated_at, revision)
+       VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, 1)`,
+      id,
+      workspaceId,
+      checked.value,
+      position,
+      actor.id,
+      actor.id,
+      at,
+      at,
+    );
+    CRM_DEFAULT_STAGES.forEach((stageName, index) => {
+      this.run(
+        "INSERT INTO crm_stages (id, pipeline_id, workspace_id, name, position) VALUES (?, ?, ?, ?, ?)",
+        randomUUID(),
+        id,
+        workspaceId,
+        stageName,
+        index,
+      );
+    });
+    this.audit(workspaceId, "pipeline_create", "pipeline", id, actor, `Added pipeline ${checked.value}`);
+    return this.requirePipeline(workspaceId, id);
+  }
+
+  updatePipeline(workspaceId: string, id: string, name: unknown, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "edit pipelines");
+    const pipeline = this.requirePipeline(workspaceId, id);
+    const checked = validatePipelineName(name);
+    if (!checked.ok) throw new CrmError(400, checked.error, { name: checked.error });
+    const duplicate = this.pipelinesOf(workspaceId).find(
+      (item) => item.id !== pipeline.id && item.name.toLowerCase() === checked.value.toLowerCase(),
+    );
+    if (duplicate) throw new CrmError(409, "A pipeline with this name already exists.", { name: "Choose another name." });
+    const at = this.now();
+    this.run(
+      "UPDATE crm_pipelines SET name = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      checked.value,
+      actor.id,
+      at,
+      id,
+    );
+    this.audit(workspaceId, "pipeline_update", "pipeline", id, actor, `Renamed pipeline to ${checked.value}`);
+    return this.requirePipeline(workspaceId, id);
+  }
+
+  setDefaultPipeline(workspaceId: string, id: string, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "change the default pipeline");
+    this.requirePipeline(workspaceId, id);
+    const at = this.now();
+    this.run("UPDATE crm_pipelines SET is_default = 0, updated_at = ? WHERE workspace_id = ? AND deleted_at IS NULL AND is_default = 1", at, workspaceId);
+    this.run(
+      "UPDATE crm_pipelines SET is_default = 1, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      actor.id,
+      at,
+      id,
+    );
+    this.audit(workspaceId, "pipeline_default", "pipeline", id, actor, `Set default pipeline ${this.requirePipeline(workspaceId, id).name}`);
+    return this.requirePipeline(workspaceId, id);
+  }
+
+  removePipeline(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "delete pipelines");
+    const pipeline = this.requirePipeline(workspaceId, id);
+    const pipelines = this.pipelinesOf(workspaceId);
+    if (pipelines.length <= 1) throw new CrmError(409, "Keep at least one pipeline.");
+    const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND pipeline_id = ? AND deleted_at IS NULL", workspaceId, id)?.n);
+    if (deals > 0) throw new CrmError(409, "Move or delete the deals in this pipeline first.");
+    const at = this.now();
+    this.run("DELETE FROM crm_stages WHERE pipeline_id = ?", id);
+    this.run(
+      "UPDATE crm_pipelines SET deleted_at = ?, is_default = 0, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      at,
+      actor.id,
+      at,
+      id,
+    );
+    if (pipeline.isDefault) {
+      const next = pipelines.find((item) => item.id !== id);
+      if (next) this.run("UPDATE crm_pipelines SET is_default = 1, updated_at = ? WHERE id = ?", at, next.id);
+    }
+    this.audit(workspaceId, "pipeline_delete", "pipeline", id, actor, `Deleted pipeline ${pipeline.name}`);
+    return { ok: true };
+  }
+
+  addStage(workspaceId: string, pipelineId: string, name: unknown, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "edit stages");
+    const pipeline = this.requirePipeline(workspaceId, pipelineId);
+    const checked = validateStageName(name);
+    if (!checked.ok) throw new CrmError(400, checked.error, { name: checked.error });
+    if (pipeline.stages.length >= CRM_MAX_STAGES) throw new CrmError(400, `Use at most ${CRM_MAX_STAGES} stages.`);
+    if (pipeline.stages.some((stage) => stage.name.toLowerCase() === checked.value.toLowerCase())) {
+      throw new CrmError(409, "A stage with this name already exists in this pipeline.", { name: "Choose another name." });
+    }
+    const id = randomUUID();
+    const position = pipeline.stages.reduce((max, stage) => Math.max(max, stage.position), -1) + 1;
+    this.run("INSERT INTO crm_stages (id, pipeline_id, workspace_id, name, position) VALUES (?, ?, ?, ?, ?)", id, pipeline.id, workspaceId, checked.value, position);
+    this.run("UPDATE crm_pipelines SET updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, this.now(), pipeline.id);
+    this.audit(workspaceId, "stage_add", "pipeline", pipeline.id, actor, `Added stage ${checked.value}`);
+    return this.requirePipeline(workspaceId, pipeline.id);
+  }
+
+  renameStage(workspaceId: string, stageId: string, name: unknown, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "edit stages");
+    const found = isCrmId(stageId)
+      ? this.get(
+          `SELECT s.* FROM crm_stages s JOIN crm_pipelines p ON p.id = s.pipeline_id WHERE s.id = ? AND p.workspace_id = ? AND p.deleted_at IS NULL`,
+          stageId,
+          workspaceId,
+        )
+      : undefined;
+    if (!found) throw new CrmError(404, "Stage not found.");
+    const pipeline = this.requirePipeline(workspaceId, str(found.pipeline_id));
+    const checked = validateStageName(name);
+    if (!checked.ok) throw new CrmError(400, checked.error, { name: checked.error });
+    if (pipeline.stages.some((stage) => stage.id !== stageId && stage.name.toLowerCase() === checked.value.toLowerCase())) {
+      throw new CrmError(409, "A stage with this name already exists in this pipeline.", { name: "Choose another name." });
+    }
+    this.run("UPDATE crm_stages SET name = ? WHERE id = ?", checked.value, stageId);
+    this.run("UPDATE crm_pipelines SET updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, this.now(), pipeline.id);
+    this.audit(workspaceId, "stage_rename", "pipeline", pipeline.id, actor, `Renamed stage ${str(found.name)} to ${checked.value}`);
+    return this.requirePipeline(workspaceId, pipeline.id);
+  }
+
+  removeStage(workspaceId: string, stageId: string, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "edit stages");
+    const found = isCrmId(stageId)
+      ? this.get(
+          `SELECT s.* FROM crm_stages s JOIN crm_pipelines p ON p.id = s.pipeline_id WHERE s.id = ? AND p.workspace_id = ? AND p.deleted_at IS NULL`,
+          stageId,
+          workspaceId,
+        )
+      : undefined;
+    if (!found) throw new CrmError(404, "Stage not found.");
+    const pipeline = this.requirePipeline(workspaceId, str(found.pipeline_id));
+    if (pipeline.stages.length <= 1) throw new CrmError(409, "Keep at least one stage in a pipeline.");
+    const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND stage_id = ? AND deleted_at IS NULL", workspaceId, stageId)?.n);
+    if (deals > 0) throw new CrmError(409, "Move or delete the deals in this stage first.");
+    this.run("DELETE FROM crm_stages WHERE id = ?", stageId);
+    pipeline.stages
+      .filter((stage) => stage.id !== stageId)
+      .sort((a, b) => a.position - b.position)
+      .forEach((stage, position) => this.run("UPDATE crm_stages SET position = ? WHERE id = ?", position, stage.id));
+    this.run("UPDATE crm_pipelines SET updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, this.now(), pipeline.id);
+    this.audit(workspaceId, "stage_delete", "pipeline", pipeline.id, actor, `Deleted stage ${str(found.name)}`);
+    return this.requirePipeline(workspaceId, pipeline.id);
+  }
+
+  reorderStages(workspaceId: string, pipelineId: string, stageIds: unknown, actor: CrmActor): CrmPipeline {
+    requireActor(actor);
+    requireAdmin(actor, "edit stages");
+    const pipeline = this.requirePipeline(workspaceId, pipelineId);
+    if (!Array.isArray(stageIds) || stageIds.some((id) => !isCrmId(id))) {
+      throw new CrmError(400, "Send the stage order as a list of stage ids.");
+    }
+    const ids = stageIds as string[];
+    const current = new Set(pipeline.stages.map((stage) => stage.id));
+    if (ids.length !== pipeline.stages.length || new Set(ids).size !== ids.length || ids.some((id) => !current.has(id))) {
+      throw new CrmError(400, "Stage order must list every stage in this pipeline once.");
+    }
+    ids.forEach((id, position) => this.run("UPDATE crm_stages SET position = ? WHERE id = ?", position, id));
+    this.run("UPDATE crm_pipelines SET updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, this.now(), pipeline.id);
+    this.audit(workspaceId, "stage_reorder", "pipeline", pipeline.id, actor, "Reordered stages");
+    return this.requirePipeline(workspaceId, pipeline.id);
+  }
+
+  addNote(workspaceId: string, input: CrmNoteInput, actor: CrmActor): CrmNote {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const recordType = input.recordType === "contact" || input.recordType === "company" || input.recordType === "deal" ? input.recordType : null;
+    if (!recordType) throw new CrmError(400, "Choose a contact, company or deal for this note.");
+    const recordId = typeof input.recordId === "string" ? input.recordId : "";
+    if (!isCrmId(recordId)) throw new CrmError(400, "Choose a record for this note.");
+    this.requireNoteTarget(workspaceId, recordType, recordId, actor);
+    const checked = validateNoteInput({ body: input.body, pinned: input.pinned === true });
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the note.", checked.errors);
+    const id = randomUUID();
+    const at = this.now();
+    this.run(
+      `INSERT INTO crm_notes (id, workspace_id, record_type, record_id, body, pinned, author_id, author_name, source, created_at, updated_at, revision)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      id,
+      workspaceId,
+      recordType,
+      recordId,
+      checked.value.body,
+      checked.value.pinned ? 1 : 0,
+      actor.id,
+      (actor.name || actor.id).slice(0, 80),
+      sourceOf(actor),
+      at,
+      at,
+    );
+    this.audit(workspaceId, "note_add", recordType, recordId, actor, checked.value.body.slice(0, 80));
+    return rowToNote(this.noteRow(workspaceId, id)!);
+  }
+
+  private requireNoteTarget(workspaceId: string, recordType: string, recordId: string, actor: CrmActor): void {
+    if (recordType === "contact" || recordType === "company") {
+      const row = recordType === "contact" ? this.contactRowHome(workspaceId, recordId) : this.companyRowHome(workspaceId, recordId);
+      if (!row) {
+        const visible = recordType === "contact" ? this.contactRowVisible(workspaceId, recordId) : this.companyRowVisible(workspaceId, recordId);
+        if (visible && actor) throw new CrmError(403, "Open this shared record in its home workspace to add notes.");
+        throw new CrmError(404, "Record not found.");
+      }
+      return;
+    }
+    if (recordType === "deal") {
+      if (!this.dealRowHome(workspaceId, recordId)) throw new CrmError(404, "Deal not found.");
+      return;
+    }
+    throw new CrmError(400, "Choose a contact, company or deal for this note.");
+  }
+
+  listNotes(workspaceId: string, query: CrmListQuery = {}): CrmList<CrmNote> {
+    this.ensureWorkspace(workspaceId);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["workspace_id = ?", "deleted_at IS NULL"];
+    const params: SqlParam[] = [workspaceId];
+    if (query.recordType) {
+      where.push("record_type = ?");
+      params.push(query.recordType);
+    }
+    if (query.recordId) {
+      where.push("record_id = ?");
+      params.push(query.recordId);
+    }
+    for (const term of searchTerms(query.q)) {
+      where.push("lower(body) LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(term)}%`);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_notes WHERE ${clause}`, ...params)?.n);
+    const rows = this.all(
+      `SELECT * FROM crm_notes WHERE ${clause} ORDER BY pinned DESC, created_at DESC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map(rowToNote), total, page, limit, hasMore: page * limit < total };
+  }
+
+  updateNote(workspaceId: string, id: string, payload: Record<string, unknown>, actor: CrmActor): CrmNote {
+    requireActor(actor);
+    requirePerson(actor, "edit notes");
+    const row = isCrmId(id) ? this.noteRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Note not found.");
+    const existing = rowToNote(row);
+    if (!isAdmin(actor) && existing.authorId !== actor.id) throw new CrmError(403, "Only the author or an admin can edit this note.");
+    const merged = {
+      body: payload.body !== undefined ? payload.body : existing.body,
+      pinned: payload.pinned !== undefined ? payload.pinned === true : existing.pinned,
+    };
+    const checked = validateNoteInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the note.", checked.errors);
+    const at = this.now();
+    this.run(
+      "UPDATE crm_notes SET body = ?, pinned = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      checked.value.body,
+      checked.value.pinned ? 1 : 0,
+      at,
+      id,
+    );
+    this.audit(workspaceId, "note_update", existing.recordType, existing.recordId, actor, checked.value.body.slice(0, 80));
+    return rowToNote(this.noteRow(workspaceId, id)!);
+  }
+
+  removeNote(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requirePerson(actor, "delete notes");
+    const row = isCrmId(id) ? this.noteRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Note not found.");
+    const existing = rowToNote(row);
+    if (!isAdmin(actor) && existing.authorId !== actor.id) throw new CrmError(403, "Only the author or an admin can delete this note.");
+    const at = this.now();
+    this.run("UPDATE crm_notes SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
+    this.audit(workspaceId, "note_delete", existing.recordType, existing.recordId, actor, "Deleted a note");
+    return { ok: true };
+  }
+
+  mailLookup(workspaceId: string, input: { mailbox?: unknown; threadKey?: unknown; email?: unknown }): CrmMailLookup {
+    this.ensureWorkspace(workspaceId);
+    const mailbox = normalizeEmail(input.mailbox);
+    const threadKey = typeof input.threadKey === "string" ? input.threadKey.trim() : "";
+    const email = normalizeEmail(input.email);
+    let linked: CrmContact[] = [];
+    if (mailbox && threadKey) {
+      linked = this.all(
+        `SELECT c.* FROM crm_mail_links l JOIN crm_contacts c ON c.id = l.contact_id
+         WHERE l.workspace_id = ? AND l.mailbox = ? AND l.thread_key = ? AND c.deleted_at IS NULL
+         ORDER BY l.last_at DESC LIMIT 10`,
+        workspaceId,
+        mailbox,
+        threadKey,
+      ).map(rowToContact);
+    }
+    const matches = email ? this.contactsMatchingEmail(workspaceId, email, 10) : [];
+    return { linked, matches };
+  }
+
+  addToCrmFromMail(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmMailAddResult {
+    requireActor(actor);
+    requirePerson(actor, "add mail to the CRM");
+    this.ensureWorkspace(workspaceId, actor);
+    const checked = validateMailLinkInput(payload);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the message details.", checked.errors);
+    const value = checked.value;
+    const at = this.now();
+    let contact: CrmContact;
+    let createdContact = false;
+    if (value.contactId) {
+      const row = this.contactRowVisible(workspaceId, value.contactId);
+      if (!row) throw new CrmError(404, "Contact not found.");
+      contact = rowToContact(row);
+    } else {
+      const existing = this.contactsMatchingEmail(workspaceId, value.email, 1)[0] ?? null;
+      if (existing) {
+        contact = existing;
+      } else {
+        const name = value.name || (value.email.split("@")[0] ?? "").slice(0, 120) || "Unnamed contact";
+        const input = validateContactInput({ name, email: value.email, status: "lead", scope: "workspace" });
+        if (!input.ok) throw new CrmError(400, Object.values(input.errors)[0] ?? "Check the contact details.", input.errors);
+        contact = this.saveContact(
+          workspaceId,
+          null,
+          { ...input.value, ownerId: actor.id },
+          actor,
+          { source: "mail" },
+        );
+        createdContact = true;
+      }
+    }
+    const existingLink = this.get(
+      "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?",
+      workspaceId,
+      value.mailbox,
+      value.threadKey,
+      contact.id,
+    );
+    let link: CrmMailLink;
+    if (existingLink) {
+      this.run(
+        "UPDATE crm_mail_links SET folder = ?, uid = ?, subject = ?, last_at = ? WHERE id = ?",
+        value.folder,
+        value.uid,
+        value.subject,
+        value.lastAt || at,
+        str(existingLink.id),
+      );
+      link = rowToMailLink(this.get("SELECT * FROM crm_mail_links WHERE id = ?", str(existingLink.id))!);
+    } else {
+      const linkId = randomUUID();
+      this.run(
+        `INSERT INTO crm_mail_links (id, workspace_id, contact_id, mailbox, folder, uid, thread_key, subject, last_at, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        linkId,
+        workspaceId,
+        contact.id,
+        value.mailbox,
+        value.folder,
+        value.uid,
+        value.threadKey,
+        value.subject,
+        value.lastAt || at,
+        actor.id,
+        at,
+      );
+      link = rowToMailLink(this.get("SELECT * FROM crm_mail_links WHERE id = ?", linkId)!);
+    }
+    if (!existingLink) {
+      this.audit(workspaceId, "mail_link", "contact", contact.id, actor, value.subject ? `Linked mail: ${value.subject}` : "Linked mail thread");
+    }
+    return {
+      contact,
+      link,
+      createdContact,
+      undo: { contactId: contact.id, linkId: link.id, createdContact },
+    };
+  }
+
+  undoMailAdd(
+    workspaceId: string,
+    payload: { contactId?: unknown; linkId?: unknown; createdContact?: unknown },
+    actor: CrmActor,
+  ): { ok: true; removedContact: boolean } {
+    requireActor(actor);
+    requirePerson(actor, "undo adding mail to the CRM");
+    const contactId = typeof payload.contactId === "string" ? payload.contactId : "";
+    const linkId = typeof payload.linkId === "string" ? payload.linkId : "";
+    const createdContact = payload.createdContact === true;
+    if (!isCrmId(contactId) || !isCrmId(linkId)) throw new CrmError(400, "Nothing to undo.");
+    const linkRow = this.get(
+      "SELECT * FROM crm_mail_links WHERE id = ? AND workspace_id = ? AND contact_id = ?",
+      linkId,
+      workspaceId,
+      contactId,
+    );
+    if (!linkRow) throw new CrmError(404, "This mail link was already removed.");
+    if (str(linkRow.created_by) !== actor.id) throw new CrmError(403, "Only the person who added this link can undo it.");
+    const contactRow = this.contactRowHome(workspaceId, contactId);
+    if (!contactRow) {
+      this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
+      return { ok: true, removedContact: false };
+    }
+    const contact = rowToContact(contactRow);
+    const at = this.now();
+    if (createdContact) {
+      const otherLinks = num(this.get("SELECT COUNT(*) AS n FROM crm_mail_links WHERE contact_id = ? AND id <> ?", contactId, linkId)?.n);
+      const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE contact_id = ? AND deleted_at IS NULL", contactId)?.n);
+      const notes = num(this.get("SELECT COUNT(*) AS n FROM crm_notes WHERE record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", contactId)?.n);
+      if (contact.createdBy !== actor.id || contact.revision !== 1 || otherLinks > 0 || deals > 0 || notes > 0) {
+        throw new CrmError(409, "This contact has changed since it was added, so Undo is no longer available.");
+      }
+      this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
+      this.run("UPDATE crm_contacts SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, contactId);
+      this.audit(workspaceId, "mail_undo", "contact", contactId, actor, "Undid mail add");
+      return { ok: true, removedContact: true };
+    }
+    this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
+    this.audit(workspaceId, "mail_unlink", "contact", contactId, actor, "Removed mail link");
+    return { ok: true, removedContact: false };
+  }
+
+  auditEntries(workspaceId: string, recordType: CrmRecordType, recordId: string, limit = 30): CrmAuditEntry[] {
+    return this.auditFor(workspaceId, recordType, recordId, Math.min(Math.max(limit, 1), 100));
+  }
+
+  exportCsv(
+    workspaceId: string,
+    type: unknown,
+    query: CrmListQuery,
+    actor: CrmActor,
+  ): { filename: string; csv: string; count: number } {
+    requireActor(actor);
+    requireAdmin(actor, "export CRM data");
+    this.ensureWorkspace(workspaceId);
+    if (type !== "contacts" && type !== "companies" && type !== "deals") throw new CrmError(400, "type must be contacts, companies or deals.");
+    const importType: CrmImportType = type;
+    const rows: (string | number | null)[][] = [[...CRM_CSV_COLUMNS[importType]]];
+    if (importType === "contacts") {
+      const list = this.listContacts(workspaceId, { ...query, page: 1, limit: CRM_MAX_PAGE_SIZE });
+      const items: CrmContact[] = [...list.items];
+      for (let page = 2; list.hasMore && items.length < CRM_MAX_EXPORT_ROWS; page += 1) {
+        const next = this.listContacts(workspaceId, { ...query, page, limit: CRM_MAX_PAGE_SIZE });
+        if (!next.items.length) break;
+        items.push(...next.items);
+      }
+      const companies = new Map<string, string>();
+      for (const company of this.visibleCompanies(workspaceId, CRM_MAX_EXPORT_ROWS)) companies.set(company.id, company.name);
+      for (const contact of items.slice(0, CRM_MAX_EXPORT_ROWS)) {
+        rows.push([
+          contact.name,
+          contact.email,
+          contact.phones[0] ?? "",
+          contact.title,
+          contact.companyId ? companies.get(contact.companyId) ?? "" : "",
+          contact.status,
+          contact.tags.join("; "),
+          contact.scope,
+        ]);
+      }
+    } else if (importType === "companies") {
+      const list = this.listCompanies(workspaceId, { ...query, page: 1, limit: CRM_MAX_PAGE_SIZE });
+      const items: CrmCompany[] = [...list.items];
+      for (let page = 2; list.hasMore && items.length < CRM_MAX_EXPORT_ROWS; page += 1) {
+        const next = this.listCompanies(workspaceId, { ...query, page, limit: CRM_MAX_PAGE_SIZE });
+        if (!next.items.length) break;
+        items.push(...next.items);
+      }
+      for (const company of items.slice(0, CRM_MAX_EXPORT_ROWS)) {
+        rows.push([
+          company.name,
+          company.domain,
+          company.website,
+          company.phone,
+          company.address,
+          company.tags.join("; "),
+          company.scope,
+        ]);
+      }
+    } else {
+      const list = this.listDeals(workspaceId, { ...query, page: 1, limit: CRM_MAX_PAGE_SIZE });
+      const items: CrmDeal[] = [...list.items];
+      for (let page = 2; list.hasMore && items.length < CRM_MAX_EXPORT_ROWS; page += 1) {
+        const next = this.listDeals(workspaceId, { ...query, page, limit: CRM_MAX_PAGE_SIZE });
+        if (!next.items.length) break;
+        items.push(...next.items);
+      }
+      const pipelines = this.pipelinesOf(workspaceId);
+      const stageNames = new Map<string, string>();
+      const pipelineNames = new Map<string, string>();
+      for (const pipeline of pipelines) {
+        pipelineNames.set(pipeline.id, pipeline.name);
+        for (const stage of pipeline.stages) stageNames.set(stage.id, stage.name);
+      }
+      const contactNames = new Map<string, string>();
+      for (const contact of this.visibleContacts(workspaceId, CRM_MAX_EXPORT_ROWS)) contactNames.set(contact.id, contact.email || contact.name);
+      const companyNames = new Map<string, string>();
+      for (const company of this.visibleCompanies(workspaceId, CRM_MAX_EXPORT_ROWS)) companyNames.set(company.id, company.name);
+      for (const deal of items.slice(0, CRM_MAX_EXPORT_ROWS)) {
+        rows.push([
+          deal.title,
+          formatMinorInput(deal.amount),
+          deal.currency,
+          pipelineNames.get(deal.pipelineId) ?? "",
+          stageNames.get(deal.stageId) ?? "",
+          deal.contactId ? contactNames.get(deal.contactId) ?? "" : "",
+          deal.companyId ? companyNames.get(deal.companyId) ?? "" : "",
+          deal.closeDate ?? "",
+        ]);
+      }
+    }
+    const date = new Date(this.now()).toISOString().slice(0, 10);
+    return { filename: `crm-${importType}-${date}.csv`, csv: toCsv(rows), count: rows.length - 1 };
+  }
+
+  private workspaceExport(workspaceId: string): CrmWorkspaceExport {
+    const pipelines = this.pipelinesOf(workspaceId);
+    const contacts = this.all("SELECT * FROM crm_contacts WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at", workspaceId).map(rowToContact);
+    const companies = this.all("SELECT * FROM crm_companies WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at", workspaceId).map(rowToCompany);
+    const deals = this.all("SELECT * FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at", workspaceId).map(rowToDeal);
+    const notes = this.all("SELECT * FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY created_at", workspaceId).map(rowToNote);
+    const mailLinks = this.all("SELECT * FROM crm_mail_links WHERE workspace_id = ? ORDER BY created_at", workspaceId).map(rowToMailLink);
+    return { workspaceId, pipelines, contacts, companies, deals, notes, mailLinks };
+  }
+
+  exportJson(workspaceId: string, includeAll: boolean, actor: CrmActor): CrmExport {
+    requireActor(actor);
+    requireAdmin(actor, "export CRM data");
+    this.ensureWorkspace(workspaceId, actor);
+    const workspaces: Record<string, CrmWorkspaceExport> = {};
+    if (includeAll) {
+      const ids = new Set<string>([workspaceId]);
+      const tables = ["crm_pipelines", "crm_contacts", "crm_companies", "crm_deals", "crm_notes", "crm_mail_links"];
+      for (const table of tables) {
+        for (const row of this.all(`SELECT DISTINCT workspace_id FROM ${table}`)) ids.add(str(row.workspace_id));
+      }
+      for (const id of [...ids].sort()) {
+        if (!id) continue;
+        if (id !== workspaceId && !this.get("SELECT id FROM crm_pipelines WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1", id)) continue;
+        workspaces[id] = this.workspaceExport(id);
+      }
+    } else {
+      workspaces[workspaceId] = this.workspaceExport(workspaceId);
+    }
+    return {
+      format: CRM_EXPORT_FORMAT,
+      version: CRM_SCHEMA_VERSION,
+      exportedAt: this.now(),
+      scope: includeAll ? "organisation" : "workspace",
+      workspaces,
+    };
+  }
+
+  private importHeaders(type: CrmImportType, headerRow: string[]): { headers: string[]; index: Record<string, number> } {
+    const headers = headerRow.map(normalizeCsvHeader);
+    const aliases: Record<CrmImportType, Record<string, string[]>> = {
+      contacts: {
+        name: ["name", "full_name", "contact", "contact_name"],
+        email: ["email", "e_mail", "mail"],
+        phone: ["phone", "mobile", "phone_number"],
+        title: ["title", "job_title", "role"],
+        company: ["company", "company_name", "organisation", "organization"],
+        status: ["status"],
+        tags: ["tags"],
+        scope: ["scope", "sharing"],
+      },
+      companies: {
+        name: ["name", "company", "company_name"],
+        domain: ["domain", "domain_name"],
+        website: ["website", "url", "site"],
+        phone: ["phone", "mobile"],
+        address: ["address"],
+        tags: ["tags"],
+        scope: ["scope", "sharing"],
+      },
+      deals: {
+        title: ["title", "name", "deal", "deal_title"],
+        amount: ["amount", "value", "deal_value"],
+        currency: ["currency"],
+        pipeline: ["pipeline"],
+        stage: ["stage"],
+        contact_email: ["contact_email", "contact", "email"],
+        company: ["company", "company_name"],
+        close_date: ["close_date", "closedate", "close date"],
+      },
+    };
+    const index: Record<string, number> = {};
+    for (const [key, names] of Object.entries(aliases[type])) {
+      const found = csvColumn(headers, names);
+      if (found >= 0) index[key] = found;
+    }
+    return { headers, index };
+  }
+
+  private parseImportRows(type: CrmImportType, csv: string): { rowCount: number; rows: { line: number; values: Record<string, string>; raw: Record<string, string> }[]; headers: string[]; index: Record<string, number> } {
+    if (typeof csv !== "string" || !csv.trim()) throw new CrmError(400, "The CSV file is empty.");
+    if (Buffer.byteLength(csv, "utf8") > CRM_MAX_IMPORT_BYTES) throw new CrmError(413, "The CSV file is larger than 10 MB.");
+    const table = parseCsv(csv).filter((row) => row.some((cell) => cell.trim() !== ""));
+    if (table.length < 1) throw new CrmError(400, "The CSV file is empty.");
+    const headerRow = table[0]!;
+    const { headers, index } = this.importHeaders(type, headerRow);
+    if (type === "contacts" && index.name === undefined && index.email === undefined) {
+      throw new CrmError(400, "The contacts CSV needs a name or email column.");
+    }
+    if (type === "companies" && index.name === undefined) throw new CrmError(400, "The companies CSV needs a name column.");
+    if (type === "deals" && index.title === undefined) throw new CrmError(400, "The deals CSV needs a title column.");
+    if (table.length - 1 > CRM_MAX_IMPORT_ROWS) throw new CrmError(400, `Use at most ${CRM_MAX_IMPORT_ROWS} rows per import.`);
+    const rows = table.slice(1).map((cells, offset) => {
+      const values: Record<string, string> = {};
+      for (const key of Object.keys(index)) values[key] = (cells[index[key]!] ?? "").trim().slice(0, 4000);
+      return { line: offset + 2, values, raw: Object.fromEntries(headers.map((header, i) => [header, (cells[i] ?? "").trim()])) };
+    });
+    return { rowCount: rows.length, rows, headers, index };
+  }
+
+  private evaluateImportRow(
+    workspaceId: string,
+    type: CrmImportType,
+    values: Record<string, string>,
+  ): { ok: true; value: Record<string, unknown>; duplicateOf?: string } | { ok: false; errors: string[]; duplicate: boolean; duplicateOf?: string } {
+    const errors: string[] = [];
+    let duplicateOf: string | undefined;
+    if (type === "contacts") {
+      const statusRaw = (values.status ?? "").trim().toLowerCase();
+      const status = statusRaw === "" ? "lead" : statusRaw === "lead" || statusRaw === "customer" ? statusRaw : "";
+      if (!status) errors.push("Status must be lead or customer.");
+      const scope = (values.scope ?? "").trim().toLowerCase();
+      if (scope && scope !== "workspace" && scope !== "organisation") errors.push("Scope must be workspace or organisation.");
+      const checked = validateContactInput({
+        name: values.name ?? "",
+        email: values.email ?? "",
+        phones: values.phone ? [values.phone] : [],
+        title: values.title ?? "",
+        status: status || "lead",
+        tags: values.tags ?? "",
+      });
+      if (!checked.ok) errors.push(...Object.values(checked.errors));
+      const value = checked.ok ? checked.value : null;
+      if (value) {
+        if (value.email) {
+          const existing = this.contactByEmail(workspaceId, value.email);
+          if (existing) duplicateOf = existing.id;
+        }
+        if (values.company) {
+          const company = this.companyByName(workspaceId, values.company);
+          if (!company) errors.push(`Company "${values.company}" was not found.`);
+        }
+        if (scope === "organisation") value.scope = "organisation";
+      }
+      if (errors.length) return { ok: false, errors, duplicate: false };
+      return { ok: true, value: { ...(value as Record<string, unknown>), companyName: values.company ?? "" }, ...(duplicateOf ? { duplicateOf } : {}) };
+    }
+    if (type === "companies") {
+      const scope = (values.scope ?? "").trim().toLowerCase();
+      if (scope && scope !== "workspace" && scope !== "organisation") errors.push("Scope must be workspace or organisation.");
+      const checked = validateCompanyInput({
+        name: values.name ?? "",
+        domain: values.domain ?? "",
+        website: values.website ?? "",
+        phone: values.phone ?? "",
+        address: values.address ?? "",
+        tags: values.tags ?? "",
+      });
+      if (!checked.ok) errors.push(...Object.values(checked.errors));
+      const value = checked.ok ? checked.value : null;
+      if (value) {
+        const domain = value.domain || normalizeDomain(values.website ?? "");
+        if (domain) {
+          const existing = this.companyByDomain(workspaceId, domain, false);
+          if (existing) duplicateOf = existing.id;
+        }
+        if (!duplicateOf) {
+          const byName = this.all(
+            "SELECT * FROM crm_companies WHERE workspace_id = ? AND deleted_at IS NULL AND lower(name) = ? LIMIT 1",
+            workspaceId,
+            value.name.toLowerCase(),
+          )[0];
+          if (byName) duplicateOf = str(byName.id);
+        }
+        if (scope === "organisation") value.scope = "organisation";
+      }
+      if (errors.length) return { ok: false, errors, duplicate: false };
+      return { ok: true, value: value as Record<string, unknown>, ...(duplicateOf ? { duplicateOf } : {}) };
+    }
+    // deals
+    const amountRaw = values.amount ?? "";
+    const amount = parseMoneyInput(amountRaw);
+    if (amountRaw && amount === null) errors.push("Amount is not a valid number.");
+    const currency = normalizeCurrency(values.currency ?? "");
+    if (!currency) errors.push("Currency must be a 3-letter code.");
+    const defaultPipeline = this.defaultPipeline(workspaceId);
+    let pipeline = defaultPipeline;
+    if (values.pipeline) {
+      const found = this.pipelinesOf(workspaceId).find((item) => item.name.toLowerCase() === values.pipeline.trim().toLowerCase());
+      if (!found) errors.push(`Pipeline "${values.pipeline}" was not found.`);
+      else pipeline = found;
+    }
+    let stage = pipeline.stages[0];
+    if (values.stage) {
+      const found = pipeline.stages.find((item) => item.name.toLowerCase() === values.stage.trim().toLowerCase());
+      if (!found) errors.push(`Stage "${values.stage}" was not found in pipeline "${pipeline.name}".`);
+      else stage = found;
+    }
+    let contactId: string | null = null;
+    if (values.contact_email) {
+      const contact = this.contactByEmail(workspaceId, values.contact_email, true);
+      if (!contact) errors.push(`Contact "${values.contact_email}" was not found.`);
+      else contactId = contact.id;
+    }
+    let companyId: string | null = null;
+    if (values.company) {
+      const company = this.companyByName(workspaceId, values.company);
+      if (!company) errors.push(`Company "${values.company}" was not found.`);
+      else companyId = company.id;
+    }
+    let closeDate: string | null = null;
+    if (values.close_date) {
+      const parsed = normalizeDate(values.close_date);
+      if (!parsed) errors.push("Close date must be YYYY-MM-DD.");
+      else closeDate = parsed;
+    }
+    if (!stage) errors.push("The pipeline has no stages.");
+    const checked = validateDealInput({
+      title: values.title ?? "",
+      amount: amountRaw && amount !== null ? amountRaw : null,
+      currency: currency ?? CRM_DEFAULT_CURRENCY,
+      closeDate,
+      contactId,
+      companyId,
+      pipelineId: pipeline.id,
+      stageId: stage?.id ?? "",
+    });
+    if (!checked.ok) errors.push(...Object.values(checked.errors));
+    if (errors.length) return { ok: false, errors, duplicate: false };
+    return { ok: true, value: { ...(checked.ok ? checked.value : {}), pipelineName: pipeline.name, stageName: stage?.name ?? "" } };
+  }
+
+  previewImport(workspaceId: string, type: unknown, csv: unknown, actor: CrmActor): CrmCsvPreview {
+    requireActor(actor);
+    requireAdmin(actor, "import CRM data");
+    this.ensureWorkspace(workspaceId, actor);
+    if (type !== "contacts" && type !== "companies" && type !== "deals") throw new CrmError(400, "type must be contacts, companies or deals.");
+    const importType: CrmImportType = type;
+    const parsed = this.parseImportRows(importType, typeof csv === "string" ? csv : "");
+    const sample: CrmCsvPreviewRow[] = [];
+    let valid = 0;
+    let invalid = 0;
+    let duplicates = 0;
+    const seenKeys = new Set<string>();
+    for (const row of parsed.rows) {
+      const checked = this.evaluateImportRow(workspaceId, importType, row.values);
+      let duplicate = false;
+      let duplicateOf: string | undefined;
+      if (checked.ok) {
+        duplicate = !!checked.duplicateOf;
+        duplicateOf = checked.duplicateOf;
+        const key =
+          importType === "contacts"
+            ? (row.values.email ?? "").toLowerCase()
+            : importType === "companies"
+              ? (row.values.domain || row.values.name || "").toLowerCase()
+              : "";
+        if (key) {
+          if (seenKeys.has(key)) {
+            duplicate = true;
+            duplicateOf = "earlier row in this file";
+          }
+          seenKeys.add(key);
+        }
+      }
+      const errors = checked.ok ? [] : checked.errors;
+      if (errors.length) invalid += 1;
+      else {
+        valid += 1;
+        if (duplicate) duplicates += 1;
+      }
+      if (sample.length < 20) {
+        sample.push({ line: row.line, values: row.values, errors, duplicate, ...(duplicateOf ? { duplicateOf } : {}) });
+      }
+    }
+    return { type: importType, rows: parsed.rowCount, valid, invalid, duplicates, columns: parsed.headers, sample };
+  }
+
+  commitImport(
+    workspaceId: string,
+    type: unknown,
+    csv: unknown,
+    duplicateMode: unknown,
+    actor: CrmActor,
+  ): CrmImportResult {
+    requireActor(actor);
+    requireAdmin(actor, "import CRM data");
+    this.ensureWorkspace(workspaceId, actor);
+    if (type !== "contacts" && type !== "companies" && type !== "deals") throw new CrmError(400, "type must be contacts, companies or deals.");
+    const importType: CrmImportType = type;
+    const mode = duplicateMode === "update" ? "update" : "skip";
+    const parsed = this.parseImportRows(importType, typeof csv === "string" ? csv : "");
+    const result: CrmImportResult = { type: importType, imported: 0, updated: 0, skipped: 0, invalid: 0, errors: [] };
+    for (const row of parsed.rows) {
+      try {
+        const checked = this.evaluateImportRow(workspaceId, importType, row.values);
+        if (!checked.ok) {
+          result.invalid += 1;
+          result.errors.push({ line: row.line, error: checked.errors.join(" ") });
+          continue;
+        }
+        const value = checked.value;
+        if (checked.duplicateOf) {
+          if (mode === "skip") {
+            result.skipped += 1;
+            continue;
+          }
+          if (importType === "contacts") {
+            const existing = this.contactRowHome(workspaceId, checked.duplicateOf);
+            if (existing) {
+              const company = value.companyName ? this.companyByName(workspaceId, str(value.companyName)) : null;
+              this.saveContact(workspaceId, checked.duplicateOf, {
+                ...(value.name ? { name: value.name } : {}),
+                ...(value.email !== undefined ? { email: value.email } : {}),
+                ...(value.phones !== undefined ? { phones: value.phones } : {}),
+                ...(value.title !== undefined ? { title: value.title } : {}),
+                ...(company ? { companyId: company.id } : {}),
+                ...(value.status !== undefined ? { status: value.status } : {}),
+                ...(value.tags !== undefined ? { tags: value.tags } : {}),
+                ...(value.scope !== undefined ? { scope: value.scope } : {}),
+              }, actor, { source: "import" });
+            }
+          } else if (importType === "companies") {
+            this.saveCompany(workspaceId, checked.duplicateOf, {
+              ...(value.name !== undefined ? { name: value.name } : {}),
+              ...(value.domain !== undefined ? { domain: value.domain } : {}),
+              ...(value.website !== undefined ? { website: value.website } : {}),
+              ...(value.phone !== undefined ? { phone: value.phone } : {}),
+              ...(value.address !== undefined ? { address: value.address } : {}),
+              ...(value.tags !== undefined ? { tags: value.tags } : {}),
+              ...(value.scope !== undefined ? { scope: value.scope } : {}),
+            }, actor, { source: "import" });
+          }
+          result.updated += 1;
+          continue;
+        }
+        if (importType === "contacts") {
+          const company = value.companyName ? this.companyByName(workspaceId, str(value.companyName)) : null;
+          this.saveContact(workspaceId, null, {
+            name: value.name,
+            email: value.email,
+            emails: value.emails,
+            phones: value.phones,
+            title: value.title,
+            companyId: company?.id ?? null,
+            ownerId: actor.id,
+            status: value.status,
+            tags: value.tags,
+            scope: value.scope,
+          }, actor, { source: "import" });
+        } else if (importType === "companies") {
+          this.saveCompany(workspaceId, null, {
+            name: value.name,
+            domain: value.domain,
+            website: value.website,
+            phone: value.phone,
+            address: value.address,
+            ownerId: actor.id,
+            tags: value.tags,
+            scope: value.scope,
+          }, actor, { source: "import" });
+        } else {
+          this.saveDeal(workspaceId, null, {
+            title: value.title,
+            amount: typeof value.amount === "number" ? formatMinorInput(value.amount) : null,
+            currency: value.currency,
+            closeDate: value.closeDate,
+            contactId: value.contactId,
+            companyId: value.companyId,
+            ownerId: actor.id,
+            pipelineId: value.pipelineId,
+            stageId: value.stageId,
+          }, actor, { source: "import" });
+        }
+        result.imported += 1;
+      } catch (error) {
+        result.invalid += 1;
+        result.errors.push({ line: row.line, error: error instanceof Error ? error.message : "Row failed." });
+      }
+    }
+    return result;
+  }
+
+  importJson(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmJsonImportResult {
+    requireActor(actor);
+    requireAdmin(actor, "import CRM data");
+    const data = (payload.data && typeof payload.data === "object" && !Array.isArray(payload.data) ? payload.data : payload) as Record<string, unknown>;
+    if (data.format !== CRM_EXPORT_FORMAT) throw new CrmError(400, "This is not a Knowaly CRM export file.");
+    const version = typeof data.version === "number" ? data.version : 0;
+    if (!Number.isInteger(version) || version < 1 || version > CRM_SCHEMA_VERSION) {
+      throw new CrmError(400, "This CRM export version is not supported.");
+    }
+    const workspacesRaw = data.workspaces;
+    if (!workspacesRaw || typeof workspacesRaw !== "object" || Array.isArray(workspacesRaw)) {
+      throw new CrmError(400, "This CRM export has no workspaces.");
+    }
+    const entries = Object.entries(workspacesRaw as Record<string, unknown>).filter(([, value]) => value && typeof value === "object" && !Array.isArray(value));
+    if (!entries.length) throw new CrmError(400, "This CRM export has no workspaces.");
+    const result: CrmJsonImportResult = { contacts: 0, companies: 0, deals: 0, notes: 0, pipelines: 0, skipped: 0 };
+    const explicitTarget = typeof payload.targetWorkspace === "string" && payload.targetWorkspace.trim() ? crmWorkspaceId(payload.targetWorkspace) : null;
+    const destinations = entries.map(([sourceId], index) => ({
+      sourceId,
+      targetWorkspace:
+        entries.length === 1 ? explicitTarget ?? workspaceId : (data.scope === "organisation" ? sourceId : explicitTarget ?? workspaceId) || workspaceId,
+      index,
+    }));
+    for (const destination of destinations) {
+      const source = (workspacesRaw as Record<string, unknown>)[destination.sourceId] as Record<string, unknown>;
+      const target = destination.targetWorkspace;
+      const hasPipelines = !!this.get("SELECT id FROM crm_pipelines WHERE workspace_id = ? AND deleted_at IS NULL LIMIT 1", target);
+      const exportedPipelines = Array.isArray(source.pipelines) ? source.pipelines : [];
+      const pipelineMap = new Map<string, string>();
+      const stageMap = new Map<string, string>();
+      let importedPipelines = 0;
+      let firstImported = true;
+      const at = this.now();
+      for (const rawPipeline of exportedPipelines) {
+        if (!rawPipeline || typeof rawPipeline !== "object" || Array.isArray(rawPipeline)) continue;
+        const p = rawPipeline as Record<string, unknown>;
+        const nameCheck = validatePipelineName(p.name);
+        if (!nameCheck.ok) {
+          result.skipped += 1;
+          continue;
+        }
+        const oldId = typeof p.id === "string" ? p.id : "";
+        const newId = randomUUID();
+        const isDefault = !hasPipelines && p.isDefault === true && firstImported ? 1 : 0;
+        const position = typeof p.position === "number" && Number.isFinite(p.position) ? Math.trunc(p.position) : importedPipelines;
+        this.run(
+          `INSERT INTO crm_pipelines (id, workspace_id, name, is_default, position, created_by, updated_by, created_at, updated_at, revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+          newId,
+          target,
+          nameCheck.value,
+          isDefault,
+          position,
+          actor.id,
+          actor.id,
+          typeof p.createdAt === "number" ? Math.trunc(p.createdAt) : at,
+          at,
+        );
+        if (oldId) pipelineMap.set(oldId, newId);
+        importedPipelines += 1;
+        firstImported = false;
+        const rawStages = Array.isArray(p.stages) ? p.stages : [];
+        let stagePosition = 0;
+        for (const rawStage of rawStages) {
+          if (!rawStage || typeof rawStage !== "object" || Array.isArray(rawStage)) continue;
+          const s = rawStage as Record<string, unknown>;
+          const stageName = validateStageName(s.name);
+          if (!stageName.ok) continue;
+          const newStageId = randomUUID();
+          this.run(
+            "INSERT INTO crm_stages (id, pipeline_id, workspace_id, name, position) VALUES (?, ?, ?, ?, ?)",
+            newStageId,
+            newId,
+            target,
+            stageName.value,
+            stagePosition,
+          );
+          if (typeof s.id === "string") stageMap.set(s.id, newStageId);
+          stagePosition += 1;
+        }
+      }
+      result.pipelines += importedPipelines;
+      if (!hasPipelines && importedPipelines > 0) {
+        const defaultRow = this.get("SELECT id FROM crm_pipelines WHERE workspace_id = ? AND is_default = 1 AND deleted_at IS NULL LIMIT 1", target);
+        if (!defaultRow) {
+          const first = this.get("SELECT id FROM crm_pipelines WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY position, created_at LIMIT 1", target);
+          if (first) this.run("UPDATE crm_pipelines SET is_default = 1 WHERE id = ?", str(first.id));
+        }
+      }
+      this.ensureWorkspace(target, actor);
+      const pipelineRows = this.pipelinesOf(target);
+      if (!pipelineMap.size && pipelineRows[0]) {
+        // Exports without pipelines: map any missing ids to the default pipeline below.
+      }
+      const companyMap = new Map<string, string>();
+      const rawCompanies = Array.isArray(source.companies) ? source.companies : [];
+      for (const raw of rawCompanies) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const c = raw as Record<string, unknown>;
+        const checked = validateCompanyInput(c);
+        if (!checked.ok) {
+          result.skipped += 1;
+          continue;
+        }
+        const value = checked.value;
+        const existing = value.domain ? this.companyByDomain(target, value.domain, false) : null;
+        if (existing) {
+          if (typeof c.id === "string") companyMap.set(c.id, existing.id);
+          result.skipped += 1;
+          continue;
+        }
+        const newId = randomUUID();
+        this.run(
+          `INSERT INTO crm_companies (id, workspace_id, scope, name, domain, website, phone, address, owner_id, tags, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, 1)`,
+          newId,
+          target,
+          value.scope ?? "workspace",
+          value.name,
+          value.domain,
+          value.website,
+          value.phone,
+          value.address,
+          value.ownerId,
+          JSON.stringify(value.tags),
+          companySearchText(value),
+          actor.id,
+          actor.id,
+          typeof c.createdAt === "number" ? Math.trunc(c.createdAt) : at,
+          at,
+        );
+        if (typeof c.id === "string") companyMap.set(c.id, newId);
+        result.companies += 1;
+      }
+      const contactMap = new Map<string, string>();
+      const rawContacts = Array.isArray(source.contacts) ? source.contacts : [];
+      for (const raw of rawContacts) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const c = raw as Record<string, unknown>;
+        const checked = validateContactInput(c);
+        if (!checked.ok) {
+          result.skipped += 1;
+          continue;
+        }
+        const value = checked.value;
+        if (value.email) {
+          const existing = this.contactByEmail(target, value.email);
+          if (existing) {
+            if (typeof c.id === "string") contactMap.set(c.id, existing.id);
+            result.skipped += 1;
+            continue;
+          }
+        }
+        const newId = randomUUID();
+        const companyId = typeof c.companyId === "string" ? companyMap.get(c.companyId) ?? null : null;
+        this.run(
+          `INSERT INTO crm_contacts (id, workspace_id, scope, name, email, emails, phones, title, company_id, owner_id, status, tags, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, 1)`,
+          newId,
+          target,
+          value.scope ?? "workspace",
+          value.name,
+          value.email,
+          JSON.stringify(value.emails),
+          JSON.stringify(value.phones),
+          value.title,
+          companyId,
+          value.ownerId,
+          value.status,
+          JSON.stringify(value.tags),
+          contactSearchText(value),
+          actor.id,
+          actor.id,
+          typeof c.createdAt === "number" ? Math.trunc(c.createdAt) : at,
+          at,
+        );
+        if (typeof c.id === "string") contactMap.set(c.id, newId);
+        result.contacts += 1;
+      }
+      const defaultPipeline = this.defaultPipeline(target);
+      const dealMap = new Map<string, string>();
+      const rawDeals = Array.isArray(source.deals) ? source.deals : [];
+      for (const raw of rawDeals) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const d = raw as Record<string, unknown>;
+        const oldPipelineId = typeof d.pipelineId === "string" ? d.pipelineId : "";
+        const newPipelineId = pipelineMap.get(oldPipelineId) ?? defaultPipeline.id;
+        const pipelineObj = this.pipelineOf(target, newPipelineId);
+        if (!pipelineObj) {
+          result.skipped += 1;
+          continue;
+        }
+        const oldStageId = typeof d.stageId === "string" ? d.stageId : "";
+        const newStageId = stageMap.get(oldStageId) ?? pipelineObj.stages[0]?.id ?? "";
+        const checked = validateDealInput({
+          ...d,
+          amount: typeof d.amount === "number" ? formatMinorInput(d.amount) : null,
+          pipelineId: newPipelineId,
+          stageId: newStageId,
+          contactId: typeof d.contactId === "string" ? contactMap.get(d.contactId) ?? null : null,
+          companyId: typeof d.companyId === "string" ? companyMap.get(d.companyId) ?? null : null,
+        });
+        if (!checked.ok) {
+          result.skipped += 1;
+          continue;
+        }
+        const value = checked.value;
+        const newId = randomUUID();
+        if (typeof d.id === "string") dealMap.set(d.id, newId);
+        this.run(
+          `INSERT INTO crm_deals (id, workspace_id, title, amount, currency, close_date, contact_id, company_id, owner_id, pipeline_id, stage_id, source, search_text, created_by, updated_by, created_at, updated_at, revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, ?, ?, ?, 1)`,
+          newId,
+          target,
+          value.title,
+          value.amount,
+          value.currency,
+          value.closeDate,
+          value.contactId,
+          value.companyId,
+          value.ownerId,
+          value.pipelineId,
+          value.stageId,
+          dealSearchText({ title: value.title, currency: value.currency, source: "import" }),
+          actor.id,
+          actor.id,
+          typeof d.createdAt === "number" ? Math.trunc(d.createdAt) : at,
+          at,
+        );
+        result.deals += 1;
+      }
+      const rawNotes = Array.isArray(source.notes) ? source.notes : [];
+      for (const raw of rawNotes) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+        const n = raw as Record<string, unknown>;
+        const recordType = n.recordType === "contact" || n.recordType === "company" || n.recordType === "deal" ? n.recordType : null;
+        const oldRecordId = typeof n.recordId === "string" ? n.recordId : "";
+        const newRecordId = recordType === "contact" ? contactMap.get(oldRecordId) : recordType === "company" ? companyMap.get(oldRecordId) : null;
+        const mappedDeal = recordType === "deal" ? dealMap.get(oldRecordId) ?? null : null;
+        const targetRecordId = newRecordId ?? mappedDeal;
+        const checked = validateNoteInput({ body: n.body, pinned: n.pinned === true });
+        if (!recordType || !targetRecordId || !checked.ok) {
+          result.skipped += 1;
+          continue;
+        }
+        this.run(
+          `INSERT INTO crm_notes (id, workspace_id, record_type, record_id, body, pinned, author_id, author_name, source, created_at, updated_at, revision)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'import', ?, ?, 1)`,
+          randomUUID(),
+          target,
+          recordType,
+          targetRecordId,
+          checked.value.body,
+          checked.value.pinned ? 1 : 0,
+          typeof n.authorId === "string" && n.authorId ? n.authorId : actor.id,
+          typeof n.authorName === "string" && n.authorName ? n.authorName.slice(0, 80) : actor.id,
+          typeof n.createdAt === "number" ? Math.trunc(n.createdAt) : at,
+          at,
+        );
+        result.notes += 1;
+      }
+    }
+    return result;
+  }
+
+  tool(workspaceId: string, envelope: CrmToolEnvelope, actor: CrmActor): Record<string, unknown> {
+    requireActor(actor);
+    const tool = typeof envelope.tool === "string" ? envelope.tool : "";
+    const args = (envelope.args && typeof envelope.args === "object" && !Array.isArray(envelope.args) ? envelope.args : envelope) as Record<string, unknown>;
+    this.ensureWorkspace(workspaceId, actor);
+    if (tool === "crm_lookup") {
+      const query = typeof args.query === "string" ? args.query.trim() : "";
+      if (!query) throw new CrmError(400, "crm_lookup needs query.");
+      const contacts = this.listContacts(workspaceId, { q: query, limit: 5 }).items.map((c) => ({
+        id: c.id, name: contactDisplayName(c), email: c.email, title: c.title, status: c.status, companyId: c.companyId, tags: c.tags, scope: c.scope,
+      }));
+      const companies = this.listCompanies(workspaceId, { q: query, limit: 5 }).items.map((c) => ({
+        id: c.id, name: c.name, domain: c.domain, website: c.website, tags: c.tags, scope: c.scope,
+      }));
+      const dealItems = this.listDeals(workspaceId, { q: query, limit: 5 }).items;
+      const pipelines = this.pipelinesOf(workspaceId);
+      const stageNames = new Map<string, string>();
+      const pipelineNames = new Map<string, string>();
+      for (const pipeline of pipelines) {
+        pipelineNames.set(pipeline.id, pipeline.name);
+        for (const stage of pipeline.stages) stageNames.set(stage.id, stage.name);
+      }
+      const deals = dealItems.map((d) => ({
+        id: d.id, title: d.title, amount: d.amount, currency: d.currency, pipelineId: d.pipelineId, stageId: d.stageId,
+        pipeline: pipelineNames.get(d.pipelineId) ?? "", stage: stageNames.get(d.stageId) ?? "", contactId: d.contactId, companyId: d.companyId,
+      }));
+      return { ok: true, contacts, companies, deals };
+    }
+    if (tool === "crm_list_pipelines") {
+      return { ok: true, pipelines: this.pipelinesOf(workspaceId) };
+    }
+    if (tool === "crm_save_contact") {
+      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
+      const payload: Record<string, unknown> = {};
+      for (const key of ["name", "email", "emails", "phones", "title", "companyId", "status", "tags"]) {
+        if (args[key] !== undefined) payload[key] = args[key];
+      }
+      return { ok: true, contact: this.saveContact(workspaceId, id, payload, actor) };
+    }
+    if (tool === "crm_save_company") {
+      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
+      const payload: Record<string, unknown> = {};
+      for (const key of ["name", "domain", "website", "phone", "address", "tags"]) {
+        if (args[key] !== undefined) payload[key] = args[key];
+      }
+      return { ok: true, company: this.saveCompany(workspaceId, id, payload, actor) };
+    }
+    if (tool === "crm_save_deal") {
+      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
+      const payload: Record<string, unknown> = {};
+      for (const key of ["title", "amount", "currency", "closeDate", "contactId", "companyId", "pipelineId", "stageId"]) {
+        if (args[key] !== undefined) payload[key] = args[key];
+      }
+      return { ok: true, deal: this.saveDeal(workspaceId, id, payload, actor) };
+    }
+    if (tool === "crm_move_deal_stage") {
+      const dealId = typeof args.dealId === "string" ? args.dealId.trim() : "";
+      const stageId = typeof args.stageId === "string" ? args.stageId.trim() : "";
+      if (!dealId || !stageId) throw new CrmError(400, "crm_move_deal_stage needs dealId and stageId.");
+      const deal = this.moveDealStage(
+        workspaceId,
+        dealId,
+        { stageId, ...(typeof args.pipelineId === "string" && args.pipelineId.trim() ? { pipelineId: args.pipelineId.trim() } : {}) },
+        actor,
+      );
+      return { ok: true, deal, stage: this.stageName(deal.stageId) };
+    }
+    if (tool === "crm_add_note") {
+      const note = this.addNote(
+        workspaceId,
+        {
+          recordType: typeof args.recordType === "string" ? args.recordType : "",
+          recordId: typeof args.recordId === "string" ? args.recordId : "",
+          body: typeof args.body === "string" ? args.body : "",
+          pinned: args.pinned === true,
+        },
+        actor,
+      );
+      return { ok: true, note };
+    }
+    throw new CrmError(400, `Unknown CRM tool: ${tool || "(missing)"}.`);
+  }
+}

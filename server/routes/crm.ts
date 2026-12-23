@@ -1,0 +1,536 @@
+// CRM HTTP routes. Records and tools go through CrmManager, which checks roles
+// and sharing scope. The internal tool route forces a member-level agent actor.
+import type { ServerResponse } from "node:http";
+import { ownerOrAdmin, type RequestAuth } from "../request-auth.ts";
+import { PASS, type RouteContext, type RouteHandler } from "./pass.ts";
+import { CrmError, crmWorkspaceId, type CrmListQuery, type CrmManager } from "../crm.ts";
+import {
+  CRM_DEFAULT_WORKSPACE,
+  CRM_MAX_IMPORT_BYTES,
+  isCrmId,
+  type CrmActor,
+} from "../../shared/crm.ts";
+
+export interface CrmRoutesDeps {
+  crm(): CrmManager | null;
+  now?: () => number;
+  /** Seam for route tests; real auth maps owner/admin or member. */
+  actorFor?(auth: RequestAuth): CrmActor;
+  /** Internal tool route checks the sender bot exists and returns its display name. */
+  bot?(botId: string): { id: string; name: string } | undefined;
+  ownsThread?(botId: string, threadId: string): boolean;
+}
+
+function actorFor(auth: RequestAuth): CrmActor {
+  if (ownerOrAdmin(auth)) {
+    if (auth.kind === "loopback") return { id: "owner", role: "owner", kind: "person", name: "Owner" };
+    return { id: `session:${auth.session.id}`, role: "admin", kind: "person" };
+  }
+  if (auth.kind === "session") return { id: `session:${auth.session.id}`, role: "member", kind: "person" };
+  return { id: "member", role: "member", kind: "person" };
+}
+
+function fail(res: ServerResponse, json: RouteContext["json"], error: unknown): void {
+  if (error instanceof CrmError) {
+    json(res, error.status, { error: error.message, ...(error.errors ? { errors: error.errors } : {}) });
+    return;
+  }
+  const status = (error as { status?: number }).status ?? 500;
+  json(res, status, { error: error instanceof Error ? error.message : "The CRM request failed." });
+}
+
+async function body(ctx: RouteContext, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
+  const value = await ctx.readBody(ctx.req, maxBytes);
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "object" || Array.isArray(value)) throw new CrmError(400, "Send a JSON object.");
+  return value as Record<string, unknown>;
+}
+
+function workspaceFrom(ctx: RouteContext, payload?: Record<string, unknown>): string {
+  const raw =
+    ctx.url.searchParams.get("workspace") ??
+    ctx.url.searchParams.get("workspaceId") ??
+    payload?.workspaceId ??
+    payload?.workspace;
+  return crmWorkspaceId(raw ?? CRM_DEFAULT_WORKSPACE);
+}
+
+function listQuery(ctx: RouteContext): CrmListQuery {
+  const params = ctx.url.searchParams;
+  const read = (key: string) => params.get(key) ?? undefined;
+  return {
+    q: read("q"),
+    page: params.has("page") ? Number(params.get("page")) : undefined,
+    limit: params.has("limit") ? Number(params.get("limit")) : undefined,
+    companyId: read("companyId"),
+    status: read("status"),
+    pipelineId: read("pipelineId"),
+    stageId: read("stageId"),
+    contactId: read("contactId"),
+    recordType: read("recordType"),
+    recordId: read("recordId"),
+  };
+}
+
+function toolFailure(res: ServerResponse, json: RouteContext["json"], error: unknown): void {
+  if (error instanceof CrmError && error.status < 500) {
+    json(res, 200, { ok: false, error: error.message, ...(error.errors ? { errors: error.errors } : {}) });
+    return;
+  }
+  fail(res, json, error);
+}
+
+function itemId(path: string, prefix: string): string | null {
+  if (!path.startsWith(prefix)) return null;
+  const rest = path.slice(prefix.length);
+  if (!rest.startsWith("/")) return null;
+  const id = rest.slice(1);
+  return id && !id.includes("/") && isCrmId(id) ? id : null;
+}
+
+export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
+  return async (ctx) => {
+    const { path, method, res, auth } = ctx;
+
+    if (path === "/api/internal/crm-tool" && method === "POST") {
+      const manager = deps.crm();
+      if (!manager) {
+        ctx.json(res, 503, { error: "The CRM is not available on this engine." });
+        return;
+      }
+      try {
+        const payload = await body(ctx);
+        const fromBotId = typeof payload.fromBotId === "string" ? payload.fromBotId.trim() : "";
+        const fromThreadId = typeof payload.fromThreadId === "string" ? payload.fromThreadId.trim() : "";
+        const bot = fromBotId ? deps.bot?.(fromBotId) : undefined;
+        if (!bot) throw new CrmError(403, "Unknown sender bot.");
+        if (deps.ownsThread && fromThreadId && !deps.ownsThread(bot.id, fromThreadId)) {
+          throw new CrmError(403, "Source conversation does not belong to sender.");
+        }
+        // Agents and Workers are always members here; they can never borrow owner/admin rights.
+        const actor: CrmActor = {
+          id: `agent:${bot.id}`,
+          role: "member",
+          kind: payload.actorKind === "worker" ? "worker" : "agent",
+          name: bot.name.slice(0, 80),
+          ...(fromThreadId ? { threadId: fromThreadId } : {}),
+        };
+        const workspaceId = workspaceFrom(ctx, payload);
+        const result = manager.tool(workspaceId, { tool: payload.tool, args: payload.args }, actor);
+        ctx.json(res, 200, result);
+      } catch (error) {
+        toolFailure(res, ctx.json, error);
+      }
+      return;
+    }
+
+    if (path !== "/api/crm" && !path.startsWith("/api/crm/")) return PASS;
+    const manager = deps.crm();
+    if (!manager) {
+      ctx.json(res, 503, { error: "The CRM is not available on this engine." });
+      return;
+    }
+
+    if (path === "/api/crm/tool" && method === "POST") {
+      try {
+        const payload = await body(ctx);
+        // Local agents and workers are forced to member level; scope, owners, delete,
+        // pipelines, import and export stay unavailable to them.
+        const actor: CrmActor = {
+          id: `agent:${typeof payload.fromBotId === "string" && payload.fromBotId.trim() ? payload.fromBotId.trim().slice(0, 80) : "local"}`,
+          role: "member",
+          kind: "agent",
+          name: "Local agent",
+        };
+        const workspaceId = workspaceFrom(ctx, payload);
+        const result = manager.tool(workspaceId, { tool: payload.tool, args: payload.args }, actor);
+        ctx.json(res, 200, result);
+      } catch (error) {
+        toolFailure(res, ctx.json, error);
+      }
+      return;
+    }
+
+    const actor = deps.actorFor ? deps.actorFor(auth) : actorFor(auth);
+    try {
+      if (path === "/api/crm" || path === "/api/crm/") {
+        if (method === "GET") {
+          const workspaceId = workspaceFrom(ctx);
+          ctx.json(res, 200, { crm: manager.state(workspaceId, actor) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Contacts
+      if (path === "/api/crm/contacts") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listContacts(workspaceId, listQuery(ctx)) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const contact = manager.saveContact(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, contact });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/contacts/")) {
+        const id = itemId(path, "/api/crm/contacts");
+        if (!id) throw new CrmError(404, "Contact not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { detail: manager.getContact(workspaceId, id) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const contact = manager.saveContact(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, contact });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeContact(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Companies
+      if (path === "/api/crm/companies") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listCompanies(workspaceId, listQuery(ctx)) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const company = manager.saveCompany(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, company });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/companies/")) {
+        const id = itemId(path, "/api/crm/companies");
+        if (!id) throw new CrmError(404, "Company not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { detail: manager.getCompany(workspaceId, id) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const company = manager.saveCompany(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, company });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeCompany(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Deals
+      if (path === "/api/crm/deals") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listDeals(workspaceId, listQuery(ctx)) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const deal = manager.saveDeal(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, deal });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/deals/")) {
+        const rest = path.slice("/api/crm/deals/".length);
+        if (rest.endsWith("/stage")) {
+          const id = rest.slice(0, -"/stage".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Deal not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const workspaceId = workspaceFrom(ctx);
+          const payload = await body(ctx);
+          const deal = manager.moveDealStage(
+            workspaceId,
+            id,
+            { stageId: typeof payload.stageId === "string" ? payload.stageId : "", ...(typeof payload.pipelineId === "string" ? { pipelineId: payload.pipelineId } : {}) },
+            actor,
+          );
+          ctx.json(res, 200, { ok: true, deal });
+          return;
+        }
+        if (!isCrmId(rest) || rest.includes("/")) throw new CrmError(404, "Deal not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { detail: manager.getDeal(workspaceId, rest) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const deal = manager.saveDeal(workspaceId, rest, payload, actor);
+          ctx.json(res, 200, { ok: true, deal });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeDeal(workspaceId, rest, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/board") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const board = manager.board(workspaceId, {
+          ...(ctx.url.searchParams.get("pipelineId") ? { pipelineId: ctx.url.searchParams.get("pipelineId")! } : {}),
+          ...(ctx.url.searchParams.get("q") ? { q: ctx.url.searchParams.get("q")! } : {}),
+        });
+        ctx.json(res, 200, { board });
+        return;
+      }
+
+      // Pipelines and stages
+      if (path === "/api/crm/pipelines") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { pipelines: manager.listPipelines(workspaceId) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const pipeline = manager.createPipeline(workspaceId, payload.name, actor);
+          ctx.json(res, 201, { ok: true, pipeline });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/pipelines/")) {
+        const rest = path.slice("/api/crm/pipelines/".length);
+        const workspaceId = workspaceFrom(ctx);
+        if (rest.endsWith("/stages/order")) {
+          const id = rest.slice(0, -"/stages/order".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Pipeline not found.");
+          if (method !== "PUT") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const payload = await body(ctx);
+          const pipeline = manager.reorderStages(workspaceId, id, payload.stageIds, actor);
+          ctx.json(res, 200, { ok: true, pipeline });
+          return;
+        }
+        if (rest.endsWith("/stages")) {
+          const id = rest.slice(0, -"/stages".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Pipeline not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const payload = await body(ctx);
+          const pipeline = manager.addStage(workspaceId, id, payload.name, actor);
+          ctx.json(res, 201, { ok: true, pipeline });
+          return;
+        }
+        if (rest.endsWith("/default")) {
+          const id = rest.slice(0, -"/default".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Pipeline not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const pipeline = manager.setDefaultPipeline(workspaceId, id, actor);
+          ctx.json(res, 200, { ok: true, pipeline });
+          return;
+        }
+        if (!isCrmId(rest) || rest.includes("/")) throw new CrmError(404, "Pipeline not found.");
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const pipeline = manager.updatePipeline(workspaceId, rest, payload.name, actor);
+          ctx.json(res, 200, { ok: true, pipeline });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removePipeline(workspaceId, rest, actor));
+          return;
+        }
+        if (method === "GET") {
+          const pipelines = manager.listPipelines(workspaceId);
+          const pipeline = pipelines.find((item) => item.id === rest);
+          if (!pipeline) throw new CrmError(404, "Pipeline not found.");
+          ctx.json(res, 200, { pipeline });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/stages/")) {
+        const id = itemId(path, "/api/crm/stages");
+        if (!id) throw new CrmError(404, "Stage not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const pipeline = manager.renameStage(workspaceId, id, payload.name, actor);
+          ctx.json(res, 200, { ok: true, pipeline });
+          return;
+        }
+        if (method === "DELETE") {
+          const pipeline = manager.removeStage(workspaceId, id, actor);
+          ctx.json(res, 200, { ok: true, pipeline });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Notes
+      if (path === "/api/crm/notes") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listNotes(workspaceId, listQuery(ctx)) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const note = manager.addNote(
+            workspaceId,
+            {
+              recordType: typeof payload.recordType === "string" ? payload.recordType : "",
+              recordId: typeof payload.recordId === "string" ? payload.recordId : "",
+              body: typeof payload.body === "string" ? payload.body : "",
+              ...(payload.pinned !== undefined ? { pinned: payload.pinned === true } : {}),
+            },
+            actor,
+          );
+          ctx.json(res, 201, { ok: true, note });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/notes/")) {
+        const id = itemId(path, "/api/crm/notes");
+        if (!id) throw new CrmError(404, "Note not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const note = manager.updateNote(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, note });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeNote(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Mail quick-add
+      if (path === "/api/crm/mail/lookup") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const result = manager.mailLookup(workspaceId, {
+          mailbox: ctx.url.searchParams.get("mailbox"),
+          threadKey: ctx.url.searchParams.get("threadKey"),
+          email: ctx.url.searchParams.get("email"),
+        });
+        ctx.json(res, 200, { lookup: result });
+        return;
+      }
+      if (path === "/api/crm/mail/add") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = await body(ctx);
+        const result = manager.addToCrmFromMail(workspaceId, payload, actor);
+        ctx.json(res, 201, { ok: true, ...result });
+        return;
+      }
+      if (path === "/api/crm/mail/undo") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = await body(ctx);
+        const result = manager.undoMailAdd(workspaceId, payload, actor);
+        ctx.json(res, 200, result);
+        return;
+      }
+
+      // Export
+      if (path === "/api/crm/export") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const all = ctx.url.searchParams.get("all") === "1" || ctx.url.searchParams.get("scope") === "organisation";
+        ctx.json(res, 200, { export: manager.exportJson(workspaceId, all, actor) });
+        return;
+      }
+      if (path === "/api/crm/export/csv") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const result = manager.exportCsv(workspaceId, ctx.url.searchParams.get("type"), listQuery(ctx), actor);
+        ctx.json(res, 200, { ...result, ok: true });
+        return;
+      }
+
+      // Import
+      if (path === "/api/crm/import/preview" || path === "/api/crm/import/commit" || path === "/api/crm/import/json") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = await body(ctx, CRM_MAX_IMPORT_BYTES + 64 * 1024);
+        if (path === "/api/crm/import/preview") {
+          const preview = manager.previewImport(workspaceId, payload.type, payload.csv, actor);
+          ctx.json(res, 200, { preview });
+          return;
+        }
+        if (path === "/api/crm/import/commit") {
+          const result = manager.commitImport(workspaceId, payload.type, payload.csv, payload.duplicate, actor);
+          ctx.json(res, 200, { ok: true, result });
+          return;
+        }
+        const result = manager.importJson(workspaceId, payload, actor);
+        ctx.json(res, 200, { ok: true, result });
+        return;
+      }
+
+      throw new CrmError(404, "Not found.");
+    } catch (error) {
+      fail(res, ctx.json, error);
+    }
+  };
+}

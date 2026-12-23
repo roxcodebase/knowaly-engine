@@ -791,6 +791,27 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
     }
     return { text: "Saved as a pending learning proposal. Tell the person it needs their approval; do not claim it is active." };
   }
+  if (name === "crm_lookup" || name === "crm_list_pipelines" || name === "crm_save_contact" || name === "crm_save_company" || name === "crm_save_deal" || name === "crm_move_deal_stage" || name === "crm_add_note") {
+    const body: Json = { fromBotId: BOT_ID, fromThreadId: THREAD_ID, workspaceId: "default", tool: name, args: { ...args } };
+    const r = await api("/api/internal/crm-tool", { method: "POST", body: JSON.stringify(body) });
+    if (r.error || r.ok !== true) return { text: String(r.error ?? "The CRM action failed."), isError: true };
+    if (name === "crm_lookup") {
+      return { text: JSON.stringify({ contacts: r.contacts ?? [], companies: r.companies ?? [], deals: r.deals ?? [] }) };
+    }
+    if (name === "crm_list_pipelines") {
+      return { text: JSON.stringify(r.pipelines ?? []) };
+    }
+    if (name === "crm_move_deal_stage") {
+      const deal = r.deal && typeof r.deal === "object" && !Array.isArray(r.deal) ? (r.deal as Record<string, unknown>) : {};
+      return { text: `Moved deal "${String(deal.title ?? "")}" to ${String(r.stage ?? "the new stage")}. Confirm in one short line.` };
+    }
+    if (name === "crm_add_note") {
+      return { text: "Note added to the CRM record. Confirm in one short line." };
+    }
+    const saved = (r.contact ?? r.company ?? r.deal ?? {}) as Record<string, unknown>;
+    const label = name === "crm_save_contact" ? String(saved.name ?? saved.email ?? "contact") : name === "crm_save_company" ? String(saved.name ?? "company") : String(saved.title ?? "deal");
+    return { text: `Saved in the CRM: ${label}. Confirm in one short line.` };
+  }
   if (member === "session_search") {
     const q = String(args.query ?? "").trim();
     const since = typeof args.since === "string" ? args.since.trim() : "";

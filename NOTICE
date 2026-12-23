@@ -147,3 +147,9 @@ https://www.npmjs.com/package/@cursor/sdk, Copyright Anysphere, Inc. It is
 proprietary software, not open source, used under Cursor's Terms of Service,
 https://cursor.com/terms-of-service. The desktop app ships it unmodified with
 its platform package; it is not covered by this project's license.
+
+The CRM store (server/crm.ts, server/routes/crm.ts and shared/crm.ts) takes its
+data-model and feature ideas from Krayin CRM,
+https://github.com/krayin/laravel-crm, Copyright (c) Krayin, used under the MIT
+License. The implementation is original Knowaly code; no Krayin file is copied
+or included.

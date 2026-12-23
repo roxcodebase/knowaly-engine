@@ -786,6 +786,113 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "crm_lookup",
+    description:
+      "Find contacts, companies and deals in this workspace's CRM. Returns up to 5 matches of each with ids, pipeline and stage names. Use this before updating or moving a record.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 200, description: "Name, email, company, domain or deal words to find." },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "crm_list_pipelines",
+    description:
+      "List this workspace's CRM pipelines with their ids, default flag and stages in order. Use the stage ids with crm_save_deal and crm_move_deal_stage.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "crm_save_contact",
+    description:
+      "Create or update a contact in this workspace's CRM. Pass id to update. Agents and Workers cannot change sharing scope or owners. Never store secrets in a contact.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        id: { type: "string", description: "Existing contact id to update; omit to create." },
+        name: { type: "string", maxLength: 120, description: "Contact name." },
+        email: { type: "string", maxLength: 320, description: "Primary email address." },
+        phones: { type: "array", maxItems: 10, items: { type: "string", maxLength: 60 } },
+        title: { type: "string", maxLength: 120, description: "Job title." },
+        companyId: { type: "string", description: "Company id to link, from crm_lookup." },
+        status: { type: "string", enum: ["lead", "customer"] },
+        tags: { type: "array", maxItems: 20, items: { type: "string", maxLength: 40 } },
+      },
+    },
+  },
+  {
+    name: "crm_save_company",
+    description:
+      "Create or update a company in this workspace's CRM. Pass id to update. Agents and Workers cannot change sharing scope or owners.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        id: { type: "string", description: "Existing company id to update; omit to create." },
+        name: { type: "string", minLength: 1, maxLength: 120, description: "Company name." },
+        domain: { type: "string", maxLength: 253, description: "Domain, for example example.com." },
+        website: { type: "string", maxLength: 300 },
+        phone: { type: "string", maxLength: 60 },
+        address: { type: "string", maxLength: 300 },
+        tags: { type: "array", maxItems: 20, items: { type: "string", maxLength: 40 } },
+      },
+    },
+  },
+  {
+    name: "crm_save_deal",
+    description:
+      "Create or update a deal in this workspace's CRM. Pass id to update. Provide pipelineId and stageId from crm_list_pipelines; when omitted on a new deal the default pipeline and its first stage are used. Deals stay private to this workspace. Agents and Workers cannot change deal owners.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        id: { type: "string", description: "Existing deal id to update; omit to create." },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        amount: { type: "number", minimum: 0, description: "Deal value in major currency units, for example 1250.50. Omit for no amount." },
+        currency: { type: "string", maxLength: 3, description: "3-letter currency code; defaults to ZAR." },
+        closeDate: { type: "string", maxLength: 10, description: "Expected close date as YYYY-MM-DD." },
+        contactId: { type: "string", description: "Contact id from crm_lookup." },
+        companyId: { type: "string", description: "Company id from crm_lookup." },
+        pipelineId: { type: "string", description: "Pipeline id from crm_list_pipelines." },
+        stageId: { type: "string", description: "Stage id in the pipeline from crm_list_pipelines." },
+      },
+    },
+  },
+  {
+    name: "crm_move_deal_stage",
+    description:
+      "Move a deal to another stage in its pipeline (or in pipelineId when given). Use crm_list_pipelines for stage ids and crm_lookup for the deal id.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        dealId: { type: "string", minLength: 1, description: "Deal id from crm_lookup." },
+        stageId: { type: "string", minLength: 1, description: "Destination stage id from crm_list_pipelines." },
+        pipelineId: { type: "string", description: "Optional pipeline id when moving to another pipeline." },
+      },
+      required: ["dealId", "stageId"],
+    },
+  },
+  {
+    name: "crm_add_note",
+    description:
+      "Add a note to a contact, company or deal in this workspace. Notes stay private to this workspace. Never store passwords, keys or tokens; point to a Vault entry as vault:<id>.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        recordType: { type: "string", enum: ["contact", "company", "deal"] },
+        recordId: { type: "string", minLength: 1, description: "Record id from crm_lookup." },
+        body: { type: "string", minLength: 1, maxLength: 4000, description: "Note text." },
+        pinned: { type: "boolean", description: "Pin the note to the top of the record." },
+      },
+      required: ["recordType", "recordId", "body"],
+    },
+  },
+  {
     name: "skills_list",
     description:
       "List this bot's skills (enabled and disabled) and any staged skill writes still waiting for the user's decision; pass query to find enabled skills for a task. Use this before skill_manage to avoid duplicate names. Listing does not enable anything.",
