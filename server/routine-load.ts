@@ -145,13 +145,14 @@ export function loadRoutine(routine: Routine, now: number): Routine | null {
     checkTroubleCode: typeof routine.checkTrouble === "string" && routine.checkTrouble && typeof routine.checkTroubleCode === "string" ? routine.checkTroubleCode.slice(0, 80) : undefined,
     wakeAt: instant(routine.wakeAt),
     heldFor: isRoutineHoldCause(routine.heldFor) ? routine.heldFor : undefined,
+    proactivity: routine.proactivity === true ? true : undefined,
     computer: routineComputer(routine.computer, { target, runOn: routine.runOn }),
     script: target === "bot" ? loadScript(routine.script) : undefined,
     scriptRun: target === "bot" && routine.script ? loadScriptRun(routine.scriptRun) : undefined,
   };
   delete loaded.failureStreak;
   delete loaded.noStartStreak;
-  return withCheckFields(withoutUndefined(loaded, ["botIds", "timeoutMinutes", "runOnStartup", "modelSelection", "installedPackage", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt", "heldFor", "computer", "useLentComputer", "script", "scriptRun"]));
+  return withCheckFields(withoutUndefined(loaded, ["botIds", "timeoutMinutes", "runOnStartup", "modelSelection", "installedPackage", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt", "heldFor", "proactivity", "computer", "useLentComputer", "script", "scriptRun"]));
 }
 
 const SCRIPT_OUTCOMES = new Set<RoutineScriptRun["outcome"]>(["quiet", "sent", "held", "failed", "done"]);

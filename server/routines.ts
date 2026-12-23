@@ -73,6 +73,8 @@ export interface Routine extends RoutineTroubleCode {
   overlap?: "skip" | "queue";
   runOnStartup?: boolean;
   checks?: RoutineCheck[]; accounts?: RoutineCheckAccounts; access?: RoutineAccess; deliver?: RoutineDelivery;
+  /** The one managed routine for this Worker's proactivity checks. It is dropped, never replayed, when policy says no. */
+  proactivity?: true;
   /** Runs on each tick in place of checks (routine-script.ts). */
   script?: RoutineScript;
   /** What its script did last, and keeps for its next run. */
@@ -181,6 +183,7 @@ export interface RoutineInput {
   checks?: RoutineCheck[] | null; accounts?: RoutineCheckAccounts | null; access?: RoutineAccess | null; deliver?: RoutineDelivery | null;
   script?: RoutineScriptInput | null;
   resultsThreadId?: string | null; computer?: RoutineComputer | null;
+  proactivity?: boolean;
 }
 
 interface RoutineFile {
@@ -268,6 +271,8 @@ export interface RoutineManagerOptions {
   home?: { machine?: string; cloud?: boolean };
   /** Whether the run's conversation has a turn working or about to start; null when that cannot be told. Without it no run is taken for lost. */
   turnLive?: (run: RoutineRun) => boolean | null;
+  /** A managed proactivity routine asks its policy before a scheduled slot starts; false drops the slot, never replays it. */
+  proactivityGate?: (routine: Routine, now: number) => boolean;
 }
 
 const WAKE_HORIZON_MS = 60 * 60_000;
@@ -586,6 +591,7 @@ export class RoutineManager {
       script: Object.hasOwn(patch, "script") ? patch.script : undefined,
       access: Object.hasOwn(patch, "access") ? patch.access : routine.access,
       deliver: Object.hasOwn(patch, "deliver") ? patch.deliver : routine.deliver, computer: Object.hasOwn(patch, "computer") ? patch.computer : routine.computer,
+      proactivity: patch.proactivity ?? routine.proactivity,
     }, now, Object.hasOwn(patch, "script") ? undefined : routine.script);
     clean.schedule = this.timedSchedule(clean.schedule, routine.id);
     if (routineBots(clean).some((botId) => this.targetState({ ...clean, botId }) === "missing")) throw new Error(this.missingTargetMessage(clean.target)); if (patch.computer || clean.botId !== routine.botId || patch.botIds) for (const botId of routineBots(clean)) refuseKeptComputer({ ...clean, botId }, this.options.teamComputer);
@@ -612,7 +618,7 @@ export class RoutineManager {
         updatedAt: Math.max(now, routine.updatedAt + 1),
       });
       if (patch.enabled !== undefined) delete routine.heldFor;
-      for (const key of ["botIds", "continuity", "sameConversation", "modelSelection", "overlap", "runOnStartup", "accounts", "access", "deliver", "computer", "useLentComputer"] as const) if (!clean[key]) delete routine[key]; const noLent = routine.sourceThreadId !== undefined || routine.installedPackage !== undefined; if (noLent) delete routine.useLentComputer; if (clean.useLentComputer !== true || !clean.enabled || noLent) clearedLent = clearQueuedLent(this.runs, routine.id);
+      for (const key of ["botIds", "continuity", "sameConversation", "modelSelection", "overlap", "runOnStartup", "accounts", "access", "deliver", "computer", "useLentComputer"] as const) if (!clean[key]) delete routine[key]; if (!clean.proactivity) delete routine.proactivity; const noLent = routine.sourceThreadId !== undefined || routine.installedPackage !== undefined; if (noLent) delete routine.useLentComputer; if (clean.useLentComputer !== true || !clean.enabled || noLent) clearedLent = clearQueuedLent(this.runs, routine.id);
       if (!codeFirst(clean)) for (const key of ["checks", "checkedAt", "checkTrouble", "checkTroubleCode", "wakeAt"] as const) delete routine[key];
       if (!clean.checks) delete routine.checks;
       if (!clean.script) delete routine.script;
@@ -1020,6 +1026,11 @@ export class RoutineManager {
               if (!this.checking.has(routine.id)) checks.push({ id: routine.id, hold: checkHold(this.runs, routine.id, now) });
               if (routine.nextRunAt != null && routine.nextRunAt <= now) this.advancePastOccurrence(routine, now, routine.nextRunAt);
               delete routine.wakeAt;
+              continue;
+            }
+            if (routine.proactivity && this.options.proactivityGate && !this.options.proactivityGate(routine, now)) {
+              const skippedPlan = planOccurrence(routine, now, this.options.home?.cloud === true, this.passedAt >= routine.nextRunAt!);
+              this.advancePastOccurrence(routine, now, skippedPlan.through);
               continue;
             }
             const plan = planOccurrence(routine, now, this.options.home?.cloud === true, this.passedAt >= routine.nextRunAt!), scheduledFor = plan.scheduledFor, once = runsOnce(routine.schedule); let counted = false, lanes = 0; const capResets: number[] = [];

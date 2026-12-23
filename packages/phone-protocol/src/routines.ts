@@ -214,6 +214,8 @@ export interface Routine {
   scriptRun?: RoutineScriptRun;
   access?: RoutineAccess;
   deliver?: RoutineDelivery;
+  /** Set on the one managed routine that runs a Worker's proactivity checks; it never wakes a sleeping device. */
+  proactivity?: true;
   /** When its checks last read everything and found nothing for the AI. */
   checkedAt?: number;
   /** A plain sentence while its checks cannot read an app, so a failed read never looks like nothing new. */
@@ -343,6 +345,8 @@ export interface RoutineInput {
   accounts?: RoutineCheckAccounts | null;
   access?: RoutineAccess | null;
   deliver?: RoutineDelivery | null;
+  /** Internal: the proactivity manager marks its one managed routine. */
+  proactivity?: boolean;
   attachments?: RoutineContextAttachment[];
   /** Omission preserves routing; null resets it to the bot's main thread (on a Team Cloud, a results chat everyone who
    * sees the bot reads); RESULTS_JUST_ME, on a Team Cloud only, the person's own private chat with the bot. */

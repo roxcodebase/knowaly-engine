@@ -173,6 +173,7 @@ export function sanitizeInput(input: RoutineInput, after: number, kept?: Routine
     ...(script ? { script } : {}),
     ...(input.access === "read-and-draft" ? { access: "read-and-draft" as const } : {}),
     ...(input.deliver === "brief" ? { deliver: "brief" as const } : {}),
+    ...(input.proactivity === true ? { proactivity: true as const } : {}),
     ...(computer ? { computer } : {}),
   };
 }

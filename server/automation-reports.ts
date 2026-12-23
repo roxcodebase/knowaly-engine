@@ -119,6 +119,8 @@ export interface AutomationReportDeps {
   notify(kind: "done" | "question", bot: BotRecord, threadId: string, detail: string, run: RoutineRun): void;
   /** A run that delivers to the brief completed: its answer is the brief's to read. */
   brief?(run: RoutineRun, turnId?: string): void;
+  /** Final check for a proactivity run's reply: policy, caps and structured action. False drops it quietly. */
+  proactivity?(run: RoutineRun, text: string): { allowed: boolean; text?: string };
   /** The language a line in this conversation is written in (server/server-lines.ts); absent, English. */
   threadLanguage?(threadId: string): string | undefined;
   /** A line the app adds under a run's reply or its failure line, in the language of the chat it reports to, taken once
@@ -428,9 +430,21 @@ export function createAutomationReports(deps: AutomationReportDeps) {
       const path = store.activePath(run.threadId);
       const said = turnId ? path.findLast((message) => saidLine(message) && message.turnId === turnId) ?? path.findLast((message) => saidLine(message) && message.sentInTurn === turnId)
         : replyOf(run);
-      const reply = read(run, said);
+      let reply = read(run, said);
       const bot = store.bot(run.botId);
       const target = destination(run);
+      if (!reply.quiet && deps.proactivity) {
+        const delivery = deps.proactivity(run, reply.question ?? reply.text);
+        if (!delivery.allowed) {
+          deps.routines()?.noteReport(run.id, { state: "quiet" });
+          if (target) settleAsks(run, target.threadId);
+          marks.delete(run.id);
+          return;
+        }
+        if (delivery.text !== undefined && delivery.text !== reply.text) {
+          reply = { ...reply, text: delivery.text };
+        }
+      }
       if (target && (!reply.quiet || lastSaidFailed(run, target.threadId) || deps.notes?.has(run.id))) hold(run.id, { kind: "reply", run, messageId: said?.id ?? null });
       else {
         const noted = withNote(reply, deps.notes?.take(run.id, deps.threadLanguage?.(run.threadId)) ?? null);
