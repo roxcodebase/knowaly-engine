@@ -59,7 +59,7 @@ describe("CRM schema v2 migration", () => {
     const check = new DatabaseSync(file);
     const version = check.prepare("SELECT value FROM crm_meta WHERE key = 'schema_version'").get() as { value: string };
     expect(Number(version.value)).toBe(CRM_SCHEMA_VERSION);
-    expect(CRM_SCHEMA_VERSION).toBe(2);
+    expect(CRM_SCHEMA_VERSION).toBe(3);
     const dealColumns = (check.prepare("PRAGMA table_info(crm_deals)").all() as { name: string }[]).map((row) => row.name);
     for (const column of ["description", "lead_type", "outcome", "won_lost_reason", "closed_at", "last_activity_at"]) {
       expect(dealColumns).toContain(column);

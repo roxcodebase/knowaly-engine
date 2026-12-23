@@ -293,7 +293,7 @@ describe("CRM manager", () => {
     const board = crm.board(ws);
     expect(board.stages.find((s) => s.stageId === moved.stageId)?.totalAmount).toBe(500000);
     expect(crm.state(ws, OWNER).counts).toMatchObject({ deals: 1, openDeals: 1, openValue: 500000 });
-    const won = crm.moveDealStage(ws, deal.id, { stageId: pipeline.stages[4]!.id }, MEMBER);
+    const won = crm.moveDealStage(ws, deal.id, { stageId: pipeline.stages[4]!.id, wonLostReason: "Signed contract" }, MEMBER);
     expect(won.stageId).toBe(pipeline.stages[4]!.id);
     expect(crm.state(ws, OWNER).counts).toMatchObject({ openDeals: 0, openValue: 0, wonValue: 500000 });
   });

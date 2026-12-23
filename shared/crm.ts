@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 2;
+export const CRM_SCHEMA_VERSION = 3;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -25,6 +25,20 @@ export const CRM_MAX_EXPORT_ROWS = 10000;
 export const CRM_MAX_DESCRIPTION_CHARS = 4000;
 export const CRM_STAGE_NAME_CHARS = 60;
 export const CRM_PIPELINE_NAME_CHARS = 80;
+export const CRM_MAX_CONTACT_METHODS = 20;
+export const CRM_MAX_DEAL_PRODUCTS = 50;
+export const CRM_MAX_ACTIVITY_PARTICIPANTS = 50;
+export const CRM_MAX_ACTIVITY_RELATIONS = 20;
+export const CRM_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const CRM_ACTIVITY_KINDS = ["call", "meeting", "lunch", "note", "file"] as const;
+export type CrmActivityKind = (typeof CRM_ACTIVITY_KINDS)[number];
+export const CRM_LINK_TARGETS = ["contact", "company", "deal", "product", "warehouse"] as const;
+export type CrmLinkTargetType = (typeof CRM_LINK_TARGETS)[number];
+export const CRM_RELATION_TYPES = ["contact", "company"] as const;
+export type CrmRelationType = (typeof CRM_RELATION_TYPES)[number];
+export const CRM_LEAD_CARD_FIELDS = ["amount", "owner", "closeDate", "source", "leadType", "tags", "contact", "company", "rotten"] as const;
+export type CrmLeadCardField = (typeof CRM_LEAD_CARD_FIELDS)[number];
+export const CRM_DEFAULT_LEAD_CARD_FIELDS: readonly string[] = ["amount", "owner", "closeDate", "tags", "rotten"];
 
 export const CRM_DEFAULT_STAGES = [
   "New",
@@ -44,7 +58,7 @@ export type CrmContactStatus = (typeof CRM_CONTACT_STATUSES)[number];
 export const CRM_IMPORT_TYPES = ["contacts", "companies", "deals"] as const;
 export type CrmImportType = (typeof CRM_IMPORT_TYPES)[number];
 
-export const CRM_RECORD_TYPES = ["contact", "company", "deal", "note"] as const;
+export const CRM_RECORD_TYPES = ["contact", "company", "deal", "note", "activity", "file"] as const;
 export type CrmRecordType = (typeof CRM_RECORD_TYPES)[number];
 
 export const CRM_CSV_COLUMNS: Record<CrmImportType, readonly string[]> = {
@@ -71,6 +85,14 @@ export const CRM_CSV_COLUMNS: Record<CrmImportType, readonly string[]> = {
   ],
 };
 
+export type CrmContactMethod = {
+  id?: string;
+  kind: "email" | "phone";
+  label: "work" | "home" | "other";
+  value: string;
+  primary: boolean;
+};
+
 export type CrmContact = {
   id: string;
   workspaceId: string;
@@ -79,13 +101,19 @@ export type CrmContact = {
   email: string;
   emails: string[];
   phones: string[];
+  methods: CrmContactMethod[];
   title: string;
   companyId: string | null;
   ownerId: string | null;
   status: CrmContactStatus;
   tags: string[];
   source: string;
-  description?: string;
+  description: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  postcode: string;
   createdBy: string;
   updatedBy: string;
   createdAt: number;
@@ -133,6 +161,7 @@ export type CrmPipeline = {
   name: string;
   isDefault: boolean;
   position: number;
+  rottenDays: number;
   stages: CrmStage[];
   createdBy: string;
   updatedBy: string;
@@ -154,18 +183,68 @@ export type CrmDeal = {
   pipelineId: string;
   stageId: string;
   source: string;
-  /** v2 lead fields; optional so existing v1-shaped fixtures still typecheck. */
-  description?: string;
-  leadType?: string;
-  outcome?: string;
-  wonLostReason?: string;
-  closedAt?: number | null;
+  description: string;
+  leadType: string;
+  outcome: string;
+  wonLostReason: string;
+  closedAt: number | null;
+  tags: string[];
+  products: CrmLeadProduct[];
+  stageEnteredAt: number;
+  lastActivityAt: number;
+  rotten: boolean;
+  rottenDays: number;
   createdBy: string;
   updatedBy: string;
   createdAt: number;
   updatedAt: number;
   revision: number;
   deletedAt: number | null;
+};
+
+export type CrmLeadProduct = {
+  id?: string;
+  productId: string | null;
+  name: string;
+  quantity: number;
+  price: number;
+  currency: string;
+  total: number;
+};
+
+export type CrmDealHistoryEntry = {
+  id: string;
+  dealId: string;
+  kind: "stage" | "owner" | "value" | "outcome" | "created" | "reopen";
+  fromValue: string;
+  toValue: string;
+  actorId: string;
+  actorRole: string;
+  note: string;
+  at: number;
+};
+
+export type CrmRelation = {
+  id: string;
+  recordType: CrmRelationType;
+  recordId: string;
+  relatedType: CrmRelationType;
+  relatedId: string;
+  relation: string;
+  name: string;
+  subtitle: string;
+};
+
+export type CrmTimelineEntry = {
+  id: string;
+  kind: "audit" | "note" | "activity" | "file" | "mail" | "history";
+  title: string;
+  body: string;
+  at: number;
+  actorId: string;
+  actorName: string;
+  recordType: string;
+  recordId: string;
 };
 
 export type CrmNote = {
@@ -245,6 +324,8 @@ export type CrmContactDetail = {
   mailLinks: CrmMailLink[];
   notes: CrmNote[];
   activity: CrmAuditEntry[];
+  relations: CrmRelation[];
+  timeline: CrmTimelineEntry[];
 };
 
 export type CrmCompanyDetail = {
@@ -253,6 +334,8 @@ export type CrmCompanyDetail = {
   deals: CrmDeal[];
   notes: CrmNote[];
   activity: CrmAuditEntry[];
+  relations: CrmRelation[];
+  timeline: CrmTimelineEntry[];
 };
 
 export type CrmDealDetail = {
@@ -262,6 +345,60 @@ export type CrmDealDetail = {
   pipeline: CrmPipeline | null;
   notes: CrmNote[];
   activity: CrmAuditEntry[];
+  history: CrmDealHistoryEntry[];
+  timeline: CrmTimelineEntry[];
+};
+
+export type CrmActivityParticipant = {
+  type: "user" | "contact";
+  id: string;
+  name: string;
+};
+
+export type CrmActivityRelation = {
+  recordType: CrmLinkTargetType;
+  recordId: string;
+  title: string;
+};
+
+export type CrmFile = {
+  id: string;
+  workspaceId: string;
+  recordType: string;
+  recordId: string;
+  name: string;
+  mime: string;
+  size: number;
+  uploadedBy: string;
+  createdAt: number;
+};
+
+export type CrmActivity = {
+  id: string;
+  workspaceId: string;
+  kind: CrmActivityKind;
+  title: string;
+  body: string;
+  startsAt: number | null;
+  endsAt: number | null;
+  location: string;
+  reminderAt: number | null;
+  completedAt: number | null;
+  ownerId: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+  participants: CrmActivityParticipant[];
+  relations: CrmActivityRelation[];
+  files: CrmFile[];
+};
+
+export type CrmActivityList = {
+  items: CrmActivity[];
+  total: number;
+  page: number;
+  limit: number;
+  hasMore: boolean;
 };
 
 export type CrmList<T> = {
@@ -599,13 +736,81 @@ export type ContactInput = {
   email: string;
   emails: string[];
   phones: string[];
+  methods: CrmContactMethod[];
   title: string;
   companyId: string | null;
   ownerId: string | null;
   status: CrmContactStatus;
   tags: string[];
+  description: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  postcode: string;
   scope?: CrmScope;
 };
+
+export function normalizeContactMethods(
+  value: unknown,
+): { methods: CrmContactMethod[]; error?: string } {
+  if (value === undefined) return { methods: [] };
+  if (!Array.isArray(value))
+    return { methods: [], error: "Send contact methods as a list." };
+  const methods: CrmContactMethod[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const kind = item.kind === "phone" ? "phone" : item.kind === "email" ? "email" : null;
+    if (!kind) return { methods: [], error: "Choose email or phone for each contact method." };
+    const label = item.label === "home" ? "home" : item.label === "other" ? "other" : "work";
+    let text = typeof item.value === "string" ? item.value.trim() : "";
+    if (kind === "email") {
+      text = normalizeEmail(text);
+      if (!text) continue;
+      if (!isValidEmail(text)) return { methods: [], error: "Enter a valid email address." };
+    } else {
+      text = text.replace(/\s+/g, " ");
+      if (!text) continue;
+      if (text.length > CRM_MAX_PHONE_CHARS)
+        return { methods: [], error: `Phone numbers must be at most ${CRM_MAX_PHONE_CHARS} characters.` };
+    }
+    const key = `${kind}:${text.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    methods.push({ kind, label, value: text, primary: item.primary === true });
+    if (methods.length > CRM_MAX_CONTACT_METHODS)
+      return { methods: [], error: `Use at most ${CRM_MAX_CONTACT_METHODS} contact methods.` };
+  }
+  for (const kind of ["email", "phone"] as const) {
+    const group = methods.filter((method) => method.kind === kind);
+    if (!group.length) continue;
+    const primaryIndex = group.findIndex((method) => method.primary);
+    const chosen = primaryIndex >= 0 ? primaryIndex : 0;
+    group.forEach((method, index) => {
+      method.primary = index === chosen;
+    });
+  }
+  return { methods };
+}
+
+export function deriveContactMethods(
+  email: string,
+  emails: string[],
+  phones: string[],
+): CrmContactMethod[] {
+  const methods: CrmContactMethod[] = [];
+  if (email) methods.push({ kind: "email", label: "work", value: email, primary: true });
+  for (const extra of emails) {
+    if (extra && !methods.some((m) => m.kind === "email" && m.value === extra))
+      methods.push({ kind: "email", label: "other", value: extra, primary: false });
+  }
+  phones.forEach((phone, index) => {
+    if (phone) methods.push({ kind: "phone", label: index === 0 ? "work" : "other", value: phone, primary: index === 0 });
+  });
+  return methods.slice(0, CRM_MAX_CONTACT_METHODS);
+}
 
 export function validateContactInput(
   raw: Record<string, unknown>,
@@ -615,19 +820,44 @@ export function validateContactInput(
   const errors: Record<string, string> = {};
   const name =
     typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
-  const email = normalizeEmail(raw.email);
+  let email = normalizeEmail(raw.email);
+  let extra = normalizeExtraEmails(raw.emails, email);
+  let phones = normalizePhones(raw.phones);
+  const methodCheck = normalizeContactMethods(raw.methods);
+  if (methodCheck.error) errors.methods = methodCheck.error;
+  let methods: CrmContactMethod[];
+  if (raw.methods === undefined) {
+    methods = deriveContactMethods(email, extra.emails, phones.phones);
+  } else {
+    methods = methodCheck.methods;
+    if (!methodCheck.error) {
+      const methodEmails = methods.filter((method) => method.kind === "email").map((method) => method.value);
+      const methodPhones = methods.filter((method) => method.kind === "phone").map((method) => method.value);
+      if (!email) email = methods.find((method) => method.kind === "email" && method.primary)?.value ?? methodEmails[0] ?? "";
+      if (raw.emails === undefined) extra = normalizeExtraEmails(methodEmails.filter((value) => value !== email), email);
+      if (raw.phones === undefined) phones = normalizePhones(methodPhones);
+    }
+  }
   if (name.length > CRM_MAX_NAME_CHARS)
     errors.name = `Name must be at most ${CRM_MAX_NAME_CHARS} characters.`;
   if (!name && !email) errors.name = "Add a name or an email address.";
   if (email && !isValidEmail(email))
     errors.email = "Enter a valid email address.";
-  const extra = normalizeExtraEmails(raw.emails, email);
   if (extra.error) errors.emails = extra.error;
-  const phones = normalizePhones(raw.phones);
   if (phones.error) errors.phones = phones.error;
   const title = typeof raw.title === "string" ? raw.title.trim() : "";
   if (title.length > CRM_MAX_NAME_CHARS)
     errors.title = `Title must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS)
+    errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  const addressFields: Record<string, string> = {};
+  for (const key of ["address", "city", "state", "country", "postcode"] as const) {
+    const text = typeof raw[key] === "string" ? raw[key].trim() : "";
+    const max = key === "address" ? CRM_MAX_TEXT_CHARS : 80;
+    if (text.length > max) errors[key] = `Use at most ${max} characters.`;
+    addressFields[key] = text;
+  }
   let companyId: string | null = null;
   if (
     raw.companyId !== undefined &&
@@ -662,11 +892,18 @@ export function validateContactInput(
       email,
       emails: extra.emails,
       phones: phones.phones,
+      methods,
       title,
       companyId,
       ownerId,
       status: status as CrmContactStatus,
       tags: tags.tags,
+      description,
+      address: addressFields.address ?? "",
+      city: addressFields.city ?? "",
+      state: addressFields.state ?? "",
+      country: addressFields.country ?? "",
+      postcode: addressFields.postcode ?? "",
       ...(scope ? { scope } : {}),
     },
   };
@@ -678,6 +915,11 @@ export type CompanyInput = {
   website: string;
   phone: string;
   address: string;
+  city: string;
+  state: string;
+  country: string;
+  postcode: string;
+  description: string;
   ownerId: string | null;
   tags: string[];
   scope?: CrmScope;
@@ -711,6 +953,15 @@ export function validateCompanyInput(
   const address = typeof raw.address === "string" ? raw.address.trim() : "";
   if (address.length > CRM_MAX_TEXT_CHARS)
     errors.address = `Address must be at most ${CRM_MAX_TEXT_CHARS} characters.`;
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS)
+    errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  const addressFields: Record<string, string> = {};
+  for (const key of ["city", "state", "country", "postcode"] as const) {
+    const text = typeof raw[key] === "string" ? raw[key].trim() : "";
+    if (text.length > 80) errors[key] = "Use at most 80 characters.";
+    addressFields[key] = text;
+  }
   let ownerId: string | null = null;
   if (raw.ownerId !== undefined && raw.ownerId !== null && raw.ownerId !== "") {
     if (!isCrmId(raw.ownerId)) errors.ownerId = "Choose a valid owner.";
@@ -733,6 +984,11 @@ export function validateCompanyInput(
       website,
       phone,
       address,
+      city: addressFields.city ?? "",
+      state: addressFields.state ?? "",
+      country: addressFields.country ?? "",
+      postcode: addressFields.postcode ?? "",
+      description,
       ownerId,
       tags: tags.tags,
       ...(scope ? { scope } : {}),
@@ -750,7 +1006,45 @@ export type DealInput = {
   ownerId: string | null;
   pipelineId: string;
   stageId: string;
+  description: string;
+  leadType: string;
+  source: string;
+  tags: string[];
+  products: CrmLeadProduct[];
 };
+
+export function normalizeLeadProducts(
+  value: unknown,
+  currency: string,
+): { products: CrmLeadProduct[]; error?: string } {
+  if (value === undefined) return { products: [] };
+  if (!Array.isArray(value))
+    return { products: [], error: "Send product lines as a list." };
+  const products: CrmLeadProduct[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const name = typeof item.name === "string" ? item.name.replace(/\s+/g, " ").trim() : "";
+    if (!name) return { products: [], error: "Each product line needs a name." };
+    if (name.length > CRM_MAX_NAME_CHARS)
+      return { products: [], error: `Product names must be at most ${CRM_MAX_NAME_CHARS} characters.` };
+    const price = parseMoneyInput(item.price ?? 0);
+    if (price === null) return { products: [], error: "Enter a valid product price." };
+    const qtyRaw = item.quantity ?? 1;
+    const quantity = typeof qtyRaw === "number" ? qtyRaw : Number(qtyRaw);
+    if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 1_000_000)
+      return { products: [], error: "Product quantity must be between 0 and 1,000,000." };
+    const lineCurrency = item.currency === undefined ? currency : normalizeCurrency(item.currency);
+    if (!lineCurrency) return { products: [], error: "Use a 3-letter currency code." };
+    const total = Math.round(price * quantity);
+    if (!Number.isSafeInteger(total)) return { products: [], error: "Product total is too large." };
+    const productId = typeof item.productId === "string" && isCrmId(item.productId) ? item.productId : null;
+    products.push({ productId, name, quantity, price, currency: lineCurrency, total });
+    if (products.length > CRM_MAX_DEAL_PRODUCTS)
+      return { products: [], error: `Use at most ${CRM_MAX_DEAL_PRODUCTS} product lines.` };
+  }
+  return { products };
+}
 
 export function validateDealInput(
   raw: Record<string, unknown>,
@@ -807,6 +1101,16 @@ export function validateDealInput(
   const stageId = typeof raw.stageId === "string" ? raw.stageId : "";
   if (!isCrmId(pipelineId)) errors.pipelineId = "Choose a pipeline.";
   if (!isCrmId(stageId)) errors.stageId = "Choose a stage.";
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS)
+    errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  const leadTypeRaw = raw.leadType !== undefined ? raw.leadType : raw.type;
+  const leadType = typeof leadTypeRaw === "string" ? leadTypeRaw.trim().slice(0, 60) : "";
+  const source = typeof raw.source === "string" ? raw.source.trim().slice(0, 60) : "";
+  const tags = normalizeTags(raw.tags);
+  if (tags.error) errors.tags = tags.error;
+  const productCheck = normalizeLeadProducts(raw.products, (currency as string) || CRM_DEFAULT_CURRENCY);
+  if (productCheck.error) errors.products = productCheck.error;
   if (Object.keys(errors).length) return { ok: false, errors };
   return {
     ok: true,
@@ -820,6 +1124,11 @@ export function validateDealInput(
       ownerId,
       pipelineId,
       stageId,
+      description,
+      leadType,
+      source,
+      tags: tags.tags,
+      products: productCheck.products,
     },
   };
 }
@@ -1072,14 +1381,16 @@ export type CrmGridSettings = {
   pageSize: number;
 };
 
+export type CrmCardSettings = { fields: string[] };
 export type CrmPreferences = {
   grids: Partial<Record<CrmGridId, CrmGridSettings>>;
+  cards?: Partial<Record<CrmGridId, CrmCardSettings>>;
 };
 
 export const CRM_GRID_COLUMNS: Record<CrmGridId, readonly string[]> = {
   contacts: ["name", "email", "phone", "title", "status", "tags", "scope", "updated"],
   companies: ["name", "domain", "website", "phone", "address", "tags", "scope", "updated"],
-  deals: ["title", "amount", "stage", "contact", "company", "closeDate", "updated"],
+  deals: ["title", "amount", "stage", "owner", "source", "leadType", "tags", "contact", "company", "closeDate", "rotten", "updated"],
 };
 
 export const CRM_DEFAULT_PREFERENCES: CrmPreferences = {
@@ -1088,6 +1399,7 @@ export const CRM_DEFAULT_PREFERENCES: CrmPreferences = {
     companies: { columns: [...CRM_GRID_COLUMNS.companies], sort: "updated", dir: "desc", pageSize: 25 },
     deals: { columns: [...CRM_GRID_COLUMNS.deals], sort: "updated", dir: "desc", pageSize: 25 },
   },
+  cards: { deals: { fields: [...CRM_DEFAULT_LEAD_CARD_FIELDS] } },
 };
 
 export function gridSettingsFor(preferences: CrmPreferences, id: CrmGridId): CrmGridSettings {
@@ -1100,7 +1412,25 @@ export function gridSettingsFor(preferences: CrmPreferences, id: CrmGridId): Crm
 export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { grids: {} };
   const gridsRaw = (raw as Record<string, unknown>).grids;
-  if (!gridsRaw || typeof gridsRaw !== "object" || Array.isArray(gridsRaw)) return { grids: {} };
+  const cardsRaw = (raw as Record<string, unknown>).cards;
+  const cards: Partial<Record<CrmGridId, CrmCardSettings>> = {};
+  if (cardsRaw && typeof cardsRaw === "object" && !Array.isArray(cardsRaw)) {
+    const deals = (cardsRaw as Record<string, unknown>).deals;
+    if (deals && typeof deals === "object" && !Array.isArray(deals)) {
+      const fields = Array.isArray((deals as Record<string, unknown>).fields)
+        ? [
+            ...new Set(
+              ((deals as Record<string, unknown>).fields as unknown[]).filter(
+                (field): field is string =>
+                  typeof field === "string" && (CRM_LEAD_CARD_FIELDS as readonly string[]).includes(field),
+              ),
+            ),
+          ]
+        : [...CRM_DEFAULT_LEAD_CARD_FIELDS];
+      cards.deals = { fields: fields.length ? fields : [...CRM_DEFAULT_LEAD_CARD_FIELDS] };
+    }
+  }
+  if (!gridsRaw || typeof gridsRaw !== "object" || Array.isArray(gridsRaw)) return { grids: {}, ...(Object.keys(cards).length ? { cards } : {}) };
   const grids: Partial<Record<CrmGridId, CrmGridSettings>> = {};
   for (const id of CRM_GRID_IDS) {
     const value = (gridsRaw as Record<string, unknown>)[id];
@@ -1117,7 +1447,12 @@ export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
     const pageSize = [10, 25, 50, 100].includes(size) ? size : defaults.pageSize;
     grids[id] = { columns: columns.length ? columns : [...allowed], sort, dir, pageSize };
   }
-  return { grids };
+  return { grids, ...(Object.keys(cards).length ? { cards } : {}) };
+}
+
+export function cardFieldsFor(preferences: CrmPreferences, id: CrmGridId = "deals"): string[] {
+  const saved = preferences.cards?.[id]?.fields;
+  return saved?.length ? [...saved] : [...CRM_DEFAULT_LEAD_CARD_FIELDS];
 }
 
 export type CrmNotification = {

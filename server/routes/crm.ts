@@ -72,6 +72,23 @@ function listQuery(ctx: RouteContext): CrmListQuery {
     scope: read("scope"),
     sort: read("sort"),
     dir: read("dir"),
+    ownerId: read("ownerId"),
+    leadType: read("leadType"),
+    source: read("source"),
+    tags: read("tags"),
+    expectedCloseFrom: read("expectedCloseFrom"),
+    expectedCloseTo: read("expectedCloseTo"),
+    createdFrom: read("createdFrom"),
+    createdTo: read("createdTo"),
+    rotten: read("rotten"),
+    outcome: read("outcome"),
+    kind: read("kind"),
+    kinds: read("kinds"),
+    view: read("view"),
+    from: read("from"),
+    to: read("to"),
+    creatorId: read("creatorId"),
+    completed: read("completed"),
   };
 }
 
@@ -314,10 +331,15 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           }
           const workspaceId = workspaceFrom(ctx);
           const payload = await body(ctx);
+          const reason = payload.wonLostReason !== undefined ? payload.wonLostReason : payload.reason;
           const deal = manager.moveDealStage(
             workspaceId,
             id,
-            { stageId: typeof payload.stageId === "string" ? payload.stageId : "", ...(typeof payload.pipelineId === "string" ? { pipelineId: payload.pipelineId } : {}) },
+            {
+              stageId: typeof payload.stageId === "string" ? payload.stageId : "",
+              ...(typeof payload.pipelineId === "string" ? { pipelineId: payload.pipelineId } : {}),
+              ...(typeof reason === "string" ? { wonLostReason: reason } : {}),
+            },
             actor,
           );
           ctx.json(res, 200, { ok: true, deal });
@@ -348,10 +370,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           return;
         }
         const workspaceId = workspaceFrom(ctx);
-        const board = manager.board(workspaceId, {
-          ...(ctx.url.searchParams.get("pipelineId") ? { pipelineId: ctx.url.searchParams.get("pipelineId")! } : {}),
-          ...(ctx.url.searchParams.get("q") ? { q: ctx.url.searchParams.get("q")! } : {}),
-        });
+        const board = manager.board(workspaceId, listQuery(ctx));
         ctx.json(res, 200, { board });
         return;
       }
@@ -365,7 +384,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         }
         if (method === "POST") {
           const payload = await body(ctx);
-          const pipeline = manager.createPipeline(workspaceId, payload.name, actor);
+          const pipeline = manager.createPipeline(workspaceId, payload, actor);
           ctx.json(res, 201, { ok: true, pipeline });
           return;
         }
@@ -413,7 +432,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         if (!isCrmId(rest) || rest.includes("/")) throw new CrmError(404, "Pipeline not found.");
         if (method === "PATCH") {
           const payload = await body(ctx);
-          const pipeline = manager.updatePipeline(workspaceId, rest, payload.name, actor);
+          const pipeline = manager.updatePipeline(workspaceId, rest, payload, actor);
           ctx.json(res, 200, { ok: true, pipeline });
           return;
         }
@@ -447,6 +466,111 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           return;
         }
         ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Relations, duplicate checks and timelines
+      if (path === "/api/crm/relations") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { relations: manager.listRelations(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId")) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          ctx.json(res, 201, { ok: true, relation: manager.saveRelation(workspaceId, payload, actor) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/relations/")) {
+        const id = itemId(path, "/api/crm/relations");
+        if (!id) throw new CrmError(404, "Relation not found.");
+        if (method !== "DELETE") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        ctx.json(res, 200, manager.removeRelation(workspaceFrom(ctx), id, actor));
+        return;
+      }
+      if (path === "/api/crm/duplicates") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const params = ctx.url.searchParams;
+        const query: Record<string, unknown> = { type: params.get("type") ?? undefined };
+        for (const key of ["email", "phone", "domain", "name", "excludeId"]) {
+          if (params.get(key)) query[key] = params.get(key);
+        }
+        ctx.json(res, 200, manager.checkDuplicates(workspaceFrom(ctx), query));
+        return;
+      }
+      if (path === "/api/crm/timeline") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const entries = manager.timeline(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId"), actor);
+        ctx.json(res, 200, { timeline: entries });
+        return;
+      }
+
+      // Activities and files
+      if (path === "/api/crm/activities") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listActivities(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          ctx.json(res, 201, { ok: true, activity: manager.createActivity(workspaceId, payload, actor) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/activities/")) {
+        const id = itemId(path, "/api/crm/activities");
+        if (!id) throw new CrmError(404, "Activity not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          ctx.json(res, 200, { ok: true, activity: manager.updateActivity(workspaceId, id, payload, actor) });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeActivity(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/files") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { files: manager.listFiles(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId")) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx, 4 * 1024 * 1024);
+          ctx.json(res, 201, { ok: true, file: manager.saveFile(workspaceId, payload, actor) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/files/")) {
+        const id = itemId(path, "/api/crm/files");
+        if (!id) throw new CrmError(404, "File not found.");
+        if (method !== "DELETE") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        ctx.json(res, 200, manager.removeFile(workspaceFrom(ctx), id, actor));
         return;
       }
 
