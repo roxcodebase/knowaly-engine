@@ -69,6 +69,9 @@ function listQuery(ctx: RouteContext): CrmListQuery {
     contactId: read("contactId"),
     recordType: read("recordType"),
     recordId: read("recordId"),
+    scope: read("scope"),
+    sort: read("sort"),
+    dir: read("dir"),
   };
 }
 
@@ -95,7 +98,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
     if (path === "/api/internal/crm-tool" && method === "POST") {
       const manager = deps.crm();
       if (!manager) {
-        ctx.json(res, 503, { error: "The CRM is not available on this engine." });
+        ctx.json(res, 404, { error: "The CRM is not available on this engine." });
         return;
       }
       try {
@@ -127,7 +130,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
     if (path !== "/api/crm" && !path.startsWith("/api/crm/")) return PASS;
     const manager = deps.crm();
     if (!manager) {
-      ctx.json(res, 503, { error: "The CRM is not available on this engine." });
+      ctx.json(res, 404, { error: "The CRM is not available on this engine." });
       return;
     }
 
@@ -160,6 +163,51 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           return;
         }
         ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Per-user preferences, global search and notifications
+      if (path === "/api/crm/preferences") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { preferences: manager.getPreferences(workspaceId, actor) });
+          return;
+        }
+        if (method === "PATCH" || method === "PUT") {
+          const payload = await body(ctx);
+          const prefs = payload.preferences !== undefined ? payload.preferences : payload;
+          ctx.json(res, 200, { ok: true, preferences: manager.savePreferences(workspaceId, actor, prefs) });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/search") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        ctx.json(res, 200, { results: manager.search(workspaceId, ctx.url.searchParams.get("q"), actor) });
+        return;
+      }
+      if (path === "/api/crm/notifications") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        ctx.json(res, 200, { notifications: manager.listNotifications(workspaceId, actor) });
+        return;
+      }
+      if (path === "/api/crm/notifications/read") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = await body(ctx);
+        ctx.json(res, 200, manager.markNotificationsRead(workspaceId, actor, payload.ids));
         return;
       }
 

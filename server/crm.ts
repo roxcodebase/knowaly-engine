@@ -61,12 +61,16 @@ import {
   type CrmMailLink,
   type CrmMailLookup,
   type CrmNote,
+  type CrmNotification,
   type CrmPipeline,
+  type CrmPreferences,
   type CrmRecordType,
   type CrmScope,
+  type CrmSearchResult,
   type CrmStage,
   type CrmState,
   type CrmWorkspaceExport,
+  normalizeCrmPreferences,
 } from "../shared/crm.ts";
 
 export class CrmError extends Error {
@@ -101,6 +105,9 @@ export interface CrmListQuery {
   contactId?: string;
   recordType?: string;
   recordId?: string;
+  scope?: string;
+  sort?: string;
+  dir?: string;
 }
 
 export interface CrmStageInput {
@@ -220,6 +227,16 @@ function searchTerms(q: unknown): string[] {
   return text.split(/\s+/).filter(Boolean).slice(0, 8);
 }
 
+function listOrder(
+  query: CrmListQuery,
+  columns: Record<string, string>,
+  fallback: string,
+): string {
+  const sort = typeof query.sort === "string" && query.sort in columns ? query.sort : fallback;
+  const direction = query.dir === "asc" ? "ASC" : "DESC";
+  return `${columns[sort]} ${direction}`;
+}
+
 function contactSearchText(input: {
   name: string;
   email: string;
@@ -274,6 +291,7 @@ function rowToContact(row: Row): CrmContact {
     status: row.status === "customer" ? "customer" : "lead",
     tags: jsonArray(row.tags),
     source: str(row.source, "person"),
+    description: str(row.description),
     createdBy: str(row.created_by),
     updatedBy: str(row.updated_by),
     createdAt: num(row.created_at),
@@ -293,6 +311,11 @@ function rowToCompany(row: Row): CrmCompany {
     website: str(row.website),
     phone: str(row.phone),
     address: str(row.address),
+    description: str(row.description),
+    city: str(row.city),
+    state: str(row.state),
+    country: str(row.country),
+    postcode: str(row.postcode),
     ownerId: nullableStr(row.owner_id),
     tags: jsonArray(row.tags),
     source: str(row.source, "person"),
@@ -328,6 +351,11 @@ function rowToDeal(row: Row): CrmDeal {
     pipelineId: str(row.pipeline_id),
     stageId: str(row.stage_id),
     source: str(row.source, "person"),
+    description: str(row.description),
+    leadType: str(row.lead_type),
+    outcome: str(row.outcome),
+    wonLostReason: str(row.won_lost_reason),
+    closedAt: intOrNull(row.closed_at),
     createdBy: str(row.created_by),
     updatedBy: str(row.updated_by),
     createdAt: num(row.created_at),
@@ -588,8 +616,376 @@ export class CrmManager {
         ON crm_audit(workspace_id, record_type, record_id, at);
     `);
     const version = this.db.prepare("SELECT value FROM crm_meta WHERE key = 'schema_version'").get() as Row | undefined;
+    const currentVersion = version ? Number(version.value) || 0 : 0;
+    // v2: full core Krayin tables plus reserved paid add-on tables. Fresh and
+    // v1 databases both converge on this shape; existing rows are kept.
+    const ensureColumn = (table: string, column: string, definition: string) => {
+      const columns = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map((row) => str(row.name));
+      if (!columns.includes(column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
+    };
+    ensureColumn("crm_contacts", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_companies", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_companies", "city", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_companies", "state", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_companies", "country", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_companies", "postcode", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_deals", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_deals", "lead_type", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_deals", "outcome", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_deals", "won_lost_reason", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_deals", "closed_at", "INTEGER");
+    ensureColumn("crm_deals", "last_activity_at", "INTEGER");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS crm_contact_methods (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        contact_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'email',
+        label TEXT NOT NULL DEFAULT '',
+        value TEXT NOT NULL DEFAULT '',
+        is_primary INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS crm_contact_methods_contact_idx ON crm_contact_methods(workspace_id, contact_id);
+      CREATE TABLE IF NOT EXISTS crm_relations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        related_type TEXT NOT NULL,
+        related_id TEXT NOT NULL,
+        relation TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS crm_relations_record_idx ON crm_relations(workspace_id, record_type, record_id);
+      CREATE TABLE IF NOT EXISTS crm_activities (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        record_type TEXT NOT NULL DEFAULT '',
+        record_id TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'task',
+        title TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        due_at INTEGER,
+        completed_at INTEGER,
+        owner_id TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_activities_record_idx ON crm_activities(workspace_id, record_type, record_id, deleted_at);
+      CREATE TABLE IF NOT EXISTS crm_activity_participants (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        activity_id TEXT NOT NULL,
+        participant_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_activity_relations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        activity_id TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_files (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        record_type TEXT NOT NULL DEFAULT '',
+        record_id TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL DEFAULT '',
+        size INTEGER NOT NULL DEFAULT 0,
+        path TEXT NOT NULL DEFAULT '',
+        uploaded_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_products (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        sku TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        price INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'ZAR',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_deal_products (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        deal_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        quantity REAL NOT NULL DEFAULT 1,
+        price INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'ZAR',
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_warehouses (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        location TEXT NOT NULL DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_locations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        address TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_inventory (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        warehouse_id TEXT NOT NULL,
+        location_id TEXT NOT NULL DEFAULT '',
+        product_id TEXT NOT NULL,
+        quantity REAL NOT NULL DEFAULT 0,
+        reserved REAL NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_quotes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        deal_id TEXT,
+        contact_id TEXT,
+        company_id TEXT,
+        status TEXT NOT NULL DEFAULT 'draft',
+        currency TEXT NOT NULL DEFAULT 'ZAR',
+        total INTEGER NOT NULL DEFAULT 0,
+        valid_until TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_quote_items (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        quote_id TEXT NOT NULL,
+        product_id TEXT,
+        description TEXT NOT NULL DEFAULT '',
+        quantity REAL NOT NULL DEFAULT 1,
+        unit_price INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS crm_tags (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_tags_name_idx ON crm_tags(workspace_id, name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS crm_sources (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_sources_name_idx ON crm_sources(workspace_id, name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS crm_types (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_types_name_idx ON crm_types(workspace_id, name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS crm_attribute_groups (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS crm_attributes (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        group_id TEXT,
+        name TEXT NOT NULL,
+        code TEXT NOT NULL DEFAULT '',
+        type TEXT NOT NULL DEFAULT 'text',
+        options TEXT NOT NULL DEFAULT '[]',
+        required INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS crm_attribute_values (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        attribute_id TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        value TEXT NOT NULL DEFAULT ''
+      );
+      CREATE TABLE IF NOT EXISTS crm_templates (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        starts_at INTEGER NOT NULL,
+        ends_at INTEGER,
+        record_type TEXT NOT NULL DEFAULT '',
+        record_id TEXT NOT NULL DEFAULT '',
+        owner_id TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_campaigns (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'draft',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_webforms (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        slug TEXT NOT NULL DEFAULT '',
+        fields TEXT NOT NULL DEFAULT '[]',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_webhooks (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL,
+        events TEXT NOT NULL DEFAULT '[]',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_roles (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        permissions TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_roles_name_idx ON crm_roles(workspace_id, name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS crm_groups (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_groups_name_idx ON crm_groups(workspace_id, name COLLATE NOCASE);
+      CREATE TABLE IF NOT EXISTS crm_group_members (
+        group_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        PRIMARY KEY (group_id, member_id)
+      );
+      CREATE TABLE IF NOT EXISTS crm_user_prefs (
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        prefs TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, user_id)
+      );
+      CREATE TABLE IF NOT EXISTS crm_notifications (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT '',
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        read_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_notifications_user_idx ON crm_notifications(workspace_id, user_id, created_at);
+      -- Reserved for paid add-ons (Inventory Transfer and Purchase Orders).
+      -- Core routes do not touch these tables until those add-ons are shipped.
+      CREATE TABLE IF NOT EXISTS crm_stock_transfers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        reference TEXT NOT NULL DEFAULT '',
+        product_id TEXT NOT NULL,
+        from_warehouse_id TEXT NOT NULL,
+        to_warehouse_id TEXT NOT NULL,
+        quantity REAL NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'draft',
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_stock_transfer_items (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        transfer_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        quantity REAL NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS crm_suppliers (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        address TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS crm_purchase_orders (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        reference TEXT NOT NULL DEFAULT '',
+        supplier_id TEXT NOT NULL,
+        warehouse_id TEXT,
+        status TEXT NOT NULL DEFAULT 'draft',
+        currency TEXT NOT NULL DEFAULT 'ZAR',
+        total INTEGER NOT NULL DEFAULT 0,
+        ordered_at INTEGER,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS crm_purchase_order_items (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        purchase_order_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        quantity REAL NOT NULL DEFAULT 1,
+        unit_price INTEGER NOT NULL DEFAULT 0
+      );
+    `);
     if (!version) {
       this.db.prepare("INSERT INTO crm_meta (key, value) VALUES ('schema_version', ?)").run(String(CRM_SCHEMA_VERSION));
+    } else if (currentVersion < CRM_SCHEMA_VERSION) {
+      this.db.prepare("UPDATE crm_meta SET value = ? WHERE key = 'schema_version'").run(String(CRM_SCHEMA_VERSION));
     }
   }
 
@@ -953,6 +1349,10 @@ export class CrmManager {
       where.push("c.status = ?");
       params.push(query.status);
     }
+    if (query.scope === "workspace" || query.scope === "organisation") {
+      where.push("c.scope = ?");
+      params.push(query.scope);
+    }
     for (const term of searchTerms(query.q)) {
       const pattern = `%${escapeLike(term)}%`;
       where.push(
@@ -962,8 +1362,21 @@ export class CrmManager {
     }
     const clause = where.join(" AND ");
     const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_contacts c WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(
+      query,
+      {
+        name: "c.name COLLATE NOCASE",
+        email: "c.email COLLATE NOCASE",
+        title: "c.title COLLATE NOCASE",
+        status: "c.status",
+        phone: "c.phones",
+        updated: "c.updated_at",
+        created: "c.created_at",
+      },
+      "updated",
+    );
     const rows = this.all(
-      `SELECT c.* FROM crm_contacts c WHERE ${clause} ORDER BY c.updated_at DESC, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      `SELECT c.* FROM crm_contacts c WHERE ${clause} ORDER BY ${order}, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
       ...params,
       limit,
       (page - 1) * limit,
@@ -1148,14 +1561,30 @@ export class CrmManager {
     const limit = normalizeLimit(query.limit);
     const where: string[] = ["c.deleted_at IS NULL", "(c.workspace_id = ? OR c.scope = 'organisation')"];
     const params: SqlParam[] = [workspaceId];
+    if (query.scope === "workspace" || query.scope === "organisation") {
+      where.push("c.scope = ?");
+      params.push(query.scope);
+    }
     for (const term of searchTerms(query.q)) {
       where.push("c.search_text LIKE ? ESCAPE '\\'");
       params.push(`%${escapeLike(term)}%`);
     }
     const clause = where.join(" AND ");
     const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_companies c WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(
+      query,
+      {
+        name: "c.name COLLATE NOCASE",
+        domain: "c.domain COLLATE NOCASE",
+        website: "c.website COLLATE NOCASE",
+        phone: "c.phone COLLATE NOCASE",
+        updated: "c.updated_at",
+        created: "c.created_at",
+      },
+      "updated",
+    );
     const rows = this.all(
-      `SELECT c.* FROM crm_companies c WHERE ${clause} ORDER BY c.updated_at DESC, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      `SELECT c.* FROM crm_companies c WHERE ${clause} ORDER BY ${order}, c.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
       ...params,
       limit,
       (page - 1) * limit,
@@ -1331,8 +1760,20 @@ export class CrmManager {
     }
     const clause = where.join(" AND ");
     const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_deals d WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(
+      query,
+      {
+        title: "d.title COLLATE NOCASE",
+        amount: "COALESCE(d.amount, 0)",
+        closeDate: "COALESCE(d.close_date, '')",
+        stage: "COALESCE((SELECT s.name FROM crm_stages s WHERE s.id = d.stage_id), '')",
+        updated: "d.updated_at",
+        created: "d.created_at",
+      },
+      "updated",
+    );
     const rows = this.all(
-      `SELECT d.* FROM crm_deals d WHERE ${clause} ORDER BY d.updated_at DESC, d.title COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      `SELECT d.* FROM crm_deals d WHERE ${clause} ORDER BY ${order}, d.title COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
       ...params,
       limit,
       (page - 1) * limit,
@@ -1537,6 +1978,15 @@ export class CrmManager {
       existing.id,
     );
     this.audit(workspaceId, "stage_move", "deal", existing.id, actor, `${oldName} → ${stage.name}`);
+    if (existing.ownerId && existing.ownerId !== actor.id) {
+      this.notify(workspaceId, existing.ownerId, {
+        kind: "deal_stage",
+        recordType: "deal",
+        recordId: existing.id,
+        title: `Deal moved: ${existing.title}`,
+        body: `${oldName} → ${stage.name}`,
+      });
+    }
     return rowToDeal(this.dealRowHome(workspaceId, existing.id)!);
   }
 
@@ -2731,6 +3181,176 @@ export class CrmManager {
       }
     }
     return result;
+  }
+
+  /** Global CRM search across visible contacts, companies, deals and private notes. */
+  search(workspaceId: string, q: unknown, actor: CrmActor): CrmSearchResult[] {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId);
+    const query = typeof q === "string" ? q.trim() : "";
+    if (!query) return [];
+    const results: CrmSearchResult[] = [];
+    for (const contact of this.listContacts(workspaceId, { q: query, limit: 8 }).items) {
+      results.push({
+        type: "contact",
+        id: contact.id,
+        recordId: contact.id,
+        title: contactDisplayName(contact),
+        subtitle: [contact.email, contact.title].filter(Boolean).join(" · "),
+      });
+    }
+    for (const company of this.listCompanies(workspaceId, { q: query, limit: 8 }).items) {
+      results.push({
+        type: "company",
+        id: company.id,
+        recordId: company.id,
+        title: company.name,
+        subtitle: [company.domain, company.phone].filter(Boolean).join(" · "),
+      });
+    }
+    for (const deal of this.listDeals(workspaceId, { q: query, limit: 8 }).items) {
+      results.push({
+        type: "deal",
+        id: deal.id,
+        recordId: deal.id,
+        title: deal.title,
+        subtitle: [this.stageName(deal.stageId), deal.closeDate ? `close ${deal.closeDate}` : ""].filter(Boolean).join(" · "),
+      });
+    }
+    const params: SqlParam[] = [workspaceId];
+    const terms = searchTerms(query);
+    let sql = "SELECT * FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL";
+    for (const term of terms) {
+      sql += " AND lower(body) LIKE ? ESCAPE '\\'";
+      params.push(`%${escapeLike(term)}%`);
+    }
+    const notes = this.all(`${sql} ORDER BY created_at DESC LIMIT 8`, ...params).map(rowToNote);
+    for (const note of notes) {
+      results.push({
+        type: "note",
+        id: note.id,
+        recordId: note.recordId,
+        ...(note.recordType === "contact" || note.recordType === "company" || note.recordType === "deal"
+          ? { targetType: note.recordType }
+          : {}),
+        title: `Note on ${note.recordType}`,
+        subtitle: note.body.slice(0, 120),
+      });
+    }
+    return results.slice(0, 32);
+  }
+
+  /** Per-user CRM grid settings, saved by the person for this workspace. */
+  getPreferences(workspaceId: string, actor: CrmActor): CrmPreferences {
+    requireActor(actor);
+    const row = this.get(
+      "SELECT prefs FROM crm_user_prefs WHERE workspace_id = ? AND user_id = ?",
+      workspaceId,
+      actor.id,
+    );
+    if (!row) return { grids: {} };
+    try {
+      return normalizeCrmPreferences(JSON.parse(str(row.prefs, "{}")));
+    } catch {
+      return { grids: {} };
+    }
+  }
+
+  savePreferences(workspaceId: string, actor: CrmActor, raw: unknown): CrmPreferences {
+    requireActor(actor);
+    requirePerson(actor, "save personal CRM settings");
+    const prefs = normalizeCrmPreferences(raw);
+    this.run(
+      `INSERT INTO crm_user_prefs (workspace_id, user_id, prefs, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(workspace_id, user_id) DO UPDATE SET prefs = excluded.prefs, updated_at = excluded.updated_at`,
+      workspaceId,
+      actor.id,
+      JSON.stringify(prefs),
+      this.now(),
+    );
+    return prefs;
+  }
+
+  private notify(
+    workspaceId: string,
+    userId: string,
+    input: { kind: string; recordType: CrmRecordType; recordId: string; title: string; body?: string },
+  ): void {
+    if (!userId) return;
+    this.run(
+      `INSERT INTO crm_notifications (id, workspace_id, user_id, kind, record_type, record_id, title, body, created_at, read_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      randomUUID(),
+      workspaceId,
+      userId,
+      input.kind.slice(0, 40),
+      input.recordType,
+      input.recordId,
+      input.title.slice(0, 160),
+      (input.body ?? "").slice(0, 300),
+      this.now(),
+    );
+  }
+
+  listNotifications(workspaceId: string, actor: CrmActor): { items: CrmNotification[]; unread: number } {
+    requireActor(actor);
+    const rows = this.all(
+      "SELECT * FROM crm_notifications WHERE workspace_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 50",
+      workspaceId,
+      actor.id,
+    );
+    const items = rows.map((row): CrmNotification => ({
+      id: str(row.id),
+      workspaceId: str(row.workspace_id),
+      userId: str(row.user_id),
+      kind: str(row.kind),
+      recordType: str(row.record_type) as CrmRecordType,
+      recordId: str(row.record_id),
+      title: str(row.title),
+      body: str(row.body),
+      createdAt: num(row.created_at),
+      readAt: intOrNull(row.read_at),
+    }));
+    const unread = num(this.get(
+      "SELECT COUNT(*) AS n FROM crm_notifications WHERE workspace_id = ? AND user_id = ? AND read_at IS NULL",
+      workspaceId,
+      actor.id,
+    )?.n);
+    return { items, unread };
+  }
+
+  markNotificationsRead(
+    workspaceId: string,
+    actor: CrmActor,
+    ids?: unknown,
+  ): { ok: true; unread: number } {
+    requireActor(actor);
+    const at = this.now();
+    if (Array.isArray(ids) && ids.length) {
+      const valid = ids.filter((id): id is string => typeof id === "string" && isCrmId(id));
+      for (const id of valid) {
+        this.run(
+          "UPDATE crm_notifications SET read_at = ? WHERE id = ? AND workspace_id = ? AND user_id = ? AND read_at IS NULL",
+          at,
+          id,
+          workspaceId,
+          actor.id,
+        );
+      }
+    } else {
+      this.run(
+        "UPDATE crm_notifications SET read_at = ? WHERE workspace_id = ? AND user_id = ? AND read_at IS NULL",
+        at,
+        workspaceId,
+        actor.id,
+      );
+    }
+    const unread = num(this.get(
+      "SELECT COUNT(*) AS n FROM crm_notifications WHERE workspace_id = ? AND user_id = ? AND read_at IS NULL",
+      workspaceId,
+      actor.id,
+    )?.n);
+    return { ok: true, unread };
   }
 
   tool(workspaceId: string, envelope: CrmToolEnvelope, actor: CrmActor): Record<string, unknown> {

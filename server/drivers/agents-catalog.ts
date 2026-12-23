@@ -1032,6 +1032,15 @@ const TOOL_DEFINITIONS = [
 });
 
 const SKILL_TOOL_NAMES = new Set(["skills_list", "skill_manage"]);
+const CRM_TOOL_NAMES = new Set([
+  "crm_lookup",
+  "crm_list_pipelines",
+  "crm_save_contact",
+  "crm_save_company",
+  "crm_save_deal",
+  "crm_move_deal_stage",
+  "crm_add_note",
+]);
 // Never advertised when sharing is off: a model shown a tool it cannot use spends turns finding out.
 export const SHARED_COMPUTER_TOOL_NAMES = new Set(["list_shared_computers", "shared_computer"]);
 const CHIEF_ONLY_TOOL_NAMES = new Set([
@@ -1085,6 +1094,7 @@ function catalogTools(profile: CatalogProfile) {
     (profile.room !== true || !ROOM_REFUSED_TOOL_NAMES.has(tool.name)) && (profile.board === true || !BOARD_TOOL_NAMES.has(tool.name)) &&
     (profile.imageGeneration === true || !IMAGE_TOOL_NAMES.has(tool.name)) && (profile.videoGeneration === true || !VIDEO_TOOL_NAMES.has(tool.name)) && (profile.appHosting === true || !HOSTING_TOOL_NAMES.has(tool.name)) &&
     (profile.meetings === true || (!MEETING_TOOL_NAMES.has(tool.name) && tool.name !== "reset_cloud_computer")) &&
+    (profile.crm !== false || !CRM_TOOL_NAMES.has(tool.name)) &&
     (profile.skillBurger !== false || !WORKFLOW_TOOL_NAMES.has(tool.name)));
   const AUTHORING_TOOLS = profile.skillAuthoring
     ? BOT_SCOPED_TOOLS

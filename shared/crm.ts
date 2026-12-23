@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 1;
+export const CRM_SCHEMA_VERSION = 2;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -85,6 +85,7 @@ export type CrmContact = {
   status: CrmContactStatus;
   tags: string[];
   source: string;
+  description?: string;
   createdBy: string;
   updatedBy: string;
   createdAt: number;
@@ -105,6 +106,12 @@ export type CrmCompany = {
   ownerId: string | null;
   tags: string[];
   source: string;
+  /** Optional v2 fields; older v1 rows serialise with safe defaults. */
+  description?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+  postcode?: string;
   createdBy: string;
   updatedBy: string;
   createdAt: number;
@@ -147,6 +154,12 @@ export type CrmDeal = {
   pipelineId: string;
   stageId: string;
   source: string;
+  /** v2 lead fields; optional so existing v1-shaped fixtures still typecheck. */
+  description?: string;
+  leadType?: string;
+  outcome?: string;
+  wonLostReason?: string;
+  closedAt?: number | null;
   createdBy: string;
   updatedBy: string;
   createdAt: number;
@@ -1048,3 +1061,85 @@ export function csvColumn(
   }
   return -1;
 }
+
+export const CRM_GRID_IDS = ["contacts", "companies", "deals"] as const;
+export type CrmGridId = (typeof CRM_GRID_IDS)[number];
+
+export type CrmGridSettings = {
+  columns: string[];
+  sort: string;
+  dir: "asc" | "desc";
+  pageSize: number;
+};
+
+export type CrmPreferences = {
+  grids: Partial<Record<CrmGridId, CrmGridSettings>>;
+};
+
+export const CRM_GRID_COLUMNS: Record<CrmGridId, readonly string[]> = {
+  contacts: ["name", "email", "phone", "title", "status", "tags", "scope", "updated"],
+  companies: ["name", "domain", "website", "phone", "address", "tags", "scope", "updated"],
+  deals: ["title", "amount", "stage", "contact", "company", "closeDate", "updated"],
+};
+
+export const CRM_DEFAULT_PREFERENCES: CrmPreferences = {
+  grids: {
+    contacts: { columns: [...CRM_GRID_COLUMNS.contacts], sort: "updated", dir: "desc", pageSize: 25 },
+    companies: { columns: [...CRM_GRID_COLUMNS.companies], sort: "updated", dir: "desc", pageSize: 25 },
+    deals: { columns: [...CRM_GRID_COLUMNS.deals], sort: "updated", dir: "desc", pageSize: 25 },
+  },
+};
+
+export function gridSettingsFor(preferences: CrmPreferences, id: CrmGridId): CrmGridSettings {
+  const defaults = CRM_DEFAULT_PREFERENCES.grids[id]!;
+  const saved = preferences.grids[id];
+  return saved ? { ...saved, columns: [...saved.columns] } : { ...defaults, columns: [...defaults.columns] };
+}
+
+/** Parse stored per-user grid settings, dropping unknown grids, columns, sorts and sizes. */
+export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { grids: {} };
+  const gridsRaw = (raw as Record<string, unknown>).grids;
+  if (!gridsRaw || typeof gridsRaw !== "object" || Array.isArray(gridsRaw)) return { grids: {} };
+  const grids: Partial<Record<CrmGridId, CrmGridSettings>> = {};
+  for (const id of CRM_GRID_IDS) {
+    const value = (gridsRaw as Record<string, unknown>)[id];
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const item = value as Record<string, unknown>;
+    const defaults = CRM_DEFAULT_PREFERENCES.grids[id]!;
+    const allowed = CRM_GRID_COLUMNS[id];
+    const columns = Array.isArray(item.columns)
+      ? [...new Set(item.columns.filter((c): c is string => typeof c === "string" && allowed.includes(c)))]
+      : [...allowed];
+    const sort = typeof item.sort === "string" && allowed.includes(item.sort) ? item.sort : defaults.sort;
+    const dir = item.dir === "asc" ? "asc" : "desc";
+    const size = typeof item.pageSize === "number" ? Math.trunc(item.pageSize) : defaults.pageSize;
+    const pageSize = [10, 25, 50, 100].includes(size) ? size : defaults.pageSize;
+    grids[id] = { columns: columns.length ? columns : [...allowed], sort, dir, pageSize };
+  }
+  return { grids };
+}
+
+export type CrmNotification = {
+  id: string;
+  workspaceId: string;
+  userId: string;
+  kind: string;
+  recordType: CrmRecordType;
+  recordId: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  readAt: number | null;
+};
+
+export type CrmSearchResult = {
+  type: CrmRecordType;
+  id: string;
+  /** The record to open (for a note, the contact/company/deal it belongs to). */
+  recordId: string;
+  /** For a note result: which kind of record it belongs to. */
+  targetType?: "contact" | "company" | "deal";
+  title: string;
+  subtitle: string;
+};

@@ -115,7 +115,7 @@ import { boatCreateRecoverySnapshot } from "./boat-create-idempotency.ts";
 import { boatDeletionSnapshot } from "./boat-delete-journal.ts";
 import { liveDecisionRefusal } from "../shared/live-approval.ts"; import type { PersonWaitKind } from "../shared/person-wait.ts";
 import { vpsLeftBehindNotice, vpsNotChosenReason } from "./cloud-backend.ts";
-import * as composio from "./composio.ts"; import { createConnectorListingRoutes } from "./routes/connectors-listing.ts"; import { createConnectorRoutes } from "./routes/connectors.ts"; import { createRoutineRoutes } from "./routes/routines.ts"; import { createProactivityRoutes } from "./routes/proactivity.ts"; import { ProactivityManager } from "./proactivity.ts"; import { createLearningRoutes } from "./routes/learning.ts"; import { LearningManager } from "./learning.ts"; import { LEARNING_DEFAULT_WORKSPACE } from "../shared/learning.ts"; import { createCrmRoutes } from "./routes/crm.ts"; import { CrmManager } from "./crm.ts"; import { listLearnedFacts } from "./profile-learned.ts"; import { createWorkflowRoutes, createWorkflowInternalRoutes } from "./workflows/index.ts"; import { WorkflowManager } from "./workflows/runner.ts"; import { createWorkflowMailTool } from "./workflow-mail-host.ts"; import { createBotSoulHistoryRoutes } from "./routes/bot-soul-history.ts"; import { createComposioUserRoutes } from "./routes/composio-users.ts"; import { createComposioSignIn } from "./composio-sign-in.ts"; import { choosePersonalOrganization as choosePersonalComposioOrganization, personalOrganizations as personalComposioOrganizations, rediscoverUser as rediscoverComposioUser, sharedProject as sharedComposioProject, switchUser as switchComposioUser, usersState as composioUsersState } from "./composio-users.ts"; import { createGhTools } from "./github/gh-cli.ts"; import { createGithubSignIn } from "./github/sign-in.ts"; import { provideGithubSignIn } from "./github/token.ts"; import { createGitCredentialRoutes } from "./github/git-credential.ts"; import { gitAudience } from "./github/git-access.ts"; import { createGithubSignInRoutes, githubAudience } from "./routes/github-sign-in.ts"; import { createGithubSignInCards } from "./host/github-sign-in-cards.ts"; import { provideGithubSignInCards } from "./github/sign-in-card.ts";
+import * as composio from "./composio.ts"; import { createConnectorListingRoutes } from "./routes/connectors-listing.ts"; import { createConnectorRoutes } from "./routes/connectors.ts"; import { createRoutineRoutes } from "./routes/routines.ts"; import { createProactivityRoutes } from "./routes/proactivity.ts"; import { ProactivityManager } from "./proactivity.ts"; import { createLearningRoutes } from "./routes/learning.ts"; import { LearningManager } from "./learning.ts"; import { LEARNING_DEFAULT_WORKSPACE } from "../shared/learning.ts"; import { createCrmRoutes } from "./routes/crm.ts"; import { CrmManager } from "./crm.ts"; import { createEntitlementRoutes } from "./routes/entitlements.ts"; import { crmGateOptionsFromEnv, readCrmGate } from "./crm-gate.ts"; import { listLearnedFacts } from "./profile-learned.ts"; import { createWorkflowRoutes, createWorkflowInternalRoutes } from "./workflows/index.ts"; import { WorkflowManager } from "./workflows/runner.ts"; import { createWorkflowMailTool } from "./workflow-mail-host.ts"; import { createBotSoulHistoryRoutes } from "./routes/bot-soul-history.ts"; import { createComposioUserRoutes } from "./routes/composio-users.ts"; import { createComposioSignIn } from "./composio-sign-in.ts"; import { choosePersonalOrganization as choosePersonalComposioOrganization, personalOrganizations as personalComposioOrganizations, rediscoverUser as rediscoverComposioUser, sharedProject as sharedComposioProject, switchUser as switchComposioUser, usersState as composioUsersState } from "./composio-users.ts"; import { createGhTools } from "./github/gh-cli.ts"; import { createGithubSignIn } from "./github/sign-in.ts"; import { provideGithubSignIn } from "./github/token.ts"; import { createGitCredentialRoutes } from "./github/git-credential.ts"; import { gitAudience } from "./github/git-access.ts"; import { createGithubSignInRoutes, githubAudience } from "./routes/github-sign-in.ts"; import { createGithubSignInCards } from "./host/github-sign-in-cards.ts"; import { provideGithubSignInCards } from "./github/sign-in-card.ts";
 import { appSandboxRule, connectorCallFromFrame, connectorRefusalText, connectorScopeRefusalText, connectorUnrecognizedText, evaluateConnectorTools } from "./connector-verdict.ts";
 import { signInCardText } from "./connector-card-text.ts";
 import { BOT_HELD_CODE, BOT_PAUSED_CODE } from "../shared/bot-limit.ts"; import { createBotHolds } from "./host/bot-holds.ts"; import { createBotHoldRoutes } from "./routes/bot-holds.ts"; import { createCliLogin } from "./routes/cli-login.ts"; import { createExtensionLogin } from "./routes/extension-login.ts"; import { extensionOrigins } from "../shared/mausbot-protocol.ts"; import { createStarterAwake } from "./host/starter-awake.ts"; import { useCloudTurnCap } from "./host/cloud-turn-cap.ts"; import { heldKind } from "./perf/turn-record.ts"; import { createStarterCaps } from "./host/starter-caps.ts"; import { createStarterRoutineWake, workInFlight, type StarterRoutineWake } from "./host/starter-routine-wake.ts"; import { createStarterAwakeRoutes } from "./routes/starter-awake.ts"; import { chiefOfStaffPrompt, chiefOfStaffSystemPrompt } from "./chief-of-staff.ts"; import { coordinateMessageMax, coordinateTooLong, reportBackTooLong } from "./too-long.ts"; import { chiefAbsentFrom, createChiefRooms } from "./host/chief-rooms.ts"; import { chiefLevel, readTeamRolesWith } from "./chief-level.ts"; import { defaultBotRefusal, ensureDefaultBot } from "./default-bot.ts";
@@ -1812,7 +1812,7 @@ function agentsIntegration(
   const bot = store.bot(botId), speaking = botForThread(botId, threadId) ?? bot;
   // Only advertises the tools; the routes behind them refuse regardless.
   const host = { skillAuthoring: skillAuthoringEnabled(cfg), skillBurger: skillBurgerEnabled(cfg), sharedComputers: botLending(), cloudHome: Boolean(CLOUD_HOME), team: Boolean(CLOUD_TEAM), board: Boolean(CLOUD_TEAM),
-    voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, speech: tts.speechReady(cfg, speaking?.voice), x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: true, videoGeneration: true, meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available(), teammateSkills: liveTeammateSkillsMode() };
+    voiceNotes: tts.voiceReady(cfg, speaking?.voice) && speaking?.voiceNotes !== false, speech: tts.speechReady(cfg, speaking?.voice), x: Boolean(researchCredential(cfg.treg?.key)), research: researchAvailability.available(), imageGeneration: true, videoGeneration: true, meetings: boat.boatConfigured(cfg), appHosting: hostingCredential() !== null, localVm: localVmAvailability.available(), crm: crmAvailable(), teammateSkills: liveTeammateSkillsMode() };
   return { ...agentsProxyLaunch(), env: agentsServerEnv({ threadId, bot: bot ?? { id: botId }, room: Boolean(store.groupByThread(threadId)), teamComputer: Boolean(bot && inheritedTeamComputer(bot)), botDriven: automated || botDrivenConversation(store.taskByThread(botId, threadId)), host },
     { generation, depth, skillAuthoring, roomHandoffId, ...(hostFiles && !CLOUD_HOME && !HOSTED_WORKSPACE ? { deliversSavedFiles: true } : {}) },
     (turn) => mintInternalCapability({ botId, threadId, kind: "agents", createdBots: 0, openedThreads: 0, ...turn }), `http://127.0.0.1:${PORT}`) };
@@ -5576,6 +5576,18 @@ const activityNotice = (threadId: string, text: string) => { store.appendMessage
   engine: (selection) => { const instance = registry.get(selection.instanceId); return instance ? { model: cloudEngine(instance, selection.model).name, shell: supportsWorkspaceFiles(instance.driverKind) } : undefined; }, bot: (botId) => store.bot(botId) ?? undefined, routines: (botId) => routines?.listRoutines().filter((routine) => routine.botId === botId) ?? [] });
 const placeMoves = createPlaceMoves({ home: CLOUD_PERSONAL ? "my-cloud" : CLOUD_HOME ? "team-cloud" : null, folder: (botId, threadId) => messageFileRootsForThread(botId, threadId)[0], vps: (botId) => store.bot(botId)?.cloudBackend === "vps", language: threadLanguage, notice: activityNotice });
 let routines: RoutineManager | null = null; let workflows: WorkflowManager | null = null; let proactivity: ProactivityManager | null = null; let learning: LearningManager | null = null; let crm: CrmManager | null = null;
+function crmGateOptions() { return crmGateOptionsFromEnv(DATA_DIR); }
+function crmAvailable(): boolean {
+  return crm !== null || readCrmGate(crmGateOptions()).active;
+}
+function ensureCrm(): CrmManager | null {
+  if (!readCrmGate(crmGateOptions()).active) {
+    if (crm) { crm.close(); crm = null; }
+    return null;
+  }
+  if (!crm) crm = new CrmManager({ file: join(DATA_DIR, "crm.db") });
+  return crm;
+}
 function learningPromptPart(workspaceId: string, query: string | undefined, turnId: string | undefined, withTools: boolean): { id: string; label: string; text: string } {
   const manager = learning;
   if (!manager) return { id: "learning", label: "Learning notes", text: "" };
@@ -5585,7 +5597,7 @@ function learningPromptPart(workspaceId: string, query: string | undefined, turn
   return { id: "learning", label: "Learning notes", text: selection.text + (withTools ? LEARNING_PROMPT : "") };
 }
 function crmPromptPart(withTools: boolean): { id: string; label: string; text: string } {
-  return { id: "crm", label: "CRM", text: withTools ? CRM_PROMPT : "" };
+  return { id: "crm", label: "CRM", text: withTools && crmAvailable() ? CRM_PROMPT : "" };
 }
 const automationReports = createAutomationReports({ store, routines: () => routines, busy: threadBusy, wrote: markTaskContextExternallyUpdated, brief: (run, turnId) => proactive.runSettled(run, turnId), proactivity: (run, text) => proactivity?.delivery(run, text) ?? { allowed: true, text }, threadLanguage, notes: { has: (id) => refusedLending.notes.has(id) || noTerminal.notes.has(id), take: (id, language) => [refusedLending.notes.take(id, language), noTerminal.notes.take(id, language)].filter(Boolean).join("\n\n") || null },
   notify: (kind, bot, threadId, detail, run) => notify(buildNotification(kind, bot, threadId, detail, { avatarUrl: bot.avatarUrl, routine: isScheduledRun(run) }), { routine: true }) });
@@ -8795,7 +8807,6 @@ routines = new RoutineManager({
 });
 proactivity = new ProactivityManager({ store, routines: () => routines, file: join(DATA_DIR, "proactivity.json") });
 learning = new LearningManager({ file: join(DATA_DIR, "learning.json"), oldFacts: () => listLearnedFacts() });
-crm = new CrmManager({ file: join(DATA_DIR, "crm.db") });
 workflows = new WorkflowManager({
   dataDir: DATA_DIR,
   worker: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; },
@@ -12455,7 +12466,8 @@ ROUTES.push(createLiveRoutes({
 ROUTES.push(createWorkflowRoutes({ workflows: () => workflows! }));
 ROUTES.push(createProactivityRoutes({ proactivity: () => proactivity, visibleFor: (auth) => visibleTo(viewerFor(auth)) }));
 ROUTES.push(createLearningRoutes({ learning: () => learning, bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; }, ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)) }));
-ROUTES.push(createCrmRoutes({ crm: () => crm, bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; }, ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)) }));
+ROUTES.push(createEntitlementRoutes({ gate: crmGateOptions(), onChange: () => { crm?.close(); crm = null; } }));
+ROUTES.push(createCrmRoutes({ crm: () => ensureCrm(), bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; }, ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)) }));
 ROUTES.push(
   createRoutineRoutes({
     routines: () => routines!,
