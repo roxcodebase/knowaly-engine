@@ -198,6 +198,7 @@ export type CrmPipeline = {
   isDefault: boolean;
   position: number;
   rottenDays: number;
+  replyStageId?: string | null;
   stages: CrmStage[];
   createdBy: string;
   updatedBy: string;
@@ -843,6 +844,15 @@ export type CrmActor = {
 };
 
 export type CrmToolName =
+  | "crm_search"
+  | "crm_create"
+  | "crm_update"
+  | "crm_move_stage"
+  | "crm_log_activity"
+  | "crm_log_mail"
+  | "crm_mark_reply"
+  | "crm_mark_lost"
+  | "crm_book_meeting"
   | "crm_lookup"
   | "crm_list_pipelines"
   | "crm_save_contact"

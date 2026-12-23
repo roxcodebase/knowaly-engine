@@ -1183,6 +1183,9 @@ export class CrmManager {
     ensureColumn("crm_deals", "tags", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn("crm_deals", "stage_entered_at", "INTEGER");
     ensureColumn("crm_pipelines", "rotten_days", "INTEGER NOT NULL DEFAULT 14");
+    ensureColumn("crm_pipelines", "reply_stage_id", "TEXT");
+    ensureColumn("crm_deals", "reply_at", "INTEGER");
+    ensureColumn("crm_contacts", "reply_at", "INTEGER");
     ensureColumn("crm_contacts", "address", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_contacts", "city", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_contacts", "state", "TEXT NOT NULL DEFAULT ''");
@@ -1799,6 +1802,8 @@ export class CrmManager {
     ensureColumn("crm_quotes", "grand_total", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn("crm_quotes", "updated_by", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_quotes", "revision", "INTEGER NOT NULL DEFAULT 1");
+    // Application-level duplicate checks stay in place; explicit createAnyway copies need duplicates to be storable.
+    this.db.exec("DROP INDEX IF EXISTS crm_contacts_email_idx; DROP INDEX IF EXISTS crm_companies_domain_idx;");
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS crm_relations_related_idx ON crm_relations(workspace_id, related_type, related_id);
       CREATE INDEX IF NOT EXISTS crm_activities_start_idx ON crm_activities(workspace_id, deleted_at, starts_at);
@@ -1920,6 +1925,7 @@ export class CrmManager {
       isDefault: num(row.is_default) === 1,
       position: num(row.position),
       rottenDays: num(row.rotten_days, 14),
+      replyStageId: nullableStr(row.reply_stage_id),
       stages: byPipeline.get(str(row.id)) ?? [],
       createdBy: str(row.created_by),
       updatedBy: str(row.updated_by),
@@ -1943,6 +1949,7 @@ export class CrmManager {
       isDefault: num(row.is_default) === 1,
       position: num(row.position),
       rottenDays: num(row.rotten_days, 14),
+      replyStageId: nullableStr(row.reply_stage_id),
       stages: this.stageRows(id).map(rowToStage),
       createdBy: str(row.created_by),
       updatedBy: str(row.updated_by),
@@ -2707,7 +2714,7 @@ export class CrmManager {
     id: string | null,
     payload: Record<string, unknown>,
     actor: CrmActor,
-    options: { source?: string } = {},
+    options: { source?: string; allowDuplicate?: boolean } = {},
   ): CrmContact {
     requireWritable(actor);
     this.requirePermission(workspaceId, actor, id ? "persons.edit" : "persons.create");
@@ -2756,7 +2763,7 @@ export class CrmManager {
       const company = this.companyRowVisible(workspaceId, value.companyId);
       if (!company) throw new CrmError(400, "Choose a company in this workspace.", { companyId: "Company not found." });
     }
-    for (const emailValue of [...new Set([value.email, ...value.methods.filter((method) => method.kind === "email").map((method) => method.value)].filter(Boolean))]) {
+    for (const emailValue of options.allowDuplicate ? [] : [...new Set([value.email, ...value.methods.filter((method) => method.kind === "email").map((method) => method.value)].filter(Boolean))]) {
       const duplicate = this.get(
         "SELECT id FROM crm_contacts WHERE workspace_id = ? AND lower(email) = ? AND deleted_at IS NULL AND id <> ?",
         workspaceId,
@@ -2931,7 +2938,7 @@ export class CrmManager {
     id: string | null,
     payload: Record<string, unknown>,
     actor: CrmActor,
-    options: { source?: string } = {},
+    options: { source?: string; allowDuplicate?: boolean } = {},
   ): CrmCompany {
     requireWritable(actor);
     this.requirePermission(workspaceId, actor, id ? "organisations.edit" : "organisations.create");
@@ -2969,7 +2976,7 @@ export class CrmManager {
     const value = checked.value;
     const attributeChanges = this.prepareAttributes(workspaceId, "organisation", existingRow ? str(existingRow.id) : null, payload.attributes, actor);
     const scope: CrmScope = value.scope ?? existing?.scope ?? "workspace";
-    if (value.domain) {
+    if (value.domain && !options.allowDuplicate) {
       const duplicate = this.get(
         "SELECT id FROM crm_companies WHERE workspace_id = ? AND lower(domain) = ? AND deleted_at IS NULL AND id <> ?",
         workspaceId,
@@ -4345,11 +4352,20 @@ export class CrmManager {
       (item) => item.id !== pipeline.id && item.name.toLowerCase() === checked.value.toLowerCase(),
     );
     if (duplicate) throw new CrmError(409, "A pipeline with this name already exists.", { name: "Choose another name." });
+    let replyStageId: string | null = pipeline.replyStageId ?? null;
+    if (rawInput && rawInput.replyStageId !== undefined) {
+      const candidate = rawInput.replyStageId === null || rawInput.replyStageId === "" ? null : typeof rawInput.replyStageId === "string" ? rawInput.replyStageId.trim() : "";
+      if (candidate !== null && (!isCrmId(candidate) || !pipeline.stages.some((stage) => stage.id === candidate))) {
+        throw new CrmError(400, "Choose a reply stage in this pipeline.", { replyStageId: "Stage not found in this pipeline." });
+      }
+      replyStageId = candidate;
+    }
     const at = this.now();
     this.run(
-      "UPDATE crm_pipelines SET name = ?, rotten_days = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+      "UPDATE crm_pipelines SET name = ?, rotten_days = ?, reply_stage_id = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
       checked.value,
       rottenDays,
+      replyStageId,
       actor.id,
       at,
       id,
@@ -8637,98 +8653,553 @@ export class CrmManager {
     return next;
   }
 
+  private auditTool(workspaceId: string, tool: string, recordType: string, recordId: string, actor: CrmActor, summary: string): void {
+    const who = actor.name || actor.id;
+    this.audit(workspaceId, `tool:${tool}`, recordType, recordId, actor, `${tool} by ${who}: ${summary}`.slice(0, 300));
+  }
+
+  private toolParticipants(raw: unknown): unknown {
+    if (raw === undefined) return undefined;
+    const list = Array.isArray(raw) ? raw : [raw];
+    return list.map((entry) => {
+      if (typeof entry !== "string") return entry;
+      const value = entry.trim().slice(0, 80);
+      if (!value) return entry;
+      const contact = isCrmId(value) ? this.get("SELECT id FROM crm_contacts WHERE id = ? AND deleted_at IS NULL", value) : undefined;
+      if (contact) return { type: "contact", id: value };
+      return { type: "user", id: isCrmId(value) ? value : randomUUID(), name: value };
+    });
+  }
+
+  private toolRelations(workspaceId: string, args: Record<string, unknown>): Array<{ recordType: string; recordId: string }> {
+    const out: Array<{ recordType: string; recordId: string }> = [];
+    const seen = new Set<string>();
+    const add = (type: string, id: unknown) => {
+      const value = typeof id === "string" ? id.trim() : "";
+      if (!value || !isCrmId(value)) return;
+      const recordType = type === "lead" || type === "deal" ? "deal" : type === "person" || type === "contact" ? "contact" : type === "organisation" || type === "company" ? "company" : "";
+      if (!recordType) return;
+      const key = `${recordType}:${value}`;
+      if (seen.has(key)) return;
+      const exists = recordType === "deal" ? this.dealRowHome(workspaceId, value) : recordType === "contact" ? this.contactRowVisible(workspaceId, value) : this.companyRowVisible(workspaceId, value);
+      if (!exists) return;
+      seen.add(key);
+      out.push({ recordType, recordId: value });
+    };
+    add(typeof args.recordType === "string" ? args.recordType : "", args.recordId);
+    add("deal", args.leadId ?? args.dealId);
+    add("contact", args.contactId ?? args.personId);
+    add("company", args.companyId ?? args.organisationId);
+    if (Array.isArray(args.relations)) {
+      for (const item of args.relations) {
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const row = item as Record<string, unknown>;
+          add(typeof row.recordType === "string" ? row.recordType : "", row.recordId);
+        }
+      }
+    }
+    return out;
+  }
+
+  private findContactDuplicate(workspaceId: string, emailRaw: unknown, phonesRaw: unknown, excludeId = ""): Row | undefined {
+    const email = normalizeEmail(emailRaw);
+    if (email) {
+      const found = this.get(
+        "SELECT * FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') AND id <> ? AND (lower(email) = ? OR lower(emails) LIKE ? ESCAPE '\\') LIMIT 1",
+        workspaceId, excludeId, email, `%\"${escapeLike(email)}\"%`,
+      );
+      if (found) return found;
+    }
+    const phones = typeof phonesRaw === "string" ? [phonesRaw] : Array.isArray(phonesRaw) ? phonesRaw.filter((x): x is string => typeof x === "string") : [];
+    for (const phone of phones) {
+      const needle = phone.trim().toLowerCase();
+      if (!needle) continue;
+      const found = this.get(
+        "SELECT * FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') AND id <> ? AND lower(phones) LIKE ? ESCAPE '\\' LIMIT 1",
+        workspaceId, excludeId, `%${escapeLike(needle)}%`,
+      );
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  private toolSearch(workspaceId: string, args: Record<string, unknown>, actor: CrmActor): Record<string, unknown> {
+    this.ensureWorkspace(workspaceId, actor);
+    const perms = this.effectivePermissions(workspaceId, actor).permissions;
+    const has = (key: string) => crmHasPermission(perms, key);
+    const rawQuery = args.query ?? args.q ?? args.text ?? args.search ?? "";
+    const q = typeof rawQuery === "string" ? rawQuery.trim().slice(0, 200) : "";
+    const typeRaw = typeof (args.type ?? args.entity) === "string" ? String(args.type ?? args.entity).trim().toLowerCase() : "";
+    const normalizedType = typeRaw === "deal" || typeRaw === "leads" || typeRaw === "lead" ? "lead"
+      : typeRaw === "contact" || typeRaw === "contacts" || typeRaw === "person" || typeRaw === "persons" ? "person"
+        : typeRaw === "company" || typeRaw === "companies" || typeRaw === "organisation" || typeRaw === "organisations" || typeRaw === "organization" || typeRaw === "organizations" ? "organisation"
+          : typeRaw === "product" || typeRaw === "products" ? "product"
+            : typeRaw === "quote" || typeRaw === "quotes" ? "quote" : "";
+    if (typeRaw && !normalizedType) throw new CrmError(400, "crm_search type must be lead, person, organisation, product or quote.");
+    const viewKey: Record<string, string> = { lead: "leads.view", person: "persons.view", organisation: "organisations.view", product: "products.view", quote: "quotes.view" };
+    if (normalizedType && !has(viewKey[normalizedType]!)) this.requirePermission(workspaceId, actor, viewKey[normalizedType]!);
+    const types = normalizedType ? [normalizedType] : (["lead", "person", "organisation", "product", "quote"] as const).filter((t) => has(viewKey[t]!));
+    if (!types.length) this.requireAnyPermission(workspaceId, actor, ["leads.view", "persons.view", "organisations.view", "products.view", "quotes.view"]);
+    const limit = Math.min(10, Math.max(1, Number.isFinite(Number(args.limit)) ? Math.trunc(Number(args.limit)) : 5));
+    const page = Math.max(1, Number.isFinite(Number(args.page)) ? Math.trunc(Number(args.page)) : 1);
+    const owner = typeof (args.ownerId ?? args.owner) === "string" ? String(args.ownerId ?? args.owner).trim() : "";
+    const tags = typeof args.tags === "string" ? args.tags : Array.isArray(args.tags) ? args.tags.map(String).join(",") : "";
+    const source = typeof args.source === "string" ? args.source.trim().toLowerCase() : "";
+    const stageFilter = typeof (args.stageId ?? args.stage) === "string" ? String(args.stageId ?? args.stage).trim().toLowerCase() : "";
+    const fromRaw = args.createdFrom ?? args.dateFrom ?? args.from;
+    const toRaw = args.createdTo ?? args.dateTo ?? args.to;
+    const fromAt = typeof fromRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? Date.parse(`${fromRaw}T00:00:00Z`) : NaN;
+    const toAt = typeof toRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? Date.parse(`${toRaw}T23:59:59.999Z`) : NaN;
+    const rottenOnly = args.rottenOnly === true || args.rottenOnly === "true" || args.rotten === true || args.rotten === "true" || args.rotten === "1";
+    const tagList = tags.split(/[,;]/).map((tag) => tag.trim().toLowerCase()).filter(Boolean);
+    const matchesCommon = (item: { ownerId: string | null; tags?: string[]; source?: string; createdAt: number }) => {
+      if (owner && (item.ownerId ?? "") !== owner) return false;
+      if (source && (item.source ?? "").toLowerCase() !== source) return false;
+      if (tagList.length && !tagList.every((tag) => (item.tags ?? []).some((value) => value.toLowerCase() === tag))) return false;
+      if (Number.isFinite(fromAt) && item.createdAt < fromAt) return false;
+      if (Number.isFinite(toAt) && item.createdAt > toAt) return false;
+      return true;
+    };
+    const pipelines = this.pipelinesOf(workspaceId);
+    const stageNames = new Map<string, string>();
+    for (const pipeline of pipelines) for (const stage of pipeline.stages) stageNames.set(stage.id, stage.name);
+    const all: Array<Record<string, unknown>> = [];
+    if (types.includes("lead") && has("leads.view")) {
+      const dealQuery: CrmListQuery = {
+        q: q.slice(0, 200), limit: 100, page: 1,
+        ...(owner && isCrmId(owner) ? { ownerId: owner } : {}),
+        ...(tags ? { tags } : {}),
+        ...(source ? { source } : {}),
+        ...(typeof fromRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(fromRaw) ? { createdFrom: fromRaw } : {}),
+        ...(typeof toRaw === "string" && /^\d{4}-\d{2}-\d{2}$/.test(toRaw) ? { createdTo: toRaw } : {}),
+        ...(rottenOnly ? { rotten: "1" } : {}),
+        ...(stageFilter && isCrmId(stageFilter) ? { stageId: stageFilter } : {}),
+      };
+      for (const d of this.listDeals(workspaceId, dealQuery).items) {
+        if (stageFilter && !isCrmId(stageFilter) && (stageNames.get(d.stageId) ?? "").toLowerCase() !== stageFilter) continue;
+        all.push({ type: "lead", id: d.id, name: d.title, stage: stageNames.get(d.stageId) ?? "", stageId: d.stageId, pipelineId: d.pipelineId, owner: d.ownerId ?? "", amount: d.amount, currency: d.currency, tags: d.tags, source: d.source, updatedAt: d.updatedAt });
+      }
+    }
+    if (types.includes("person") && has("persons.view")) {
+      const list = this.listContacts(workspaceId, { q: q.slice(0, 200), limit: 100, page: 1 });
+      for (const c of list.items) {
+        if (!matchesCommon({ ownerId: c.ownerId, tags: c.tags, source: c.source, createdAt: c.createdAt })) continue;
+        if (stageFilter && (c.status ?? "").toLowerCase() !== stageFilter) continue;
+        all.push({ type: "person", id: c.id, name: contactDisplayName(c), stage: c.status, owner: c.ownerId ?? "", email: c.email, title: c.title, companyId: c.companyId, tags: c.tags, updatedAt: c.updatedAt });
+      }
+    }
+    if (types.includes("organisation") && has("organisations.view")) {
+      const list = this.listCompanies(workspaceId, { q: q.slice(0, 200), limit: 100, page: 1 });
+      for (const c of list.items) {
+        if (!matchesCommon({ ownerId: c.ownerId, tags: c.tags, source: c.source, createdAt: c.createdAt })) continue;
+        all.push({ type: "organisation", id: c.id, name: c.name, stage: "", owner: c.ownerId ?? "", domain: c.domain, tags: c.tags, updatedAt: c.updatedAt });
+      }
+    }
+    if (types.includes("product") && has("products.view")) {
+      const list = this.listProducts(workspaceId, { q: q.slice(0, 200), limit: 100, page: 1 }, actor);
+      for (const p of list.items) {
+        if (!matchesCommon({ ownerId: p.ownerId, tags: p.tags, createdAt: p.createdAt })) continue;
+        all.push({ type: "product", id: p.id, name: p.name, stage: p.active ? "active" : "inactive", owner: p.ownerId ?? "", sku: p.sku, price: p.price, currency: p.currency, updatedAt: p.updatedAt });
+      }
+    }
+    if (types.includes("quote") && has("quotes.view")) {
+      const list = this.listQuotes(workspaceId, { q: q.slice(0, 200), limit: 100, page: 1 }, actor);
+      for (const item of list.items) {
+        if (!matchesCommon({ ownerId: item.ownerId, tags: [], createdAt: item.createdAt })) continue;
+        all.push({ type: "quote", id: item.id, name: item.subject || item.number, stage: item.status, owner: item.ownerId ?? "", number: item.number, total: item.grandTotal, currency: item.currency, updatedAt: item.updatedAt });
+      }
+    }
+    all.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+    const total = all.length;
+    const start = (page - 1) * limit;
+    const results = all.slice(start, start + limit);
+    const compact = (rows: Array<Record<string, unknown>>, type: string) => rows.filter((row) => row.type === type).slice(0, 5);
+    return {
+      ok: true, query: q, page, limit, total, hasMore: page * limit < total, results,
+      contacts: compact(all, "person"), companies: compact(all, "organisation"), deals: compact(all, "lead"),
+      products: compact(all, "product"), quotes: compact(all, "quote"),
+    };
+  }
+
+  private countTouches(workspaceId: string, dealId: string): number {
+    const row = this.get(
+      `SELECT COUNT(*) AS n FROM (
+         SELECT a.id AS id FROM crm_activities a
+         WHERE a.workspace_id = ? AND a.deleted_at IS NULL
+           AND ((a.record_type = 'deal' AND a.record_id = ?) OR EXISTS (SELECT 1 FROM crm_activity_relations r WHERE r.activity_id = a.id AND r.workspace_id = a.workspace_id AND r.record_type = 'deal' AND r.record_id = ?))
+         UNION ALL
+         SELECT e.id AS id FROM crm_email_events e
+         WHERE e.workspace_id = ? AND e.deleted_at IS NULL AND e.deal_id = ? AND e.status = 'sent'
+         UNION ALL
+         SELECT n.id AS id FROM crm_notes n
+         WHERE n.workspace_id = ? AND n.deleted_at IS NULL AND n.record_type = 'deal' AND n.record_id = ?
+       )`,
+      workspaceId, dealId, dealId, workspaceId, dealId, workspaceId, dealId,
+    );
+    return num(row?.n);
+  }
+
   tool(workspaceId: string, envelope: CrmToolEnvelope, actor: CrmActor): Record<string, unknown> {
     requireActor(actor);
-    const tool = typeof envelope.tool === "string" ? envelope.tool : "";
-    const args = (envelope.args && typeof envelope.args === "object" && !Array.isArray(envelope.args) ? envelope.args : envelope) as Record<string, unknown>;
+    const called = typeof envelope.tool === "string" ? envelope.tool.trim() : "";
+    const rawArgs = (envelope.args && typeof envelope.args === "object" && !Array.isArray(envelope.args) ? envelope.args : envelope) as Record<string, unknown>;
     this.ensureWorkspace(workspaceId, actor);
-    if (tool === "crm_lookup") {
-      this.requireAnyPermission(workspaceId, actor, ["leads.view", "persons.view", "organisations.view"]);
-      const query = typeof args.query === "string" ? args.query.trim() : "";
-      if (!query) throw new CrmError(400, "crm_lookup needs query.");
-      const contacts = this.listContacts(workspaceId, { q: query, limit: 5 }).items.map((c) => ({
-        id: c.id, name: contactDisplayName(c), email: c.email, title: c.title, status: c.status, companyId: c.companyId, tags: c.tags, scope: c.scope,
-      }));
-      const companies = this.listCompanies(workspaceId, { q: query, limit: 5 }).items.map((c) => ({
-        id: c.id, name: c.name, domain: c.domain, website: c.website, tags: c.tags, scope: c.scope,
-      }));
-      const dealItems = this.listDeals(workspaceId, { q: query, limit: 5 }).items;
-      const pipelines = this.pipelinesOf(workspaceId);
-      const stageNames = new Map<string, string>();
-      const pipelineNames = new Map<string, string>();
-      for (const pipeline of pipelines) {
-        pipelineNames.set(pipeline.id, pipeline.name);
-        for (const stage of pipeline.stages) stageNames.set(stage.id, stage.name);
-      }
-      const deals = dealItems.map((d) => ({
-        id: d.id, title: d.title, amount: d.amount, currency: d.currency, pipelineId: d.pipelineId, stageId: d.stageId,
-        pipeline: pipelineNames.get(d.pipelineId) ?? "", stage: stageNames.get(d.stageId) ?? "", contactId: d.contactId, companyId: d.companyId,
-      }));
-      return { ok: true, contacts, companies, deals };
+    const textArg = (value: unknown, max: number): string => (typeof value === "string" ? value.trim().slice(0, max) : "");
+    let tool = called;
+    let args: Record<string, unknown> = { ...rawArgs };
+    if (called === "crm_lookup") {
+      tool = "crm_search";
+    } else if (called === "crm_save_contact") {
+      const id = textArg(args.id, 128);
+      tool = id ? "crm_update" : "crm_create";
+      args = { ...args, ...(id ? { id } : {}), type: "person" };
+    } else if (called === "crm_save_company") {
+      const id = textArg(args.id, 128);
+      tool = id ? "crm_update" : "crm_create";
+      args = { ...args, ...(id ? { id } : {}), type: "organisation" };
+    } else if (called === "crm_save_deal") {
+      const id = textArg(args.id, 128);
+      tool = id ? "crm_update" : "crm_create";
+      args = { ...args, ...(id ? { id } : {}), type: "lead" };
+    } else if (called === "crm_move_deal_stage") {
+      tool = "crm_move_stage";
+    } else if (called === "crm_add_note") {
+      tool = "crm_log_activity";
+      args = { ...args, kind: "note" };
     }
+    if (tool === "crm_search") return this.toolSearch(workspaceId, args, actor);
     if (tool === "crm_list_pipelines") {
       this.requirePermission(workspaceId, actor, "leads.view");
       return { ok: true, pipelines: this.pipelinesOf(workspaceId) };
     }
-    if (tool === "crm_save_contact") {
-      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
-      this.requirePermission(workspaceId, actor, id ? "persons.edit" : "persons.create");
+    const normalizeEntity = (raw: unknown): "lead" | "person" | "organisation" | "product" | "" => {
+      const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (value === "lead" || value === "deal" || value === "leads" || value === "deals") return "lead";
+      if (value === "person" || value === "contact" || value === "persons" || value === "contacts") return "person";
+      if (value === "organisation" || value === "organization" || value === "company" || value === "organisations" || value === "companies") return "organisation";
+      if (value === "product" || value === "products") return "product";
+      return "";
+    };
+    const entityKey = (type: "lead" | "person" | "organisation" | "product") => type === "lead" ? "deal" : type === "person" ? "contact" : type === "organisation" ? "company" : "product";
+    const allowedPayload = (type: "lead" | "person" | "organisation" | "product", input: Record<string, unknown>): Record<string, unknown> => {
+      const keys = type === "person"
+        ? ["name", "email", "emails", "phones", "phone", "methods", "title", "companyId", "status", "tags", "description", "address", "city", "state", "country", "postcode", "attributes"]
+        : type === "organisation"
+          ? ["name", "domain", "website", "phone", "address", "city", "state", "country", "postcode", "description", "tags", "attributes"]
+          : type === "lead"
+            ? ["title", "name", "amount", "currency", "closeDate", "contactId", "companyId", "pipelineId", "stageId", "description", "leadType", "type", "source", "tags", "products", "wonLostReason", "reason", "attributes"]
+            : ["name", "sku", "description", "price", "currency", "active", "tags", "stock", "attributes"];
       const payload: Record<string, unknown> = {};
-      for (const key of ["name", "email", "emails", "phones", "methods", "title", "companyId", "status", "tags", "description", "address", "city", "state", "country", "postcode", "attributes"]) {
-        if (args[key] !== undefined) payload[key] = args[key];
+      for (const key of keys) {
+        if (input[key] === undefined) continue;
+        if (key === "phone" && type === "person") {
+          const value = textArg(input.phone, 60);
+          if (value && input.phones === undefined) payload.phones = [value];
+          continue;
+        }
+        if (key === "name" && type === "lead") {
+          if (input.title === undefined) payload.title = input.name;
+          continue;
+        }
+        if (key === "type" && type === "lead") {
+          payload.leadType = input.type;
+          continue;
+        }
+        payload[key] = input[key];
       }
-      return { ok: true, contact: this.saveContact(workspaceId, id, payload, actor) };
-    }
-    if (tool === "crm_save_company") {
-      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
-      this.requirePermission(workspaceId, actor, id ? "organisations.edit" : "organisations.create");
-      const payload: Record<string, unknown> = {};
-      for (const key of ["name", "domain", "website", "phone", "address", "city", "state", "country", "postcode", "description", "tags", "attributes"]) {
-        if (args[key] !== undefined) payload[key] = args[key];
+      return payload;
+    };
+    const createResult = (type: "lead" | "person" | "organisation" | "product", record: Record<string, unknown>, duplicate: boolean) => {
+      const key = entityKey(type);
+      return { ok: true, type, duplicate, ...(duplicate ? { existing: true } : {}), id: String(record.id ?? ""), record, [key]: record, ...(type === "lead" ? { lead: record } : {}) };
+    };
+    if (tool === "crm_create") {
+      const type = normalizeEntity(args.type);
+      if (!type) throw new CrmError(400, "crm_create needs type: lead, person, organisation or product.");
+      const createAnyway = args.createAnyway === true || args.allowDuplicate === true || args.force === true;
+      if (type === "lead") {
+        const title = textArg(args.title ?? args.name, 160);
+        const email = textArg(args.email, 320);
+        const phone = textArg(args.phone, 60);
+        const phones = Array.isArray(args.phones) ? args.phones.map((value) => textArg(value, 60)).filter(Boolean) : (phone ? [phone] : []);
+        if (!title) throw new CrmError(400, "A lead needs a name (title).", { title: "Add a name." });
+        let contactId = textArg(args.contactId, 128);
+        if (contactId && !this.contactRowVisible(workspaceId, contactId)) throw new CrmError(404, "Contact not found in this workspace.");
+        if (!contactId && !email && !phones.length) throw new CrmError(400, "A lead needs a name plus an email or a phone.", { email: "Add an email or a phone." });
+        if (!contactId && (email || phones.length)) {
+          const duplicateContact = this.findContactDuplicate(workspaceId, email, phones);
+          if (duplicateContact) contactId = str(duplicateContact.id);
+        }
+        const companyId = textArg(args.companyId, 128);
+        const duplicateDeal = createAnyway ? undefined : this.get(
+          "SELECT * FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL AND lower(title) = lower(?) AND contact_id IS ? AND company_id IS ?",
+          workspaceId, title, contactId || null, companyId || null,
+        );
+        if (duplicateDeal) return createResult(type, this.withAttributes("lead", this.decorateDeal(rowToDeal(duplicateDeal))) as unknown as Record<string, unknown>, true);
+        if (!contactId && (email || phones.length)) {
+          const contactName = textArg(args.contactName ?? args.personName, 120) || title;
+          const createdContact = this.saveContact(workspaceId, null, { name: contactName, ...(email ? { email } : {}), phones, ...(companyId ? { companyId } : {}) }, actor);
+          contactId = createdContact.id;
+          this.auditTool(workspaceId, tool, "contact", contactId, actor, `Created contact for lead: ${title}`);
+        }
+        this.requirePermission(workspaceId, actor, "leads.create");
+        const payload = allowedPayload(type, { ...args, contactId, companyId: companyId || undefined });
+        const deal = this.saveDeal(workspaceId, null, payload, actor);
+        this.auditTool(workspaceId, tool, "deal", deal.id, actor, `Created lead: ${deal.title}`);
+        return createResult(type, deal as unknown as Record<string, unknown>, false);
       }
-      return { ok: true, company: this.saveCompany(workspaceId, id, payload, actor) };
-    }
-    if (tool === "crm_save_deal") {
-      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : null;
-      this.requirePermission(workspaceId, actor, id ? "leads.edit" : "leads.create");
-      const payload: Record<string, unknown> = {};
-      for (const key of ["title", "amount", "currency", "closeDate", "contactId", "companyId", "pipelineId", "stageId", "description", "leadType", "type", "source", "tags", "products", "wonLostReason", "attributes"]) {
-        if (args[key] !== undefined) payload[key] = args[key];
+      if (type === "person") {
+        const payload = allowedPayload(type, args);
+        const name = textArg(payload.name, 120);
+        const email = textArg(payload.email, 320);
+        const phones = Array.isArray(payload.phones) ? payload.phones.filter((value): value is string => typeof value === "string" && Boolean(value.trim())) : [];
+        if (!name) throw new CrmError(400, "A person needs a name.", { name: "Add a name." });
+        if (!createAnyway) {
+          const duplicate = this.findContactDuplicate(workspaceId, email, phones);
+          if (duplicate) return createResult(type, this.withAttributes("person", this.decorateContact(rowToContact(duplicate))) as unknown as Record<string, unknown>, true);
+        }
+        this.requirePermission(workspaceId, actor, "persons.create");
+        const contact = this.saveContact(workspaceId, null, payload, actor, { allowDuplicate: createAnyway });
+        this.auditTool(workspaceId, tool, "contact", contact.id, actor, `Created person: ${contactDisplayName(contact)}`);
+        return createResult(type, contact as unknown as Record<string, unknown>, false);
       }
-      return { ok: true, deal: this.saveDeal(workspaceId, id, payload, actor) };
+      if (type === "organisation") {
+        const payload = allowedPayload(type, args);
+        const name = textArg(payload.name, 120);
+        if (!name) throw new CrmError(400, "An organisation needs a name.", { name: "Add a name." });
+        if (!createAnyway) {
+          const domain = textArg(payload.domain, 253).toLowerCase();
+          const duplicate = this.get(
+            "SELECT * FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') AND (lower(name) = lower(?) OR (? <> '' AND lower(domain) = ?)) LIMIT 1",
+            workspaceId, name, domain, domain,
+          );
+          if (duplicate) return createResult(type, this.withAttributes("organisation", rowToCompany(duplicate)) as unknown as Record<string, unknown>, true);
+        }
+        this.requirePermission(workspaceId, actor, "organisations.create");
+        const company = this.saveCompany(workspaceId, null, payload, actor, { allowDuplicate: createAnyway });
+        this.auditTool(workspaceId, tool, "company", company.id, actor, `Created organisation: ${company.name}`);
+        return createResult(type, company as unknown as Record<string, unknown>, false);
+      }
+      const payload = allowedPayload(type, args);
+      const name = textArg(payload.name, 120);
+      if (!name) throw new CrmError(400, "A product needs a name.", { name: "Add a name." });
+      if (!createAnyway) {
+        const sku = textArg(payload.sku, 60);
+        const duplicate = this.get(
+          "SELECT * FROM crm_products WHERE workspace_id = ? AND deleted_at IS NULL AND (lower(name) = lower(?) OR (? <> '' AND lower(sku) = lower(?))) LIMIT 1",
+          workspaceId, name, sku, sku,
+        );
+        if (duplicate) {
+          const product = this.withAttributes("product", this.decorateProduct(duplicate));
+          return createResult(type, product as unknown as Record<string, unknown>, true);
+        }
+      }
+      this.requirePermission(workspaceId, actor, "products.create");
+      const product = this.saveProduct(workspaceId, null, payload, actor);
+      this.auditTool(workspaceId, tool, "product", product.id, actor, `Created product: ${product.name}`);
+      return createResult(type, product as unknown as Record<string, unknown>, false);
     }
-    if (tool === "crm_move_deal_stage") {
+    if (tool === "crm_update") {
+      const type = normalizeEntity(args.type);
+      if (!type) throw new CrmError(400, "crm_update needs type: lead, person, organisation or product.");
+      const id = textArg(args.id ?? args.leadId ?? args.dealId ?? args.contactId ?? args.personId ?? args.companyId ?? args.organisationId ?? args.productId, 128);
+      if (!id) throw new CrmError(400, "crm_update needs the record id.", { id: "Add the record id." });
+      this.requirePermission(workspaceId, actor, type === "lead" ? "leads.edit" : type === "person" ? "persons.edit" : type === "organisation" ? "organisations.edit" : "products.edit");
+      const payload = allowedPayload(type, args);
+      let record: Record<string, unknown>;
+      if (type === "lead") {
+        const deal = this.saveDeal(workspaceId, id, payload, actor);
+        record = deal as unknown as Record<string, unknown>;
+        this.auditTool(workspaceId, tool, "deal", id, actor, `Updated lead: ${deal.title}`);
+      } else if (type === "person") {
+        const contact = this.saveContact(workspaceId, id, payload, actor);
+        record = contact as unknown as Record<string, unknown>;
+        this.auditTool(workspaceId, tool, "contact", id, actor, `Updated person: ${contactDisplayName(contact)}`);
+      } else if (type === "organisation") {
+        const company = this.saveCompany(workspaceId, id, payload, actor);
+        record = company as unknown as Record<string, unknown>;
+        this.auditTool(workspaceId, tool, "company", id, actor, `Updated organisation: ${company.name}`);
+      } else {
+        const product = this.saveProduct(workspaceId, id, payload, actor);
+        record = product as unknown as Record<string, unknown>;
+        this.auditTool(workspaceId, tool, "product", id, actor, `Updated product: ${product.name}`);
+      }
+      return createResult(type, record, false);
+    }
+    if (tool === "crm_move_stage") {
+      const leadId = textArg(args.leadId ?? args.dealId ?? args.id, 128);
+      const stageId = textArg(args.stageId, 128);
+      if (!leadId || !stageId) throw new CrmError(400, "crm_move_stage needs leadId and stageId.", { stageId: "Add a real stage id." });
       this.requirePermission(workspaceId, actor, "leads.edit");
-      const dealId = typeof args.dealId === "string" ? args.dealId.trim() : "";
-      const stageId = typeof args.stageId === "string" ? args.stageId.trim() : "";
-      if (!dealId || !stageId) throw new CrmError(400, "crm_move_deal_stage needs dealId and stageId.");
-      const deal = this.moveDealStage(
-        workspaceId,
-        dealId,
-        {
-          stageId,
-          ...(typeof args.pipelineId === "string" && args.pipelineId.trim() ? { pipelineId: args.pipelineId.trim() } : {}),
-          ...(typeof args.wonLostReason === "string" ? { wonLostReason: args.wonLostReason } : {}),
-        },
-        actor,
-      );
-      return { ok: true, deal, stage: this.stageName(deal.stageId) };
+      const row = isCrmId(leadId) ? this.dealRowHome(workspaceId, leadId) : null;
+      if (!row) throw new CrmError(404, "Lead not found in this workspace.");
+      const existing = this.decorateDeal(rowToDeal(row));
+      if (existing.outcome && !isAdmin(actor)) throw new CrmError(403, "A closed lead can only be moved by an owner or admin.");
+      const deal = this.moveDealStage(workspaceId, leadId, { stageId, ...(textArg(args.pipelineId, 128) ? { pipelineId: textArg(args.pipelineId, 128) } : {}), ...(typeof args.wonLostReason === "string" ? { wonLostReason: args.wonLostReason } : {}) }, actor);
+      const stage = this.stageName(deal.stageId);
+      this.auditTool(workspaceId, tool, "deal", deal.id, actor, `Moved to ${stage}`);
+      return { ok: true, id: deal.id, deal, lead: deal, stage };
     }
-    if (tool === "crm_add_note") {
-      this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(typeof args.recordType === "string" ? args.recordType : "")}.edit`);
-      const note = this.addNote(
-        workspaceId,
-        {
-          recordType: typeof args.recordType === "string" ? args.recordType : "",
-          recordId: typeof args.recordId === "string" ? args.recordId : "",
-          body: typeof args.body === "string" ? args.body : "",
-          pinned: args.pinned === true,
-        },
-        actor,
-      );
-      return { ok: true, note };
+    if (tool === "crm_log_activity") {
+      const kindRaw = textArg(args.kind, 20).toLowerCase();
+      if (!(CRM_ACTIVITY_KINDS as readonly string[]).includes(kindRaw)) throw new CrmError(400, "crm_log_activity needs kind: call, meeting, lunch, note or file.");
+      const body = typeof (args.body ?? args.text ?? args.note) === "string" ? String(args.body ?? args.text ?? args.note).trim().slice(0, 4000) : "";
+      const title = textArg(args.title ?? args.subject, 160) || (kindRaw === "note" ? "Note" : "");
+      if (!title) throw new CrmError(400, "crm_log_activity needs kind and title.", { title: "Add a title." });
+      const relations = this.toolRelations(workspaceId, args);
+      if (args.recordType !== undefined && args.recordId !== undefined && !relations.length) throw new CrmError(404, "Record not found in this workspace.");
+      const doneRaw = args.completed ?? args.done;
+      const completed = doneRaw === undefined ? undefined : doneRaw === true || doneRaw === "true" || doneRaw === 1 || doneRaw === "1";
+      const activity = this.createActivity(workspaceId, {
+        kind: kindRaw,
+        title,
+        body,
+        ...(args.startsAt !== undefined || args.time !== undefined || args.at !== undefined || args.startAt !== undefined ? { startsAt: args.startsAt ?? args.time ?? args.at ?? args.startAt } : {}),
+        ...(args.endsAt !== undefined || args.endAt !== undefined ? { endsAt: args.endsAt ?? args.endAt } : {}),
+        ...(args.location !== undefined || args.place !== undefined ? { location: args.location ?? args.place } : {}),
+        ...(args.reminderAt !== undefined || args.reminder !== undefined ? { reminderAt: args.reminderAt ?? args.reminder } : {}),
+        ...(completed !== undefined ? { completed } : {}),
+        ...(args.participants !== undefined || args.attendees !== undefined || args.people !== undefined ? { participants: this.toolParticipants(args.participants ?? args.attendees ?? args.people) } : {}),
+        relations,
+      }, actor);
+      this.auditTool(workspaceId, tool, "activity", activity.id, actor, `${kindRaw}: ${title}`);
+      for (const relation of relations) this.auditTool(workspaceId, tool, relation.recordType, relation.recordId, actor, `${kindRaw}: ${title}`);
+      const result: Record<string, unknown> = { ok: true, activity, id: activity.id };
+      if (kindRaw === "note") {
+        result.note = {
+          id: activity.id, recordType: relations[0]?.recordType ?? "", recordId: relations[0]?.recordId ?? "",
+          body: activity.body, pinned: args.pinned === true, authorId: activity.createdBy, authorName: actor.name ?? "",
+          createdAt: activity.createdAt, updatedAt: activity.updatedAt,
+        };
+      }
+      return result;
     }
-    throw new CrmError(400, `Unknown CRM tool: ${tool || "(missing)"}.`);
+    if (tool === "crm_book_meeting") {
+      const title = textArg(args.title ?? args.subject, 160);
+      if (!title) throw new CrmError(400, "crm_book_meeting needs a title.", { title: "Add a title." });
+      const startsRaw = args.startsAt ?? args.time ?? args.at ?? args.startAt;
+      const startsAt = parseTime(startsRaw);
+      if (startsRaw === undefined || startsAt === null || startsAt === undefined) throw new CrmError(400, "crm_book_meeting needs a valid startsAt time.", { startsAt: "Add the meeting time." });
+      const lengthRaw = args.lengthMinutes ?? args.durationMinutes ?? args.length ?? 30;
+      const length = Number(lengthRaw);
+      if (!Number.isFinite(length) || length <= 0 || length > 1440) throw new CrmError(400, "Meeting length must be 1 to 1440 minutes.", { lengthMinutes: "Use minutes from 1 to 1440." });
+      const endsRaw = args.endsAt ?? args.endAt;
+      const endsAt = endsRaw === undefined ? startsAt + Math.round(length) * 60_000 : parseTime(endsRaw);
+      if (endsAt === null || endsAt === undefined) throw new CrmError(400, "Use a valid meeting end time.");
+      const place = textArg(args.location ?? args.place ?? args.link ?? args.meetingLink, 300);
+      if (!place) throw new CrmError(400, "crm_book_meeting needs a place or link.", { location: "Add a place or meeting link." });
+      const relations = this.toolRelations(workspaceId, args);
+      if (args.recordType !== undefined && args.recordId !== undefined && !relations.length) throw new CrmError(404, "Record not found in this workspace.");
+      const activity = this.createActivity(workspaceId, {
+        kind: "meeting", title, body: typeof (args.body ?? args.notes) === "string" ? String(args.body ?? args.notes).trim().slice(0, 4000) : "",
+        startsAt, endsAt, location: place,
+        ...(args.reminderAt !== undefined || args.reminder !== undefined ? { reminderAt: args.reminderAt ?? args.reminder } : {}),
+        ...(args.participants !== undefined || args.attendees !== undefined || args.people !== undefined ? { participants: this.toolParticipants(args.participants ?? args.attendees ?? args.people) } : {}),
+        relations, completed: false,
+      }, actor);
+      this.auditTool(workspaceId, tool, "activity", activity.id, actor, `Booked meeting: ${title}`);
+      for (const relation of relations) this.auditTool(workspaceId, tool, relation.recordType, relation.recordId, actor, `Booked meeting: ${title}`);
+      return { ok: true, id: activity.id, activity, meeting: activity };
+    }
+    if (tool === "crm_log_mail") {
+      this.requireAnyPermission(workspaceId, actor, ["activities.create", "leads.edit", "persons.edit"]);
+      const leadId = textArg(args.leadId ?? args.dealId, 128);
+      const contactIdArg = textArg(args.contactId ?? args.personId ?? (args.recordType === "contact" || args.recordType === "person" ? args.recordId : ""), 128);
+      const dealRow = leadId ? (isCrmId(leadId) ? this.dealRowHome(workspaceId, leadId) : null) : undefined;
+      if (leadId && !dealRow) throw new CrmError(404, "Lead not found in this workspace.");
+      const deal = dealRow ? rowToDeal(dealRow) : null;
+      const contactRow = contactIdArg ? this.contactRowVisible(workspaceId, contactIdArg) : deal?.contactId ? this.contactRowVisible(workspaceId, deal.contactId) : null;
+      if (contactIdArg && !contactRow) throw new CrmError(404, "Contact not found in this workspace.");
+      if (!deal && !contactRow) throw new CrmError(400, "crm_log_mail needs a contactId or leadId.", { contactId: "Add a contact or lead." });
+      const subject = textArg(args.subject, 300);
+      if (!subject) throw new CrmError(400, "crm_log_mail needs a subject.", { subject: "Add a subject." });
+      const text = typeof (args.body ?? args.text) === "string" ? String(args.body ?? args.text).trim().slice(0, 4000) : "";
+      const threadKey = textArg(args.threadKey ?? args.threadLink ?? args.thread_link ?? args.thread, 300) || `crm-mail:${randomUUID()}`;
+      const mailbox = textArg(args.mailbox, 200) || "crm";
+      const contact = contactRow ? rowToContact(contactRow) : null;
+      const to = textArg(args.to, 320) || contact?.email || "";
+      const at = this.now();
+      const eventId = randomUUID();
+      this.run(
+        `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, cc_addresses, bcc_addresses, contact_id, company_id, deal_id, quote_id, template_id, campaign_id, campaign_recipient_id, error, folder, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, '', 'outbound', 'sent', ?, ?, ?, ?, '[]', '[]', ?, ?, ?, NULL, NULL, NULL, NULL, '', 'Sent', ?, ?, ?)`,
+        eventId, workspaceId, mailbox, threadKey, subject, text, textArg(args.from, 320), JSON.stringify(to ? [to] : []),
+        contact?.id ?? null, deal?.companyId ?? contact?.companyId ?? null, deal?.id ?? null, actor.id, at, at,
+      );
+      if (contact) {
+        const existingLink = this.get("SELECT id FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?", workspaceId, mailbox, threadKey, contact.id);
+        if (existingLink) {
+          this.run("UPDATE crm_mail_links SET folder = 'Sent', subject = ?, last_at = ? WHERE id = ?", subject, at, str(existingLink.id));
+        } else {
+          this.run(
+            "INSERT INTO crm_mail_links (id, workspace_id, contact_id, mailbox, folder, uid, thread_key, subject, last_at, created_by, created_at) VALUES (?, ?, ?, ?, 'Sent', 0, ?, ?, ?, ?, ?)",
+            randomUUID(), workspaceId, contact.id, mailbox, threadKey, subject, at, actor.id, at,
+          );
+        }
+      }
+      const recordType = deal?.id ? "deal" : "contact";
+      const recordId = deal?.id ?? contact!.id;
+      this.auditTool(workspaceId, tool, recordType, recordId, actor, `Logged mail: ${subject}`);
+      if (deal?.id && contact?.id) this.auditTool(workspaceId, tool, "contact", contact.id, actor, `Logged mail: ${subject}`);
+      return {
+        ok: true, id: eventId, threadKey, threadLink: `crm://mail/thread/${encodeURIComponent(threadKey)}`,
+        contactId: contact?.id ?? null, leadId: deal?.id ?? null, dealId: deal?.id ?? null, recordType, recordId,
+        mail: { id: eventId, subject, text, to, threadKey, contactId: contact?.id ?? null, dealId: deal?.id ?? null, at, direction: "outbound", status: "sent" },
+      };
+    }
+    if (tool === "crm_mark_reply") {
+      const rawType = typeof args.recordType === "string" ? args.recordType.trim().toLowerCase() : "";
+      const leadId = textArg(args.leadId ?? args.dealId ?? (rawType === "lead" || rawType === "deal" ? args.recordId : args.id), 128);
+      const contactId = textArg(args.contactId ?? args.personId ?? (rawType === "person" || rawType === "contact" ? args.recordId : rawType ? "" : leadId ? "" : args.id), 128);
+      const replyRaw = args.repliedAt ?? args.replyAt ?? args.at ?? args.time;
+      const repliedAt = replyRaw === undefined ? this.now() : parseTime(replyRaw);
+      if (repliedAt === null || repliedAt === undefined) throw new CrmError(400, "Use a valid reply time.", { repliedAt: "Use a valid date and time." });
+      if (leadId) {
+        this.requirePermission(workspaceId, actor, "leads.edit");
+        const row = isCrmId(leadId) ? this.dealRowHome(workspaceId, leadId) : null;
+        if (!row) throw new CrmError(404, "Lead not found in this workspace.");
+        const existing = this.decorateDeal(rowToDeal(row));
+        this.run("UPDATE crm_deals SET reply_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", repliedAt, actor.id, this.now(), leadId);
+        this.auditTool(workspaceId, tool, "deal", leadId, actor, `Replied at ${new Date(repliedAt).toISOString()}`);
+        let movedStage: Record<string, unknown> | null = null;
+        const pipeline = this.requirePipeline(workspaceId, existing.pipelineId);
+        if (pipeline.replyStageId && pipeline.stages.some((stage) => stage.id === pipeline.replyStageId) && !existing.outcome) {
+          const moved = this.moveDealStage(workspaceId, leadId, { stageId: pipeline.replyStageId }, actor);
+          const stage = this.stageName(moved.stageId);
+          this.auditTool(workspaceId, tool, "deal", leadId, actor, `Moved to reply stage ${stage}`);
+          movedStage = { id: moved.stageId, name: stage };
+        }
+        return { ok: true, recordType: "lead", recordId: leadId, id: leadId, repliedAt, at: repliedAt, time: new Date(repliedAt).toISOString(), movedStage };
+      }
+      if (!contactId) throw new CrmError(400, "crm_mark_reply needs a leadId or contactId.", { recordId: "Add a lead or person id." });
+      this.requirePermission(workspaceId, actor, "persons.edit");
+      const row = isCrmId(contactId) ? this.contactRowHome(workspaceId, contactId) : null;
+      if (!row) throw new CrmError(404, "Person not found in this workspace.");
+      this.run("UPDATE crm_contacts SET reply_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", repliedAt, this.now(), contactId);
+      this.auditTool(workspaceId, tool, "contact", contactId, actor, `Replied at ${new Date(repliedAt).toISOString()}`);
+      return { ok: true, recordType: "person", recordId: contactId, id: contactId, repliedAt, at: repliedAt, time: new Date(repliedAt).toISOString(), movedStage: null };
+    }
+    if (tool === "crm_mark_lost") {
+      const leadId = textArg(args.leadId ?? args.dealId ?? args.id, 128);
+      if (!leadId) throw new CrmError(400, "crm_mark_lost needs leadId.", { leadId: "Add the lead id." });
+      const reason = textArg(args.reason ?? args.wonLostReason, 500);
+      if (!reason) throw new CrmError(400, "crm_mark_lost needs a reason.", { reason: "Add the lost reason." });
+      this.requirePermission(workspaceId, actor, "leads.edit");
+      const row = isCrmId(leadId) ? this.dealRowHome(workspaceId, leadId) : null;
+      if (!row) throw new CrmError(404, "Lead not found in this workspace.");
+      const touches = this.countTouches(workspaceId, leadId);
+      if (/third[\s_-]*touch|three[\s_-]*touches|3rd[\s_-]*touch|3[\s_-]*touches|after_third_touch/i.test(reason) && touches < 3) {
+        throw new CrmError(400, "This lead needs three touches before it can be closed as lost after the third touch.", { reason: `Only ${touches} touch(es) logged; 3 are required.` });
+      }
+      const dealRow = rowToDeal(row);
+      const pipeline = this.requirePipeline(workspaceId, dealRow.pipelineId);
+      const lostStage = pipeline.stages.find((stage) => stageIsLost(stage.name)) ?? pipeline.stages.find((stage) => /lost/i.test(stage.name));
+      if (!lostStage) throw new CrmError(400, "This pipeline has no lost stage.");
+      const deal = this.moveDealStage(workspaceId, leadId, { stageId: lostStage.id, wonLostReason: reason }, actor);
+      this.auditTool(workspaceId, tool, "deal", leadId, actor, `Marked lost: ${reason}`);
+      return { ok: true, id: leadId, deal, lead: deal, reason: deal.wonLostReason, stage: lostStage.name, touches };
+    }
+    throw new CrmError(400, `Unknown CRM tool: ${called || "(missing)"}.`);
   }
 
   // ---- A9: webhooks and webforms ----

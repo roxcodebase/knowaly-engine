@@ -793,7 +793,7 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
     }
     return { text: "Saved as a pending learning proposal. Tell the person it needs their approval; do not claim it is active." };
   }
-  if (name === "crm_lookup" || name === "crm_list_pipelines" || name === "crm_save_contact" || name === "crm_save_company" || name === "crm_save_deal" || name === "crm_move_deal_stage" || name === "crm_add_note") {
+  if (name === "crm_search" || name === "crm_create" || name === "crm_update" || name === "crm_move_stage" || name === "crm_log_activity" || name === "crm_log_mail" || name === "crm_mark_reply" || name === "crm_mark_lost" || name === "crm_book_meeting" || name === "crm_lookup" || name === "crm_list_pipelines" || name === "crm_save_contact" || name === "crm_save_company" || name === "crm_save_deal" || name === "crm_move_deal_stage" || name === "crm_add_note") {
     if (context.crm === false) return { text: "The CRM is not enabled for this organisation.", isError: true };
     const body: Json = { fromBotId: BOT_ID, fromThreadId: THREAD_ID, workspaceId: "default", tool: name, args: { ...args } };
     const r = await api("/api/internal/crm-tool", { method: "POST", body: JSON.stringify(body) });
@@ -804,12 +804,35 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
     if (name === "crm_list_pipelines") {
       return { text: JSON.stringify(r.pipelines ?? []) };
     }
-    if (name === "crm_move_deal_stage") {
+    if (name === "crm_move_deal_stage" || name === "crm_move_stage") {
       const deal = r.deal && typeof r.deal === "object" && !Array.isArray(r.deal) ? (r.deal as Record<string, unknown>) : {};
       return { text: `Moved deal "${String(deal.title ?? "")}" to ${String(r.stage ?? "the new stage")}. Confirm in one short line.` };
     }
     if (name === "crm_add_note") {
       return { text: "Note added to the CRM record. Confirm in one short line." };
+    }
+    if (name === "crm_search") {
+      return { text: JSON.stringify({ results: r.results ?? [], page: r.page ?? 1, limit: r.limit ?? 5, total: r.total ?? 0, hasMore: r.hasMore === true }).slice(0, 8000) };
+    }
+    if (name === "crm_create" || name === "crm_update") {
+      return { text: JSON.stringify({ type: r.type, duplicate: r.duplicate === true, id: r.id, record: r.record }).slice(0, 8000) };
+    }
+    if (name === "crm_log_activity") {
+      const activity = r.activity && typeof r.activity === "object" && !Array.isArray(r.activity) ? (r.activity as Record<string, unknown>) : {};
+      return { text: `Logged CRM activity ${String(activity.kind ?? "activity")} "${String(activity.title ?? "")}" (id ${String(activity.id ?? r.id ?? "")}). Confirm in one short line.` };
+    }
+    if (name === "crm_book_meeting") {
+      return { text: `Recorded booked meeting in the CRM (id ${String(r.id ?? "")}); no calendar event was created. Confirm in one short line.` };
+    }
+    if (name === "crm_log_mail") {
+      const mail = r.mail && typeof r.mail === "object" && !Array.isArray(r.mail) ? (r.mail as Record<string, unknown>) : {};
+      return { text: `Recorded sent mail "${String(mail.subject ?? "")}" on the CRM timeline (thread ${String(r.threadKey ?? "")}). No email was sent. Confirm in one short line.` };
+    }
+    if (name === "crm_mark_reply") {
+      return { text: `Marked the ${String(r.recordType ?? "record")} as replied at ${String(r.time ?? "")}${r.movedStage ? ` and moved it to ${String((r.movedStage as Record<string, unknown>).name ?? "the reply stage")}` : ""}. Confirm in one short line.` };
+    }
+    if (name === "crm_mark_lost") {
+      return { text: `Marked the lead lost (${String(r.reason ?? "")}). Confirm in one short line.` };
     }
     const saved = (r.contact ?? r.company ?? r.deal ?? {}) as Record<string, unknown>;
     const label = name === "crm_save_contact" ? String(saved.name ?? saved.email ?? "contact") : name === "crm_save_company" ? String(saved.name ?? "company") : String(saved.title ?? "deal");

@@ -20,6 +20,8 @@ export interface CrmRoutesDeps {
   /** Internal tool route checks the sender bot exists and returns its display name. */
   bot?(botId: string): { id: string; name: string } | undefined;
   ownsThread?(botId: string, threadId: string): boolean;
+  /** Resolves the person who started the worker or chat, so CRM tools act as that user with their A8 rights. */
+  actorForTool?(botId: string, threadId: string, actorKind: "worker" | "agent"): CrmActor | undefined;
 }
 
 function actorFor(auth: RequestAuth): CrmActor {
@@ -179,15 +181,21 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         if (deps.ownsThread && fromThreadId && !deps.ownsThread(bot.id, fromThreadId)) {
           throw new CrmError(403, "Source conversation does not belong to sender.");
         }
-        // Agents and Workers are always members here; they can never borrow owner/admin rights.
-        const actor: CrmActor = {
-          id: `agent:${bot.id}`,
-          role: "member",
-          kind: payload.actorKind === "worker" ? "worker" : "agent",
-          name: bot.name.slice(0, 80),
-          ...(fromThreadId ? { threadId: fromThreadId } : {}),
-        };
-        const workspaceId = workspaceFrom(ctx, payload);
+        const actorKind = payload.actorKind === "worker" ? "worker" : "agent";
+        const user = deps.actorForTool?.(bot.id, fromThreadId, actorKind);
+        // With a resolved user, calls act as that person and follow their A8 rights.
+        // Without one (older test seams), agents remain member-level and never borrow owner/admin.
+        const actor: CrmActor = user
+          ? { ...user, name: (user.name ?? bot.name).slice(0, 80), ...(fromThreadId ? { threadId: fromThreadId } : {}) }
+          : {
+              id: `agent:${bot.id}`,
+              role: "member",
+              kind: actorKind,
+              name: bot.name.slice(0, 80),
+              ...(fromThreadId ? { threadId: fromThreadId } : {}),
+            };
+        // The workspace is always read on the server, never from the caller.
+        const workspaceId = CRM_DEFAULT_WORKSPACE;
         const result = manager.tool(workspaceId, { tool: payload.tool, args: payload.args }, actor);
         ctx.json(res, 200, result);
       } catch (error) {
@@ -245,7 +253,8 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           kind: "agent",
           name: "Local agent",
         };
-        const workspaceId = workspaceFrom(ctx, payload);
+        // The workspace is always read on the server, never from the caller.
+        const workspaceId = CRM_DEFAULT_WORKSPACE;
         const result = manager.tool(workspaceId, { tool: payload.tool, args: payload.args }, actor);
         ctx.json(res, 200, result);
       } catch (error) {

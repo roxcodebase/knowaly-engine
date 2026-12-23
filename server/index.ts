@@ -12490,7 +12490,23 @@ ROUTES.push(createWorkflowRoutes({ workflows: () => workflows! }));
 ROUTES.push(createProactivityRoutes({ proactivity: () => proactivity, visibleFor: (auth) => visibleTo(viewerFor(auth)) }));
 ROUTES.push(createLearningRoutes({ learning: () => learning, bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; }, ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)) }));
 ROUTES.push(createEntitlementRoutes({ gate: crmGateOptions(), onChange: () => { crm?.close(); crm = null; } }));
-ROUTES.push(createCrmRoutes({ crm: () => ensureCrm(), bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; }, ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)) }));
+ROUTES.push(createCrmRoutes({
+  crm: () => ensureCrm(),
+  bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; },
+  ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)),
+  actorForTool: (botId, threadId) => {
+    const bot = store.bot(botId);
+    const starter = threadId ? threadStarters.get(threadId) : undefined;
+    const email = bot ? botOwner(bot) : null;
+    const person = starter ?? (email ? personKey({ id: "", email }) : undefined);
+    if (!person && CLOUD_HOME) return undefined;
+    const key = person ?? "owner";
+    const member = teamOwners.people?.list().find((one) => personKey({ id: "", email: one.email }) === key);
+    const role = member?.role === "admin" ? "admin" : member?.role === "owner" || (!CLOUD_HOME && !CLOUD_TEAM) || cloudOwnerPerson(key) ? "owner" : "member";
+    const display = (member as { name?: string } | undefined)?.name ?? email ?? undefined;
+    return { id: key, role, kind: "person", ...(display ? { name: display } : {}) };
+  },
+}));
 ROUTES.push(
   createRoutineRoutes({
     routines: () => routines!,

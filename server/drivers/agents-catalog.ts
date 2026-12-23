@@ -893,6 +893,201 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "crm_search",
+    description:
+      "Find CRM leads, persons, organisations, products and quotes by text. Optional filters: stage, ownerId, tags, source, dateFrom, dateTo and rottenOnly for leads. Returns a small page with id, name, stage and owner for each record, plus total and hasMore.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        query: { type: "string", maxLength: 200, description: "Text to find in names, emails, domains or lead words." },
+        type: { type: "string", enum: ["lead", "person", "organisation", "product", "quote"] },
+        stage: { type: "string", maxLength: 80, description: "Stage id or name (leads), or status." },
+        ownerId: { type: "string", maxLength: 128, description: "Owner user id." },
+        tags: { type: "string", maxLength: 300, description: "Comma-separated tags." },
+        source: { type: "string", maxLength: 60 },
+        dateFrom: { type: "string", maxLength: 10, description: "Created from date, YYYY-MM-DD." },
+        dateTo: { type: "string", maxLength: 10, description: "Created to date, YYYY-MM-DD." },
+        rottenOnly: { type: "boolean", description: "Only rotten open leads." },
+        page: { type: "number", minimum: 1 },
+        limit: { type: "number", minimum: 1, maximum: 10, description: "Page size, default 5 and max 10." },
+      },
+    },
+  },
+  {
+    name: "crm_create",
+    description:
+      "Create a CRM lead, person, organisation or product. Needs type and name; a lead also needs an email or a phone. Checks duplicates first and returns the existing record with duplicate true; pass createAnyway true to make a copy. Custom attributes are checked by type.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        type: { type: "string", enum: ["lead", "person", "organisation", "product"] },
+        name: { type: "string", maxLength: 160, description: "Lead, person, organisation or product name." },
+        title: { type: "string", maxLength: 160, description: "Lead title (alias of name)." },
+        email: { type: "string", maxLength: 320 },
+        phone: { type: "string", maxLength: 60 },
+        domain: { type: "string", maxLength: 253 },
+        website: { type: "string", maxLength: 300 },
+        sku: { type: "string", maxLength: 60 },
+        price: { type: "number", minimum: 0 },
+        companyId: { type: "string", maxLength: 128 },
+        pipelineId: { type: "string", maxLength: 128 },
+        stageId: { type: "string", maxLength: 128 },
+        amount: { type: "number", minimum: 0, description: "Lead value in major currency units." },
+        currency: { type: "string", maxLength: 3 },
+        closeDate: { type: "string", maxLength: 10 },
+        description: { type: "string", maxLength: 4000 },
+        status: { type: "string", enum: ["lead", "customer"] },
+        tags: { type: "array", maxItems: 20, items: { type: "string", maxLength: 40 } },
+        attributes: { type: "object", description: "Custom attribute values keyed by attribute key." },
+        createAnyway: { type: "boolean", description: "Create a copy even when a duplicate exists." },
+      },
+      required: ["type", "name"],
+    },
+  },
+  {
+    name: "crm_update",
+    description:
+      "Change fields on an existing CRM lead, person, organisation or product. Needs type and id; pass only the fields to change. Custom attributes are supported and checked by type. Ownership, workspace scope and permissions are read on the server.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        type: { type: "string", enum: ["lead", "person", "organisation", "product"] },
+        id: { type: "string", minLength: 1, maxLength: 128 },
+        name: { type: "string", maxLength: 160 },
+        title: { type: "string", maxLength: 160 },
+        email: { type: "string", maxLength: 320 },
+        phone: { type: "string", maxLength: 60 },
+        domain: { type: "string", maxLength: 253 },
+        website: { type: "string", maxLength: 300 },
+        sku: { type: "string", maxLength: 60 },
+        price: { type: "number", minimum: 0 },
+        active: { type: "boolean" },
+        companyId: { type: "string", maxLength: 128 },
+        pipelineId: { type: "string", maxLength: 128 },
+        stageId: { type: "string", maxLength: 128 },
+        amount: { type: "number", minimum: 0 },
+        currency: { type: "string", maxLength: 3 },
+        closeDate: { type: "string", maxLength: 10 },
+        description: { type: "string", maxLength: 4000 },
+        status: { type: "string", enum: ["lead", "customer"] },
+        tags: { type: "array", maxItems: 20, items: { type: "string", maxLength: 40 } },
+        attributes: { type: "object", description: "Custom attribute values keyed by attribute key." },
+      },
+      required: ["type", "id"],
+    },
+  },
+  {
+    name: "crm_move_stage",
+    description:
+      "Move a lead to a real stage id in its own pipeline. Needs leadId and stageId (use crm_list_pipelines). A closed lead is refused unless the user is an owner or admin.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        leadId: { type: "string", minLength: 1, maxLength: 128 },
+        stageId: { type: "string", minLength: 1, maxLength: 128 },
+        pipelineId: { type: "string", maxLength: 128 },
+        wonLostReason: { type: "string", maxLength: 300 },
+      },
+      required: ["leadId", "stageId"],
+    },
+  },
+  {
+    name: "crm_log_activity",
+    description:
+      "Log a CRM call, meeting, lunch, note or file. Needs kind and title, plus at least one linked record (leadId, contactId or companyId). Supports participants, startsAt, endsAt, location, reminderAt and completed. For note, pass body text.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        kind: { type: "string", enum: ["call", "meeting", "lunch", "note", "file"] },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", maxLength: 4000 },
+        leadId: { type: "string", maxLength: 128 },
+        contactId: { type: "string", maxLength: 128 },
+        companyId: { type: "string", maxLength: 128 },
+        participants: { type: "array", maxItems: 20, items: { type: "string", maxLength: 128 }, description: "Contact ids or participant names." },
+        startsAt: { type: "string", maxLength: 40, description: "Start time, ISO date-time." },
+        endsAt: { type: "string", maxLength: 40, description: "End time, ISO date-time." },
+        location: { type: "string", maxLength: 300 },
+        reminderAt: { type: "string", maxLength: 40 },
+        completed: { type: "boolean", description: "True when already done." },
+      },
+      required: ["kind", "title"],
+    },
+  },
+  {
+    name: "crm_log_mail",
+    description:
+      "Record an email already sent to a contact or lead so it shows on their timeline. Needs contactId or leadId and subject; body is short text and threadKey is the mail thread link. Does not send email.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        contactId: { type: "string", maxLength: 128 },
+        leadId: { type: "string", maxLength: 128 },
+        subject: { type: "string", minLength: 1, maxLength: 300 },
+        body: { type: "string", maxLength: 4000, description: "Short body text." },
+        threadKey: { type: "string", maxLength: 300, description: "Mail thread link or key." },
+        to: { type: "string", maxLength: 320 },
+      },
+      required: ["subject"],
+    },
+  },
+  {
+    name: "crm_mark_reply",
+    description:
+      "Mark a lead or person as replied, with reply time repliedAt (defaults to now). Pass leadId or contactId. When the lead's pipeline has a reply stage set, the lead also moves to that stage.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        leadId: { type: "string", maxLength: 128 },
+        contactId: { type: "string", maxLength: 128 },
+        repliedAt: { type: "string", maxLength: 40, description: "Reply time, ISO date-time; defaults to now." },
+      },
+    },
+  },
+  {
+    name: "crm_mark_lost",
+    description:
+      "Close a lead as lost. Needs leadId and a non-empty reason. When the reason is after the third touch, at least three touches must already be logged on the lead.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        leadId: { type: "string", minLength: 1, maxLength: 128 },
+        reason: { type: "string", minLength: 1, maxLength: 500, description: "Why the lead is lost." },
+      },
+      required: ["leadId", "reason"],
+    },
+  },
+  {
+    name: "crm_book_meeting",
+    description:
+      "Record a booked meeting as a CRM activity. Needs title, startsAt and a place or link (location); supports lengthMinutes (default 30), attendees and a linked record. Does not create a calendar event.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        startsAt: { type: "string", minLength: 1, maxLength: 40, description: "Meeting start, ISO date-time." },
+        lengthMinutes: { type: "number", minimum: 1, maximum: 1440 },
+        location: { type: "string", minLength: 1, maxLength: 300, description: "Place or meeting link." },
+        attendees: { type: "array", maxItems: 20, items: { type: "string", maxLength: 128 }, description: "Contact ids or attendee names." },
+        leadId: { type: "string", maxLength: 128 },
+        contactId: { type: "string", maxLength: 128 },
+        companyId: { type: "string", maxLength: 128 },
+        body: { type: "string", maxLength: 4000 },
+        reminderAt: { type: "string", maxLength: 40 },
+      },
+      required: ["title", "startsAt", "location"],
+    },
+  },
+  {
     name: "skills_list",
     description:
       "List this bot's skills (enabled and disabled) and any staged skill writes still waiting for the user's decision; pass query to find enabled skills for a task. Use this before skill_manage to avoid duplicate names. Listing does not enable anything.",
@@ -1033,6 +1228,15 @@ const TOOL_DEFINITIONS = [
 
 const SKILL_TOOL_NAMES = new Set(["skills_list", "skill_manage"]);
 const CRM_TOOL_NAMES = new Set([
+  "crm_search",
+  "crm_create",
+  "crm_update",
+  "crm_move_stage",
+  "crm_log_activity",
+  "crm_log_mail",
+  "crm_mark_reply",
+  "crm_mark_lost",
+  "crm_book_meeting",
   "crm_lookup",
   "crm_list_pipelines",
   "crm_save_contact",
