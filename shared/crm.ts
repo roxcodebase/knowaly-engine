@@ -368,6 +368,38 @@ export type CrmMailThreadLink = {
   createdAt: number;
 };
 
+export type CrmMailPanelRecord = {
+  linkId: string;
+  recordType: CrmMailRecordType;
+  recordId: string;
+  name: string;
+  subtitle: string;
+  email: string;
+  stage: string;
+  owner: string;
+  value: string;
+  lastTouch: number | null;
+  lastActivity: number | null;
+};
+
+export type CrmMailPanelCandidate = {
+  recordType: "contact" | "deal";
+  recordId: string;
+  name: string;
+  subtitle: string;
+  email: string;
+  stage: string;
+  owner: string;
+  value: string;
+};
+
+export type CrmMailPanel = {
+  enabled: true;
+  links: CrmMailPanelRecord[];
+  candidates: CrmMailPanelCandidate[];
+  canEdit: boolean;
+};
+
 export type CrmMailEvent = {
   id: string;
   workspaceId: string;
@@ -777,8 +809,20 @@ export type CrmMailLookup = {
 export type CrmMailAddResult = {
   contact: CrmContact;
   link: CrmMailLink;
+  deal: CrmDeal | null;
+  dealLink: CrmMailThreadLink | null;
   createdContact: boolean;
-  undo: { contactId: string; linkId: string; createdContact: boolean };
+  createdDeal: boolean;
+  undo: {
+    contactId: string;
+    linkId: string;
+    createdContact: boolean;
+    dealId?: string | null;
+    dealLinkId?: string | null;
+    createdDeal?: boolean;
+    mailbox?: string;
+    threadKey?: string;
+  };
 };
 
 export type CrmCsvPreviewRow = {
@@ -1948,6 +1992,7 @@ export function validateStageName(
 
 export type MailLinkInput = {
   contactId: string | null;
+  target: "person" | "lead";
   name: string;
   email: string;
   mailbox: string;
@@ -2004,11 +2049,13 @@ export function validateMailLinkInput(
     typeof raw.lastAt === "number" && Number.isFinite(raw.lastAt)
       ? Math.trunc(raw.lastAt)
       : 0;
+  const target = raw.target === "lead" ? "lead" : "person";
   if (Object.keys(errors).length) return { ok: false, errors };
   return {
     ok: true,
     value: {
       contactId: contactId ?? null,
+      target,
       name,
       email,
       mailbox,

@@ -137,6 +137,9 @@ import {
   type CrmMailEventStatus,
   type CrmMailItem,
   type CrmMailMessage,
+  type CrmMailPanel,
+  type CrmMailPanelCandidate,
+  type CrmMailPanelRecord,
   type CrmMailRecordType,
   type CrmMailThreadDetail,
   type CrmMailThreadLink,
@@ -1618,6 +1621,19 @@ export class CrmManager {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (workspace_id, mailbox, thread_key)
       );
+      CREATE TABLE IF NOT EXISTS crm_mail_thread_suggestions (
+        workspace_id TEXT NOT NULL,
+        mailbox TEXT NOT NULL,
+        thread_key TEXT NOT NULL,
+        subject TEXT NOT NULL DEFAULT '',
+        sender_name TEXT NOT NULL DEFAULT '',
+        sender_email TEXT NOT NULL DEFAULT '',
+        candidates TEXT NOT NULL DEFAULT '[]',
+        state TEXT NOT NULL DEFAULT 'none',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, mailbox, thread_key)
+      );
       CREATE TABLE IF NOT EXISTS crm_campaign_recipients (
         id TEXT PRIMARY KEY,
         workspace_id TEXT NOT NULL,
@@ -2536,8 +2552,30 @@ export class CrmManager {
         entries.push({ id: item.id, kind: "mail", title: item.subject || "Mail thread", body: `${item.mailbox} · ${item.folder}`, at: item.lastAt || item.createdAt, actorId: item.createdBy, actorName: "", recordType, recordId: recordIdRaw });
       }
     }
-    if (recordType === "contact" || recordType === "deal") {
-      const column = recordType === "contact" ? "contact_id" : "deal_id";
+    for (const row of this.all(
+      "SELECT * FROM crm_mail_thread_links WHERE workspace_id = ? AND record_type = ? AND record_id = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 50",
+      workspaceId, recordType, recordIdRaw,
+    )) {
+      const mailbox = str(row.mailbox);
+      const threadKey = str(row.thread_key);
+      if (recordType === "contact") {
+        const legacy = this.get(
+          "SELECT 1 AS n FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?",
+          workspaceId, mailbox, threadKey, recordIdRaw,
+        );
+        if (legacy) continue;
+      }
+      const event = this.get(
+        "SELECT subject FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+        workspaceId, mailbox, threadKey,
+      );
+      entries.push({
+        id: `thread:${str(row.id)}`, kind: "mail", title: `Linked mail: ${str(event?.subject) || "Mail thread"}`,
+        body: `${mailbox} · ${threadKey}`, at: num(row.created_at), actorId: str(row.created_by), actorName: "", recordType, recordId: recordIdRaw,
+      });
+    }
+    if (recordType === "contact" || recordType === "deal" || recordType === "company") {
+      const column = recordType === "contact" ? "contact_id" : recordType === "deal" ? "deal_id" : "company_id";
       for (const row of this.all(
         `SELECT * FROM crm_email_events WHERE workspace_id = ? AND deleted_at IS NULL AND ${column} = ? ORDER BY updated_at DESC LIMIT 100`,
         workspaceId, recordIdRaw,
@@ -4639,13 +4677,249 @@ export class CrmManager {
     return { linked, matches };
   }
 
+  async mailPanel(
+    workspaceId: string,
+    query: { account?: unknown; folder?: unknown; uid?: unknown; threadKey?: unknown; from?: unknown; to?: unknown },
+    actor: CrmActor,
+  ): Promise<CrmMailPanel> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.view");
+    if (!this.mail) throw new CrmError(503, "Mail is not available.");
+    const effective = this.effectivePermissions(workspaceId, actor).permissions;
+    const mailbox = normalizeEmail(query.account);
+    const folder = typeof query.folder === "string" && query.folder.trim() ? query.folder.trim() : "INBOX";
+    const uid = typeof query.uid === "number" ? Math.trunc(query.uid) : Number(query.uid);
+    const threadKeyInput = typeof query.threadKey === "string" ? query.threadKey.trim() : "";
+    let senderName = "";
+    let senderEmail = "";
+    let recipients: string[] = [];
+    let subject = "";
+    let threadKey = threadKeyInput;
+    if (mailbox && Number.isFinite(uid) && uid > 0 && this.mail) {
+      try {
+        const message = await this.mail.read(mailbox, { mailbox: folder, uid });
+        const rawFrom = message.from || "";
+        const match = rawFrom.match(/<([^>]+)>/);
+        senderEmail = normalizeEmail(match ? match[1] : rawFrom);
+        senderName = rawFrom.replace(/<[^>]+>/, "").replace(/"/g, "").trim();
+        recipients = [...(message.to ?? []), ...(message.cc ?? [])].map((item) => normalizeEmail(item)).filter(Boolean);
+        subject = message.subject || "";
+        if (!threadKey) {
+          const refs = [message.messageId, message.inReplyTo, ...(message.references ?? [])].filter(Boolean) as string[];
+          threadKey = crmThreadKey({ uid, messageId: message.messageId, inReplyTo: message.inReplyTo, references: message.references });
+          void refs;
+        }
+      } catch {
+        // The panel can still work from the provided thread key and query fields.
+      }
+    }
+    return this.buildMailPanel(workspaceId, actor, effective, { mailbox, threadKey, senderName, senderEmail, recipients, subject }, query);
+  }
+
+  buildMailPanel(
+    workspaceId: string,
+    actor: CrmActor,
+    effective: string[],
+    input: { mailbox: string; threadKey: string; senderName: string; senderEmail: string; recipients: string[]; subject: string },
+    query: { from?: unknown; to?: unknown },
+  ): CrmMailPanel {
+    const mailbox = input.mailbox;
+    const threadKey = input.threadKey;
+    let senderName = input.senderName;
+    let senderEmail = input.senderEmail;
+    let subject = input.subject;
+    if (!senderEmail) {
+      const rawFrom = typeof query.from === "string" ? query.from : "";
+      const match = rawFrom.match(/<([^>]+)>/);
+      senderEmail = normalizeEmail(match ? match[1] : rawFrom);
+      senderName = rawFrom.replace(/<[^>]+>/, "").replace(/"/g, "").trim();
+    }
+    let recipients = input.recipients;
+    if (!recipients.length && typeof query.to === "string") {
+      recipients = query.to.split(",").map((item) => normalizeEmail(item)).filter((item) => isValidEmail(item));
+    }
+    if (!threadKey) throw new CrmError(400, "This thread has no thread key.");
+    const links = mailbox ? this.threadLinksFor(workspaceId, mailbox, threadKey) : [];
+    const visibleLinks: CrmMailThreadLink[] = [];
+    const records: CrmMailPanelRecord[] = [];
+    for (const link of links) {
+      const viewKey = this.recordViewKey(link.recordType);
+      if (!crmHasPermission(effective, viewKey)) {
+        throw new CrmError(403, `You do not have permission to view this CRM record. Missing right: ${viewKey}.`);
+      }
+      visibleLinks.push(link);
+      const record = this.mailPanelRecord(workspaceId, link);
+      if (record) records.push(record);
+    }
+    const hasAnyView = crmHasPermission(effective, "persons.view") || crmHasPermission(effective, "leads.view")
+      || crmHasPermission(effective, "organisations.view") || crmHasPermission(effective, "quotes.view");
+    if (!visibleLinks.length && !hasAnyView) throw new CrmError(403, "You do not have permission to view CRM records. Missing right: persons.view, leads.view, organisations.view or quotes.view.");
+    let candidates: CrmMailPanelCandidate[] = [];
+    if (!visibleLinks.length && mailbox) {
+      const suggestion = this.threadSuggestion(workspaceId, mailbox, threadKey);
+      if (suggestion) {
+        const senderStored = suggestion.senderEmail;
+        if (!senderEmail && senderStored) senderEmail = senderStored;
+        if (!senderName && suggestion.senderName) senderName = suggestion.senderName;
+        if (!subject && suggestion.subject) subject = suggestion.subject;
+        candidates = suggestion.candidates.filter((item) => crmHasPermission(effective, this.recordViewKey(item.recordType)));
+        if (!candidates.length) {
+          const addresses = [...new Set([senderEmail, ...recipients, ...this.threadAddressesFallback(workspaceId, mailbox, threadKey)].filter(Boolean))];
+          candidates = this.findAutoLinkCandidates(workspaceId, addresses, actor)
+            .filter((item) => crmHasPermission(effective, this.recordViewKey(item.recordType)));
+        }
+      } else {
+        const addresses = [...new Set([senderEmail, ...recipients, ...this.threadAddressesFallback(workspaceId, mailbox, threadKey)].filter(Boolean))];
+        candidates = this.findAutoLinkCandidates(workspaceId, addresses, actor)
+          .filter((item) => crmHasPermission(effective, this.recordViewKey(item.recordType)));
+      }
+    }
+    if (!visibleLinks.length && candidates.length) {
+      this.saveThreadSuggestion(workspaceId, mailbox, threadKey, {
+        state: candidates.length > 1 ? "chooser" : "none",
+        candidates,
+        subject,
+        senderName,
+        senderEmail,
+      });
+    }
+    const canEdit = crmHasPermission(effective, "mail.edit");
+    return {
+      enabled: true,
+      links: records,
+      candidates: visibleLinks.length ? [] : candidates,
+      canEdit,
+    };
+  }
+
+  private threadAddressesFallback(workspaceId: string, mailbox: string, threadKey: string): string[] {
+    const rows = this.all(
+      "SELECT from_address, to_addresses, cc_addresses FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 20",
+      workspaceId, mailbox, threadKey,
+    );
+    const out: string[] = [];
+    for (const row of rows) {
+      out.push(normalizeEmail(row.from_address));
+      for (const item of [...jsonArray(row.to_addresses), ...jsonArray(row.cc_addresses)]) out.push(normalizeEmail(item));
+    }
+    return out.filter(Boolean);
+  }
+
+  private mailPanelRecord(workspaceId: string, link: CrmMailThreadLink): CrmMailPanelRecord | null {
+    if (link.recordType === "contact") {
+      const row = this.contactRowVisible(workspaceId, link.recordId);
+      if (!row) return null;
+      const contact = rowToContact(row);
+      const companyId = nullableStr(row.company_id);
+      const company = companyId ? this.companyRowVisible(workspaceId, companyId) : null;
+      const entries = this.timeline(workspaceId, "contact", contact.id, { id: "system", role: "owner", kind: "agent", name: "System" });
+      return {
+        linkId: link.id,
+        recordType: "contact",
+        recordId: contact.id,
+        name: contactDisplayName(contact),
+        subtitle: company ? str(company.name) : contact.email || "Person",
+        email: contact.email || this.contactAutoLinkEmails(workspaceId, row)[0] || "",
+        stage: "",
+        owner: contact.ownerId ?? "",
+        value: company ? str(company.name) : "",
+        lastTouch: null,
+        lastActivity: entries.length ? entries[0]!.at : contact.updatedAt,
+      };
+    }
+    if (link.recordType === "deal") {
+      const row = this.dealRowHome(workspaceId, link.recordId);
+      if (!row) return null;
+      const deal = rowToDeal(row);
+      const contactId = nullableStr(row.contact_id);
+      const contact = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+      const companyId = nullableStr(row.company_id);
+      const company = companyId ? this.companyRowVisible(workspaceId, companyId) : null;
+      return {
+        linkId: link.id,
+        recordType: "deal",
+        recordId: deal.id,
+        name: deal.title,
+        subtitle: contact ? contactDisplayName(rowToContact(contact)) : company ? str(company.name) : "Lead",
+        email: contact ? str(contact.email) || this.contactAutoLinkEmails(workspaceId, contact)[0] || "" : "",
+        stage: this.stageName(deal.stageId),
+        owner: deal.ownerId ?? "",
+        value: this.formatDealValue(deal.amount, deal.currency),
+        lastTouch: deal.lastActivityAt ?? deal.updatedAt,
+        lastActivity: deal.lastActivityAt ?? deal.updatedAt,
+      };
+    }
+    if (link.recordType === "company") {
+      const row = this.companyRowVisible(workspaceId, link.recordId);
+      if (!row) return null;
+      return {
+        linkId: link.id, recordType: "company", recordId: str(row.id), name: str(row.name), subtitle: "Organisation",
+        email: "", stage: "", owner: str(row.owner_id), value: "", lastTouch: null, lastActivity: num(row.updated_at),
+      };
+    }
+    if (link.recordType === "quote") {
+      const row = this.quoteRowHome(workspaceId, link.recordId);
+      if (!row) return null;
+      const updatedAt = num(row.updated_at);
+      return {
+        linkId: link.id, recordType: "quote", recordId: str(row.id),
+        name: [str(row.number), str(row.subject)].filter(Boolean).join(" · ") || "Quote", subtitle: "Quote",
+        email: "", stage: str(row.status), owner: str(row.owner_id), value: this.formatDealValue(intOrNull(row.grand_total), str(row.currency, CRM_DEFAULT_CURRENCY)),
+        lastTouch: updatedAt, lastActivity: updatedAt,
+      };
+    }
+    return null;
+  }
+
+  recordMailPageSent(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { ok: true; recorded: boolean; event: CrmMailEvent | null } {
+    requireActor(actor);
+    requirePerson(actor, "record CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.create");
+    const mailbox = normalizeEmail(payload.mailbox ?? payload.account ?? payload.from);
+    const threadKey = typeof payload.threadKey === "string" ? payload.threadKey.trim() : "";
+    if (!mailbox || !isValidEmail(mailbox)) throw new CrmError(400, "Choose a mailbox first.");
+    if (!threadKey) throw new CrmError(400, "This thread has no thread key.");
+    const links = this.threadLinksFor(workspaceId, mailbox, threadKey);
+    if (!links.length) return { ok: true, recorded: false, event: null };
+    const addressOf = (value: unknown) => {
+      const raw = typeof value === "string" ? value.trim() : "";
+      const match = /<([^<>\s]+@[^<>\s]+)>/u.exec(raw);
+      return normalizeEmail(match ? match[1] : raw);
+    };
+    const to = Array.isArray(payload.to) ? payload.to.map(addressOf).filter((item) => isValidEmail(item)) : [];
+    const cc = Array.isArray(payload.cc) ? payload.cc.map(addressOf).filter((item) => isValidEmail(item)) : [];
+    const pick = (recordType: CrmMailRecordType) => links.find((link) => link.recordType === recordType)?.recordId ?? null;
+    const at = this.now();
+    const id = randomUUID();
+    const subject = typeof payload.subject === "string" ? payload.subject.slice(0, 500) : "";
+    const text = typeof payload.text === "string" ? payload.text.slice(0, 20000) : "";
+    const messageId = typeof payload.messageId === "string" && payload.messageId.trim() ? payload.messageId.trim() : `sent:${id}`;
+    this.run(
+      `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, cc_addresses, contact_id, company_id, deal_id, quote_id, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'outbound', 'sent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, workspaceId, mailbox, threadKey, messageId, subject, text, mailbox, JSON.stringify(to), JSON.stringify(cc),
+      pick("contact"), pick("company"), pick("deal"), pick("quote"), actor.id, at, at,
+    );
+    const recordType = pick("contact") ? "contact" : pick("deal") ? "deal" : pick("company") ? "company" : "quote";
+    const recordId = pick(recordType as CrmMailRecordType) ?? "";
+    if (recordId) this.audit(workspaceId, "mail_sent", recordType as CrmRecordType, recordId, actor, subject ? `Sent mail: ${subject}` : "Sent mail");
+    const row = this.get("SELECT * FROM crm_email_events WHERE id = ?", id);
+    return { ok: true, recorded: true, event: row ? rowToMailEvent(row) : null };
+  }
+
   addToCrmFromMail(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmMailAddResult {
     requireActor(actor);
     requirePerson(actor, "add mail to the CRM");
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.edit");
     const checked = validateMailLinkInput(payload);
     if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the message details.", checked.errors);
     const value = checked.value;
+    const target = value.target === "lead" ? "lead" : "person";
+    this.requirePermission(workspaceId, actor, "persons.create");
+    if (target === "lead") this.requirePermission(workspaceId, actor, "leads.create");
     const at = this.now();
     let contact: CrmContact;
     let createdContact = false;
@@ -4670,6 +4944,22 @@ export class CrmManager {
         );
         createdContact = true;
       }
+    }
+    let deal: CrmDeal | null = null;
+    let createdDeal = false;
+    if (target === "lead") {
+      const pipeline = this.defaultPipeline(workspaceId);
+      const stage = pipeline?.stages[0];
+      if (!pipeline || !stage) throw new CrmError(400, "This workspace has no pipeline to add a lead to.");
+      const title = (value.subject.trim() || `Lead from ${contact.name}`).slice(0, 160);
+      deal = this.saveDeal(
+        workspaceId,
+        null,
+        { title, pipelineId: pipeline.id, stageId: stage.id, contactId: contact.id, ownerId: actor.id },
+        actor,
+        { source: "mail" },
+      );
+      createdDeal = true;
     }
     const existingLink = this.get(
       "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?",
@@ -4708,27 +4998,59 @@ export class CrmManager {
       );
       link = rowToMailLink(this.get("SELECT * FROM crm_mail_links WHERE id = ?", linkId)!);
     }
+    this.upsertThreadLink(workspaceId, actor.id, value.mailbox, value.threadKey, "contact", contact.id, value.subject, value.folder, value.uid, value.lastAt || at);
+    if (deal) {
+      this.upsertThreadLink(workspaceId, actor.id, value.mailbox, value.threadKey, "deal", deal.id, value.subject, value.folder, value.uid, value.lastAt || at);
+    }
+    this.markThreadSuggestionLinked(workspaceId, value.mailbox, value.threadKey);
     if (!existingLink) {
       this.audit(workspaceId, "mail_link", "contact", contact.id, actor, value.subject ? `Linked mail: ${value.subject}` : "Linked mail thread");
     }
+    if (deal) {
+      this.audit(workspaceId, "mail_link", "deal", deal.id, actor, value.subject ? `Linked mail: ${value.subject}` : "Linked mail thread");
+    }
+    const dealLink = deal
+      ? this.threadLinksFor(workspaceId, value.mailbox, value.threadKey).find((item) => item.recordType === "deal" && item.recordId === deal!.id) ?? null
+      : null;
     return {
       contact,
       link,
+      deal,
+      dealLink,
       createdContact,
-      undo: { contactId: contact.id, linkId: link.id, createdContact },
+      createdDeal,
+      undo: deal
+        ? {
+            contactId: contact.id,
+            linkId: link.id,
+            createdContact,
+            dealId: deal.id,
+            dealLinkId: dealLink?.id ?? null,
+            createdDeal,
+            mailbox: value.mailbox,
+            threadKey: value.threadKey,
+          }
+        : { contactId: contact.id, linkId: link.id, createdContact },
     };
   }
 
   undoMailAdd(
     workspaceId: string,
-    payload: { contactId?: unknown; linkId?: unknown; createdContact?: unknown },
+    payload: { contactId?: unknown; linkId?: unknown; createdContact?: unknown; dealId?: unknown; dealLinkId?: unknown; createdDeal?: unknown; mailbox?: unknown; threadKey?: unknown },
     actor: CrmActor,
-  ): { ok: true; removedContact: boolean } {
+  ): { ok: true; removedContact: boolean; removedDeal?: boolean } {
     requireActor(actor);
     requirePerson(actor, "undo adding mail to the CRM");
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.edit");
     const contactId = typeof payload.contactId === "string" ? payload.contactId : "";
     const linkId = typeof payload.linkId === "string" ? payload.linkId : "";
     const createdContact = payload.createdContact === true;
+    const dealId = typeof payload.dealId === "string" ? payload.dealId : "";
+    const dealLinkId = typeof payload.dealLinkId === "string" ? payload.dealLinkId : "";
+    const createdDeal = payload.createdDeal === true;
+    let mailbox = normalizeEmail(payload.mailbox);
+    let threadKey = typeof payload.threadKey === "string" ? payload.threadKey.trim() : "";
     if (!isCrmId(contactId) || !isCrmId(linkId)) throw new CrmError(400, "Nothing to undo.");
     const linkRow = this.get(
       "SELECT * FROM crm_mail_links WHERE id = ? AND workspace_id = ? AND contact_id = ?",
@@ -4737,29 +5059,65 @@ export class CrmManager {
       contactId,
     );
     if (!linkRow) throw new CrmError(404, "This mail link was already removed.");
+    if (!mailbox) mailbox = normalizeEmail(linkRow.mailbox);
+    if (!threadKey) threadKey = str(linkRow.thread_key);
     if (str(linkRow.created_by) !== actor.id) throw new CrmError(403, "Only the person who added this link can undo it.");
+    const at = this.now();
+    let removedDeal = false;
+    if (dealId && isCrmId(dealId)) {
+      if (createdDeal) this.requirePermission(workspaceId, actor, "leads.create");
+      const dealRow = this.dealRowHome(workspaceId, dealId);
+      if (dealRow) {
+        const deal = rowToDeal(dealRow);
+        if (createdDeal) {
+          const notes = num(this.get("SELECT COUNT(*) AS n FROM crm_notes WHERE record_type = 'deal' AND record_id = ? AND deleted_at IS NULL", dealId)?.n);
+          const activities = num(this.get("SELECT COUNT(*) AS n FROM crm_activities WHERE workspace_id = ? AND deleted_at IS NULL AND ((record_type = 'deal' AND record_id = ?) OR id IN (SELECT activity_id FROM crm_activity_relations WHERE record_type = 'deal' AND record_id = ?))", workspaceId, dealId, dealId)?.n);
+          if (deal.createdBy !== actor.id || deal.revision !== 1 || notes > 0 || activities > 0) {
+            throw new CrmError(409, "This lead has changed since it was added, so Undo is no longer available.");
+          }
+          this.run("UPDATE crm_deals SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, dealId);
+          removedDeal = true;
+        }
+        if (dealLinkId && isCrmId(dealLinkId)) {
+          this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE id = ? AND workspace_id = ? AND record_type = 'deal' AND record_id = ?", at, dealLinkId, workspaceId, dealId);
+        } else {
+          this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE workspace_id = ? AND record_type = 'deal' AND record_id = ? AND deleted_at IS NULL", at, workspaceId, dealId);
+        }
+        this.audit(workspaceId, createdDeal ? "mail_undo" : "mail_unlink", "deal", dealId, actor, createdDeal ? "Undid mail add" : "Removed mail link");
+      }
+    }
     const contactRow = this.contactRowHome(workspaceId, contactId);
     if (!contactRow) {
       this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
-      return { ok: true, removedContact: false };
+      if (mailbox && threadKey) this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", at, workspaceId, mailbox, threadKey, contactId);
+      return removedDeal ? { ok: true, removedContact: false, removedDeal: true } : { ok: true, removedContact: false };
     }
     const contact = rowToContact(contactRow);
-    const at = this.now();
+    const threadLinkCount = mailbox && threadKey
+      ? num(this.get("SELECT COUNT(*) AS n FROM crm_mail_thread_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", workspaceId, mailbox, threadKey, contactId)?.n)
+      : 0;
     if (createdContact) {
+      this.requirePermission(workspaceId, actor, "persons.create");
       const otherLinks = num(this.get("SELECT COUNT(*) AS n FROM crm_mail_links WHERE contact_id = ? AND id <> ?", contactId, linkId)?.n);
       const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE contact_id = ? AND deleted_at IS NULL", contactId)?.n);
       const notes = num(this.get("SELECT COUNT(*) AS n FROM crm_notes WHERE record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", contactId)?.n);
-      if (contact.createdBy !== actor.id || contact.revision !== 1 || otherLinks > 0 || deals > 0 || notes > 0) {
+      if (contact.createdBy !== actor.id || contact.revision !== 1 || otherLinks > 0 || deals > 0 || notes > 0 || threadLinkCount > (mailbox && threadKey ? 1 : 0)) {
         throw new CrmError(409, "This contact has changed since it was added, so Undo is no longer available.");
       }
       this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
+      if (mailbox && threadKey) {
+        this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", at, workspaceId, mailbox, threadKey, contactId);
+      }
       this.run("UPDATE crm_contacts SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, contactId);
       this.audit(workspaceId, "mail_undo", "contact", contactId, actor, "Undid mail add");
-      return { ok: true, removedContact: true };
+      return removedDeal ? { ok: true, removedContact: true, removedDeal: true } : { ok: true, removedContact: true };
     }
     this.run("DELETE FROM crm_mail_links WHERE id = ?", linkId);
+    if (mailbox && threadKey) {
+      this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = 'contact' AND record_id = ? AND deleted_at IS NULL", at, workspaceId, mailbox, threadKey, contactId);
+    }
     this.audit(workspaceId, "mail_unlink", "contact", contactId, actor, "Removed mail link");
-    return { ok: true, removedContact: false };
+    return removedDeal ? { ok: true, removedContact: false, removedDeal: true } : { ok: true, removedContact: false };
   }
 
   auditEntries(workspaceId: string, recordType: CrmRecordType, recordId: string, limit = 30): CrmAuditEntry[] {
@@ -7219,10 +7577,191 @@ export class CrmManager {
     }
   }
 
+  private recordViewKey(recordType: string): string {
+    return recordType === "contact" ? "persons.view" : recordType === "deal" ? "leads.view" : recordType === "company" ? "organisations.view" : "quotes.view";
+  }
+
+  private contactAutoLinkEmails(workspaceId: string, row: Row): string[] {
+    const out = new Set<string>();
+    const add = (value: unknown) => {
+      const email = normalizeEmail(value);
+      if (email && isValidEmail(email)) out.add(email);
+    };
+    add(row.email);
+    for (const email of jsonArray(row.emails)) add(email);
+    for (const method of this.all(
+      "SELECT value FROM crm_contact_methods WHERE contact_id = ? AND kind = 'email' AND label IN ('work', 'home') AND (workspace_id = ? OR workspace_id = ?)",
+      str(row.id), workspaceId, str(row.workspace_id),
+    )) add(method.value);
+    return [...out];
+  }
+
+  private contactRowsForEmails(workspaceId: string, emails: readonly string[]): Row[] {
+    const rows = new Map<string, Row>();
+    for (const raw of emails) {
+      const email = normalizeEmail(raw);
+      if (!email || !isValidEmail(email)) continue;
+      const escaped = escapeLike(email);
+      const matches = this.all(
+        `SELECT DISTINCT c.* FROM crm_contacts c
+         WHERE c.deleted_at IS NULL AND (c.workspace_id = ? OR c.scope = 'organisation')
+           AND (lower(c.email) = ? OR lower(c.emails) LIKE ? ESCAPE '\\'
+             OR EXISTS (SELECT 1 FROM crm_contact_methods m
+               WHERE m.contact_id = c.id AND m.kind = 'email' AND m.label IN ('work', 'home') AND lower(m.value) = ?))
+         ORDER BY c.updated_at DESC LIMIT 20`,
+        workspaceId, email, `%"${escaped}"%`, email,
+      );
+      for (const row of matches) rows.set(str(row.id), row);
+    }
+    return [...rows.values()];
+  }
+
+  private dealRowsForContact(workspaceId: string, contactId: string): Row[] {
+    return this.all(
+      "SELECT * FROM crm_deals WHERE workspace_id = ? AND contact_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 50",
+      workspaceId, contactId,
+    );
+  }
+
+  private candidateForContact(workspaceId: string, row: Row): CrmMailPanelCandidate {
+    const contact = rowToContact(row);
+    const companyId = nullableStr(row.company_id);
+    const company = companyId ? this.companyRowVisible(workspaceId, companyId) : null;
+    return {
+      recordType: "contact",
+      recordId: contact.id,
+      name: contactDisplayName(contact),
+      subtitle: company ? str(company.name) : contact.email || "Person",
+      email: contact.email || this.contactAutoLinkEmails(workspaceId, row)[0] || "",
+      stage: "",
+      owner: contact.ownerId ?? "",
+      value: "",
+    };
+  }
+
+  private candidateForDeal(workspaceId: string, row: Row): CrmMailPanelCandidate {
+    const deal = rowToDeal(row);
+    const contactId = nullableStr(row.contact_id);
+    const contact = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+    return {
+      recordType: "deal",
+      recordId: deal.id,
+      name: deal.title,
+      subtitle: contact ? contactDisplayName(rowToContact(contact)) : deal.outcome === "won" ? "Won" : deal.outcome === "lost" ? "Lost" : "Lead",
+      email: contact ? str(contact.email) || this.contactAutoLinkEmails(workspaceId, contact)[0] || "" : "",
+      stage: this.stageName(deal.stageId),
+      owner: deal.ownerId ?? "",
+      value: this.formatDealValue(deal.amount, deal.currency),
+    };
+  }
+
+  private findAutoLinkCandidates(workspaceId: string, emails: readonly string[], actor?: CrmActor): CrmMailPanelCandidate[] {
+    const contacts = this.contactRowsForEmails(workspaceId, emails);
+    const permissions = actor ? this.effectivePermissions(workspaceId, actor).permissions : null;
+    const allowed = (recordType: "contact" | "deal") => !permissions || crmHasPermission(permissions, this.recordViewKey(recordType));
+    const out = new Map<string, CrmMailPanelCandidate>();
+    for (const row of contacts) {
+      if (allowed("contact")) out.set(`contact:${str(row.id)}`, this.candidateForContact(workspaceId, row));
+      if (allowed("deal")) {
+        for (const deal of this.dealRowsForContact(workspaceId, str(row.id))) {
+          out.set(`deal:${str(deal.id)}`, this.candidateForDeal(workspaceId, deal));
+        }
+      }
+    }
+    return [...out.values()].slice(0, 20);
+  }
+
+  private parseSuggestionCandidates(value: unknown): CrmMailPanelCandidate[] {
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const one = item as Record<string, unknown>;
+      const recordType: "contact" | "deal" | null = one.recordType === "deal" ? "deal" : one.recordType === "contact" ? "contact" : null;
+      const recordId = typeof one.recordId === "string" ? one.recordId : "";
+      if (!recordType || !isCrmId(recordId)) return [];
+      return [{
+        recordType, recordId,
+        name: str(one.name), subtitle: str(one.subtitle), email: normalizeEmail(one.email),
+        stage: str(one.stage), owner: str(one.owner), value: str(one.value),
+      }];
+    }).slice(0, 20);
+  }
+
+  private threadSuggestion(workspaceId: string, mailbox: string, threadKey: string): { state: string; candidates: CrmMailPanelCandidate[]; senderName: string; senderEmail: string; subject: string } | null {
+    const row = this.get(
+      "SELECT * FROM crm_mail_thread_suggestions WHERE workspace_id = ? AND mailbox = ? AND thread_key = ?",
+      workspaceId, normalizeEmail(mailbox), threadKey,
+    );
+    if (!row) return null;
+    let parsed: unknown = [];
+    try { parsed = JSON.parse(str(row.candidates, "[]")); } catch { parsed = []; }
+    return {
+      state: str(row.state, "none"),
+      candidates: this.parseSuggestionCandidates(parsed),
+      senderName: str(row.sender_name),
+      senderEmail: str(row.sender_email),
+      subject: str(row.subject),
+    };
+  }
+
+  private saveThreadSuggestion(
+    workspaceId: string,
+    mailbox: string,
+    threadKey: string,
+    data: { state: "linked" | "chooser" | "none"; candidates: CrmMailPanelCandidate[]; subject?: string; senderName?: string; senderEmail?: string },
+  ): void {
+    const at = this.now();
+    const existing = this.get(
+      "SELECT state, created_at, candidates FROM crm_mail_thread_suggestions WHERE workspace_id = ? AND mailbox = ? AND thread_key = ?",
+      workspaceId, normalizeEmail(mailbox), threadKey,
+    );
+    if (existing && str(existing.state) === "linked" && data.state !== "linked") return;
+    this.run(
+      `INSERT INTO crm_mail_thread_suggestions (workspace_id, mailbox, thread_key, subject, sender_name, sender_email, candidates, state, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(workspace_id, mailbox, thread_key) DO UPDATE SET
+         subject = CASE WHEN excluded.subject <> '' THEN excluded.subject ELSE crm_mail_thread_suggestions.subject END,
+         sender_name = CASE WHEN excluded.sender_name <> '' THEN excluded.sender_name ELSE crm_mail_thread_suggestions.sender_name END,
+         sender_email = CASE WHEN excluded.sender_email <> '' THEN excluded.sender_email ELSE crm_mail_thread_suggestions.sender_email END,
+         candidates = excluded.candidates,
+         state = excluded.state,
+         updated_at = excluded.updated_at`,
+      workspaceId, normalizeEmail(mailbox), threadKey, data.subject ?? "", data.senderName ?? "", normalizeEmail(data.senderEmail), JSON.stringify(data.candidates), data.state,
+      num(existing?.created_at, at), at,
+    );
+  }
+
+  private markThreadSuggestionLinked(workspaceId: string, mailbox: string, threadKey: string): void {
+    const existing = this.threadSuggestion(workspaceId, mailbox, threadKey);
+    if (!existing) return;
+    this.saveThreadSuggestion(workspaceId, normalizeEmail(mailbox), threadKey, { state: "linked", candidates: existing.candidates, subject: existing.subject, senderName: existing.senderName, senderEmail: existing.senderEmail });
+  }
+
+  private requireViewRecordPermission(workspaceId: string, actor: CrmActor, recordType: string): void {
+    this.requirePermission(workspaceId, actor, this.recordViewKey(recordType));
+  }
+
+  private linkedRecipientEmails(workspaceId: string, links: readonly CrmMailThreadLink[]): string[] {
+    const out = new Set<string>();
+    for (const link of links) {
+      if (link.recordType === "contact") {
+        const row = this.contactRowVisible(workspaceId, link.recordId);
+        if (row) for (const email of this.contactAutoLinkEmails(workspaceId, row)) out.add(email);
+      } else if (link.recordType === "deal") {
+        const deal = this.dealRowHome(workspaceId, link.recordId);
+        const contactId = deal ? nullableStr(deal.contact_id) : null;
+        const row = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+        if (row) for (const email of this.contactAutoLinkEmails(workspaceId, row)) out.add(email);
+      }
+    }
+    return [...out];
+  }
+
   linkMailThread(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmMailThreadLink {
     requireWritable(actor);
     requirePerson(actor, "link CRM mail");
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.edit");
     const checked = validateMailThreadLinkInput(payload);
     if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the mail link.", checked.errors);
     const value = checked.value;
@@ -7232,8 +7771,10 @@ export class CrmManager {
       value.recordType === "deal" ? this.dealRowHome(workspaceId, value.recordId) :
       this.quoteRowHome(workspaceId, value.recordId);
     if (!exists) throw new CrmError(404, "CRM record not found in this workspace.");
+    this.requireViewRecordPermission(workspaceId, actor, value.recordType);
     const at = this.now();
     this.upsertThreadLink(workspaceId, actor.id, value.mailbox, value.threadKey, value.recordType, value.recordId, value.subject, value.folder, value.uid, value.lastAt || at);
+    this.markThreadSuggestionLinked(workspaceId, value.mailbox, value.threadKey);
     const row = this.get(
       "SELECT * FROM crm_mail_thread_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = ? AND record_id = ? AND deleted_at IS NULL",
       workspaceId, value.mailbox, value.threadKey, value.recordType, value.recordId,
@@ -7247,9 +7788,25 @@ export class CrmManager {
     requireWritable(actor);
     requirePerson(actor, "unlink CRM mail");
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.edit");
+    if (linkId.startsWith("legacy:")) {
+      const legacyId = linkId.slice("legacy:".length);
+      const legacy = isCrmId(legacyId) ? this.get("SELECT * FROM crm_mail_links WHERE id = ? AND workspace_id = ?", legacyId, workspaceId) : undefined;
+      if (!legacy) throw new CrmError(404, "Mail link not found in this workspace.");
+      if (!isAdmin(actor) && str(legacy.created_by) !== actor.id) throw new CrmError(403, "Only the person who linked this thread or an admin can remove the link.");
+      const at = this.now();
+      this.run("DELETE FROM crm_mail_links WHERE id = ?", legacyId);
+      this.run(
+        "UPDATE crm_mail_thread_links SET deleted_at = ? WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = 'contact' AND record_id = ? AND deleted_at IS NULL",
+        at, workspaceId, str(legacy.mailbox), str(legacy.thread_key), str(legacy.contact_id),
+      );
+      this.audit(workspaceId, "mail_unlink", "contact", str(legacy.contact_id), actor, "Removed mail link");
+      return { ok: true };
+    }
     const row = isCrmId(linkId) ? this.get("SELECT * FROM crm_mail_thread_links WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", linkId, workspaceId) : undefined;
     if (!row) throw new CrmError(404, "Mail link not found in this workspace.");
     if (!isAdmin(actor) && str(row.created_by) !== actor.id) throw new CrmError(403, "Only the person who linked this thread or an admin can remove the link.");
+    this.requireViewRecordPermission(workspaceId, actor, str(row.record_type));
     const at = this.now();
     this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE id = ?", at, linkId);
     if (str(row.record_type) === "contact") {
@@ -7258,6 +7815,7 @@ export class CrmManager {
         workspaceId, str(row.mailbox), str(row.thread_key), str(row.record_id),
       );
     }
+    this.audit(workspaceId, "mail_unlink", str(row.record_type) as CrmRecordType, str(row.record_id), actor, "Removed mail link");
     return { ok: true };
   }
 
@@ -7273,6 +7831,7 @@ export class CrmManager {
   mailAccountStatus(workspaceId: string, actor: CrmActor): CrmMailAccountStatus {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.view");
     const syncIntervalMinutes = this.settingsOf(workspaceId).mailSyncIntervalMinutes;
     if (!this.mail) return { connected: false, accounts: [], error: "Mail is not available on this engine.", syncIntervalMinutes };
     try {
@@ -7318,11 +7877,140 @@ export class CrmManager {
     }
   }
 
+  private stopCampaignsForEmail(workspaceId: string, email: string, at: number, skipRecipientId = ""): void {
+    const normalized = normalizeEmail(email);
+    if (!normalized) return;
+    const rows = this.all(
+      "SELECT id, event_id, status FROM crm_campaign_recipients WHERE workspace_id = ? AND lower(email) = lower(?) AND status IN ('queued', 'sent') AND id <> ?",
+      workspaceId, normalized, skipRecipientId,
+    );
+    for (const row of rows) {
+      if (str(row.status) === "queued") {
+        this.run("UPDATE crm_campaign_recipients SET status = 'stopped', error = 'Stopped after a reply.', updated_at = ? WHERE id = ? AND status = 'queued'", at, str(row.id));
+        if (str(row.event_id)) this.run("UPDATE crm_email_events SET deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'", at, at, str(row.event_id));
+      } else {
+        this.run("UPDATE crm_campaign_recipients SET status = 'replied', updated_at = ? WHERE id = ? AND status = 'sent'", at, str(row.id));
+      }
+    }
+  }
+
+  private applyReplyToRecords(
+    workspaceId: string,
+    actor: CrmActor,
+    links: readonly CrmMailThreadLink[],
+    context: { contactId?: string | null; dealId?: string | null; email?: string; subject?: string },
+  ): void {
+    const at = this.now();
+    const contactIds = new Set<string>();
+    const dealIds = new Set<string>();
+    const otherLinks: CrmMailThreadLink[] = [];
+    if (context.contactId) contactIds.add(context.contactId);
+    if (context.dealId) dealIds.add(context.dealId);
+    for (const link of links) {
+      if (link.recordType === "contact") contactIds.add(link.recordId);
+      if (link.recordType === "deal") dealIds.add(link.recordId);
+      if (link.recordType === "company" || link.recordType === "quote") otherLinks.push(link);
+    }
+    const summary = context.subject ? `Reply received: ${context.subject}` : "Reply received";
+    for (const link of otherLinks) {
+      this.audit(workspaceId, "mail_reply", link.recordType as CrmRecordType, link.recordId, actor, summary);
+    }
+    for (const contactId of contactIds) {
+      const row = this.contactRowHome(workspaceId, contactId);
+      if (!row) continue;
+      this.run("UPDATE crm_contacts SET reply_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, contactId);
+      this.audit(workspaceId, "mail_reply", "contact", contactId, actor, summary);
+    }
+    for (const dealId of dealIds) {
+      const row = this.dealRowHome(workspaceId, dealId);
+      if (!row) continue;
+      const deal = rowToDeal(row);
+      const pipeline = deal.pipelineId ? this.pipelinesOf(workspaceId).find((item) => item.id === deal.pipelineId) : null;
+      const replyStageId = pipeline?.replyStageId ?? "";
+      const replyStage = replyStageId && pipeline?.stages.some((stage) => stage.id === replyStageId) ? replyStageId : "";
+      const move = Boolean(replyStage) && !deal.outcome && deal.stageId !== replyStage;
+      if (move) {
+        const oldStage = this.stageName(deal.stageId) || "Previous";
+        const newStage = this.stageName(replyStage) || "Reply received";
+        this.run(
+          "UPDATE crm_deals SET reply_at = ?, last_activity_at = ?, stage_id = ?, stage_entered_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+          at, at, replyStage, at, actor.id, at, dealId,
+        );
+        this.recordDealHistory(workspaceId, dealId, "stage", oldStage, newStage, actor);
+        this.audit(workspaceId, "mail_reply", "deal", dealId, actor, `${summary} · ${oldStage} → ${newStage}`);
+      } else {
+        this.run(
+          "UPDATE crm_deals SET reply_at = ?, last_activity_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?",
+          at, at, actor.id, at, dealId,
+        );
+        this.audit(workspaceId, "mail_reply", "deal", dealId, actor, summary);
+      }
+    }
+  }
+
+  private async autoLinkThreads(
+    workspaceId: string,
+    actor: CrmActor,
+    account: string,
+    folderPath: string,
+    messages: readonly { uid: number; from: string; to: string[]; subject: string; date: string | null; unread: boolean; messageId?: string; inReplyTo?: string; references?: string[] }[],
+  ): Promise<void> {
+    const groups = new Map<string, typeof messages[number][]>();
+    for (const summary of messages) {
+      const key = crmThreadKey(summary as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+      if (!key) continue;
+      const list = groups.get(key) ?? [];
+      list.push(summary);
+      groups.set(key, list);
+    }
+    const at = this.now();
+    for (const [key, group] of groups) {
+      const prior = this.threadSuggestion(workspaceId, account, key);
+      if (prior && prior.state !== "none") continue;
+      if (this.threadLinksFor(workspaceId, account, key).length) continue;
+      const latest = [...group].sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "") || b.uid - a.uid)[0]!;
+      const addresses = new Set<string>();
+      for (const summary of group) {
+        const from = this.senderEmail(summary.from);
+        if (from && from !== account.toLowerCase()) addresses.add(from);
+        for (const item of summary.to ?? []) {
+          const email = normalizeEmail(item);
+          if (email && email !== account.toLowerCase()) addresses.add(email);
+        }
+      }
+      const candidates = this.findAutoLinkCandidates(workspaceId, [...addresses], actor);
+      const rawFrom = latest.from || "";
+      const fromMatch = rawFrom.match(/<([^>]+)>/);
+      const senderEmail = normalizeEmail(fromMatch ? fromMatch[1] : rawFrom);
+      const senderName = rawFrom.replace(/<[^>]+>/, "").replace(/"/g, "").trim();
+      if (candidates.length === 1) {
+        const only = candidates[0]!;
+        const recordExists = only.recordType === "contact"
+          ? this.contactRowVisible(workspaceId, only.recordId)
+          : this.dealRowHome(workspaceId, only.recordId);
+        if (recordExists) {
+          this.upsertThreadLink(workspaceId, actor.id, account, key, only.recordType, only.recordId, latest.subject, folderPath, latest.uid, at);
+          this.audit(workspaceId, "mail_auto_link", only.recordType, only.recordId, actor, latest.subject ? `Auto-linked mail: ${latest.subject}` : "Auto-linked mail thread");
+          this.saveThreadSuggestion(workspaceId, account, key, { state: "linked", candidates, subject: latest.subject, senderName, senderEmail });
+          continue;
+        }
+      }
+      this.saveThreadSuggestion(workspaceId, account, key, {
+        state: candidates.length > 1 ? "chooser" : "none",
+        candidates,
+        subject: latest.subject,
+        senderName,
+        senderEmail,
+      });
+    }
+  }
+
   private async reconcileInbound(
     workspaceId: string,
     account: string,
     folderPath: string,
     messages: readonly { uid: number; from: string; to: string[]; subject: string; date: string | null; unread: boolean; messageId?: string; inReplyTo?: string; references?: string[] }[],
+    actor: CrmActor,
   ): Promise<{ replies: number; failures: number }> {
     let replies = 0;
     let failures = 0;
@@ -7357,35 +8045,60 @@ export class CrmManager {
       }
       const key = crmThreadKey(summary as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
       const refs = [summary.inReplyTo ?? "", ...(summary.references ?? []), summary.messageId ?? ""].map((item) => this.normalizeMessageId(item)).filter(Boolean);
+      let matchedEvent = false;
       for (const event of events) {
         if (event.status !== "sent") continue;
         const messageKey = this.normalizeMessageId(event.messageId);
         const matches = event.threadKey === key || (messageKey !== "" && (refs.includes(messageKey) || this.normalizeMessageId(summary.inReplyTo) === messageKey));
         if (!matches) continue;
+        if (event.toAddresses.length && !event.toAddresses.some((address) => normalizeEmail(address) === sender)) continue;
         this.run("UPDATE crm_email_events SET status = 'reply_received', updated_at = ? WHERE id = ? AND status = 'sent'", at, event.id);
         event.status = "reply_received";
         this.emitWebhookEvent(workspaceId, "mail.reply_received", this.mailWebhookRecord({ ...event, status: "reply_received", updatedAt: at }));
         replies += 1;
+        matchedEvent = true;
         if (event.campaignRecipientId) {
           this.run("UPDATE crm_campaign_recipients SET status = 'replied', updated_at = ? WHERE id = ? AND status IN ('queued', 'sent')", at, event.campaignRecipientId);
         }
-        const email = event.toAddresses[0] ?? "";
-        if (email) {
-          const queued = this.all(
-            "SELECT id, event_id FROM crm_campaign_recipients WHERE workspace_id = ? AND lower(email) = lower(?) AND status = 'queued' AND id <> ?",
-            workspaceId, email, event.campaignRecipientId ?? "",
-          );
-          for (const row of queued) {
-            this.run("UPDATE crm_campaign_recipients SET status = 'stopped', error = 'Stopped after a reply.', updated_at = ? WHERE id = ? AND status = 'queued'", at, str(row.id));
-            if (str(row.event_id)) this.run("UPDATE crm_email_events SET deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'", at, at, str(row.event_id));
-          }
-        }
+        const links = this.linksFromEvent(workspaceId, event);
+        const emails = new Set<string>([sender, ...event.toAddresses.map((item) => normalizeEmail(item)), ...this.linkedRecipientEmails(workspaceId, links)].filter(Boolean));
+        for (const email of emails) this.stopCampaignsForEmail(workspaceId, email, at, event.campaignRecipientId ?? "");
+        this.applyReplyToRecords(workspaceId, actor, links, { contactId: event.contactId, dealId: event.dealId, email: sender, subject: event.subject || summary.subject });
       }
+      if (matchedEvent) continue;
+      const links = this.threadLinksFor(workspaceId, account, key);
+      if (!links.length) continue;
+      const linkedEmails = this.linkedRecipientEmails(workspaceId, links);
+      if (linkedEmails.length && !linkedEmails.includes(sender)) continue;
+      const messageId = summary.messageId?.trim() || `inbound:${folderPath}:${summary.uid}`;
+      const messageKey = this.normalizeMessageId(messageId);
+      const existingInbound = this.get(
+        "SELECT id FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND direction = 'inbound' AND lower(message_id) = ? AND deleted_at IS NULL LIMIT 1",
+        workspaceId, account, key, messageKey,
+      );
+      if (existingInbound) continue;
+      const pick = (recordType: CrmMailRecordType) => links.find((link) => link.recordType === recordType)?.recordId ?? null;
+      const eventId = randomUUID();
+      this.run(
+        `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, cc_addresses, contact_id, company_id, deal_id, quote_id, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'inbound', 'reply_received', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        eventId, workspaceId, account, key, messageId, summary.subject || "", sender, JSON.stringify((summary.to ?? []).map((item) => normalizeEmail(item)).filter(Boolean)), "[]",
+        pick("contact"), pick("company"), pick("deal"), pick("quote"), actor.id, at, at,
+      );
+      const row = this.get("SELECT * FROM crm_email_events WHERE id = ?", eventId);
+      if (row) {
+        const event = rowToMailEvent(row);
+        this.emitWebhookEvent(workspaceId, "mail.reply_received", this.mailWebhookRecord(event));
+      }
+      replies += 1;
+      const emails = new Set<string>([sender, ...linkedEmails].map((item) => normalizeEmail(item)).filter(Boolean));
+      for (const email of emails) this.stopCampaignsForEmail(workspaceId, email, at);
+      this.applyReplyToRecords(workspaceId, actor, links, { contactId: pick("contact"), dealId: pick("deal"), email: sender, subject: summary.subject });
     }
     return { replies, failures };
   }
 
-  private async syncMailAccounts(workspaceId: string): Promise<{ accounts: number; replies: number; failures: number; notice?: string }> {
+  private async syncMailAccounts(workspaceId: string, actor: CrmActor): Promise<{ accounts: number; replies: number; failures: number; notice?: string }> {
     if (!this.mail) return { accounts: 0, replies: 0, failures: 0 };
     let status: ReturnType<CrmMailTransport["status"]>;
     try { status = this.mail.status(); } catch { return { accounts: 0, replies: 0, failures: 0 }; }
@@ -7397,7 +8110,8 @@ export class CrmManager {
         if (!inbox) continue;
         const page = await this.mail.messages(account, { mailbox: inbox, limit: 50 }, {});
         accounts += 1;
-        const result = await this.reconcileInbound(workspaceId, account, inbox, page.messages);
+        await this.autoLinkThreads(workspaceId, actor, account, inbox, page.messages);
+        const result = await this.reconcileInbound(workspaceId, account, inbox, page.messages, actor);
         replies += result.replies;
         failures += result.failures;
       } catch (error) {
@@ -7410,8 +8124,9 @@ export class CrmManager {
   async syncMail(workspaceId: string, actor: CrmActor): Promise<{ ok: true; accounts: number; replies: number; failures: number; notice?: string }> {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.edit");
     await this.processDueCampaigns(workspaceId);
-    return { ok: true, ...(await this.syncMailAccounts(workspaceId)) };
+    return { ok: true, ...(await this.syncMailAccounts(workspaceId, actor)) };
   }
 
   async listMail(
@@ -7421,6 +8136,7 @@ export class CrmManager {
   ): Promise<CrmMailView> {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.view");
     await this.processDueCampaigns(workspaceId);
     const view: CrmMailViewName = (["inbox", "drafts", "outbox", "sent", "trash"] as const).includes(query.view as CrmMailViewName) ? (query.view as CrmMailViewName) : "inbox";
     const all = query.all === true || query.all === "1" || query.all === "true";
@@ -7462,7 +8178,7 @@ export class CrmManager {
         if (!folderPath) continue;
         const page = await this.mail.messages(account, { mailbox: folderPath, limit: Math.max(limit, 50) }, {});
         if (view === "inbox") {
-          const result = await this.reconcileInbound(workspaceId, account, folderPath, page.messages);
+          const result = await this.reconcileInbound(workspaceId, account, folderPath, page.messages, actor);
           if (result.failures) notice = "A delivery failure was recorded in the mail events.";
         }
         for (const summary of page.messages) {
@@ -7503,6 +8219,7 @@ export class CrmManager {
   ): Promise<CrmMailThreadDetail> {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "mail.view");
     if (!this.mail) throw new CrmError(503, "Mail is not available on this engine.");
     const account = normalizeEmail(query.account);
     if (!isValidEmail(account)) throw new CrmError(400, "Choose a connected mailbox.");
@@ -7518,6 +8235,11 @@ export class CrmManager {
     const computed = crmThreadKey(full as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
     const threadKey = typeof query.threadKey === "string" && query.threadKey.trim() ? query.threadKey.trim().slice(0, 300) : (computed.startsWith("uid:") ? computed : computed);
     const links = this.threadLinksFor(workspaceId, account, threadKey);
+    const effectiveThread = this.effectivePermissions(workspaceId, actor).permissions;
+    for (const link of links) {
+      const viewKey = this.recordViewKey(link.recordType);
+      if (!crmHasPermission(effectiveThread, viewKey)) throw new CrmError(403, `You do not have permission to view this CRM record. Missing right: ${viewKey}.`);
+    }
     const labels = this.threadLabels(workspaceId, account, threadKey);
     const eventRows = this.all(
       "SELECT * FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
@@ -8536,7 +9258,7 @@ export class CrmManager {
       return;
     }
     if (path.startsWith("/api/crm/mail")) {
-      if (path.endsWith("/compose")) need("mail.create");
+      if (path.endsWith("/compose") || path === "/api/crm/mail/sent") need("mail.create");
       else if (path.endsWith("/approve") || path.includes("/links") || path.endsWith("/labels") || path.endsWith("/sync") || path === "/api/crm/mail/add" || path === "/api/crm/mail/undo") need("mail.edit");
       else need("mail.view");
       return;

@@ -1149,6 +1149,36 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         ctx.json(res, 200, { thread });
         return;
       }
+      if (path === "/api/crm/mail/panel") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const params = ctx.url.searchParams;
+        const panel = await manager.mailPanel(
+          workspaceFrom(ctx),
+          {
+            account: params.get("account") ?? undefined,
+            folder: params.get("folder") ?? undefined,
+            uid: params.has("uid") ? Number(params.get("uid")) : 0,
+            threadKey: params.get("threadKey") ?? undefined,
+            from: params.get("from") ?? undefined,
+            to: params.get("to") ?? undefined,
+          },
+          actor,
+        );
+        ctx.json(res, 200, { panel });
+        return;
+      }
+      if (path === "/api/crm/mail/sent") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const payload = await body(ctx);
+        ctx.json(res, 200, manager.recordMailPageSent(workspaceFrom(ctx), payload, actor));
+        return;
+      }
       if (path === "/api/crm/mail/compose") {
         if (method !== "POST") {
           ctx.json(res, 405, { error: "Method not allowed." });
