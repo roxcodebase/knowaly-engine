@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 4;
+export const CRM_SCHEMA_VERSION = 5;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -33,6 +33,34 @@ export const CRM_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const CRM_MAX_QUOTE_ITEMS = 100;
 export const CRM_MAX_PRODUCT_STOCK_ROWS = 100;
 export const CRM_MAX_WAREHOUSE_LOCATIONS = 100;
+export const CRM_MAX_TEMPLATE_BODY_CHARS = 20000;
+export const CRM_MAX_CAMPAIGN_RECIPIENTS = 500;
+export const CRM_MAX_CAMPAIGN_DAILY_CAP = 1000;
+export const CRM_MAX_MAIL_TEXT_CHARS = 200000;
+export const CRM_MAIL_VIEWS = ["inbox", "drafts", "outbox", "sent", "trash"] as const;
+export type CrmMailViewName = (typeof CRM_MAIL_VIEWS)[number];
+export const CRM_MAIL_EVENT_STATUSES = ["queued", "sent", "failed", "reply_received"] as const;
+export type CrmMailEventStatus = (typeof CRM_MAIL_EVENT_STATUSES)[number];
+export const CRM_CAMPAIGN_STATUSES = ["draft", "approved", "paused", "stopped", "completed"] as const;
+export type CrmCampaignStatus = (typeof CRM_CAMPAIGN_STATUSES)[number];
+export const CRM_CAMPAIGN_RECIPIENT_STATUSES = ["queued", "sent", "failed", "replied", "stopped"] as const;
+export type CrmCampaignRecipientStatus = (typeof CRM_CAMPAIGN_RECIPIENT_STATUSES)[number];
+export const CRM_MAIL_RECORD_TYPES = ["contact", "company", "deal", "quote"] as const;
+export type CrmMailRecordType = (typeof CRM_MAIL_RECORD_TYPES)[number];
+export const CRM_TEMPLATE_VARIABLES = [
+  "person.name",
+  "person.email",
+  "person.phone",
+  "organisation.name",
+  "organisation.domain",
+  "lead.title",
+  "lead.amount",
+  "quote.number",
+  "quote.total",
+  "workspace.name",
+  "owner.name",
+] as const;
+export type CrmTemplateVariable = (typeof CRM_TEMPLATE_VARIABLES)[number];
 export const CRM_QUOTE_STATUSES = ["draft", "sent", "accepted", "rejected", "expired"] as const;
 export type CrmQuoteStatus = (typeof CRM_QUOTE_STATUSES)[number];
 export type CrmQuoteDiscountType = "amount" | "percent";
@@ -295,6 +323,185 @@ export type CrmAuditEntry = {
   source: string;
   summary: string;
   at: number;
+};
+
+export type CrmEmailTemplate = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  subject: string;
+  body: string;
+  category: string;
+  active: boolean;
+  isDefault: boolean;
+  ownerId: string | null;
+  tags: string[];
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  deletedAt: number | null;
+};
+
+export type CrmRenderedTemplate = {
+  subject: string;
+  body: string;
+  html: string;
+  variables: Record<string, string>;
+};
+
+export type CrmMailThreadLink = {
+  id: string;
+  workspaceId: string;
+  mailbox: string;
+  threadKey: string;
+  recordType: CrmMailRecordType;
+  recordId: string;
+  name: string;
+  subtitle: string;
+  createdBy: string;
+  createdAt: number;
+};
+
+export type CrmMailEvent = {
+  id: string;
+  workspaceId: string;
+  mailbox: string;
+  threadKey: string;
+  messageId: string;
+  direction: "outbound" | "inbound";
+  status: CrmMailEventStatus;
+  subject: string;
+  text: string;
+  fromAddress: string;
+  toAddresses: string[];
+  contactId: string | null;
+  companyId: string | null;
+  dealId: string | null;
+  quoteId: string | null;
+  templateId: string | null;
+  campaignId: string | null;
+  campaignRecipientId: string | null;
+  error: string;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type CrmMailAttachment = {
+  index: number;
+  filename: string;
+  contentType: string;
+  size: number;
+};
+
+export type CrmMailItem = {
+  account: string;
+  folder: string;
+  uid: number;
+  threadKey: string;
+  subject: string;
+  from: string;
+  to: string[];
+  date: string | null;
+  unread: boolean;
+  labels: string[];
+  links: CrmMailThreadLink[];
+  eventId?: string;
+  eventStatus?: CrmMailEventStatus;
+};
+
+export type CrmMailView = {
+  view: CrmMailViewName;
+  all: boolean;
+  accounts: string[];
+  connected: boolean;
+  notice?: string;
+  items: CrmMailItem[];
+  total: number;
+};
+
+export type CrmMailMessage = {
+  account: string;
+  folder: string;
+  uid: number;
+  threadKey: string;
+  from: string;
+  to: string[];
+  cc: string[];
+  replyTo: string[];
+  subject: string;
+  date: string | null;
+  unread: boolean;
+  text: string;
+  html: string;
+  attachments: CrmMailAttachment[];
+};
+
+export type CrmMailThreadDetail = {
+  message: CrmMailMessage;
+  messages: CrmMailItem[];
+  events: CrmMailEvent[];
+  links: CrmMailThreadLink[];
+  labels: string[];
+};
+
+export type CrmMailAccountStatus = {
+  connected: boolean;
+  accounts: string[];
+  error?: string;
+};
+
+export type CrmCampaignRecipient = {
+  id: string;
+  campaignId: string;
+  recipientType: "contact" | "deal";
+  recipientId: string;
+  contactId: string | null;
+  name: string;
+  email: string;
+  subject: string;
+  body: string;
+  html: string;
+  status: CrmCampaignRecipientStatus;
+  error: string;
+  eventId: string | null;
+  sentAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type CrmCampaign = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  templateId: string;
+  templateName: string;
+  mailbox: string;
+  sendAt: number | null;
+  dailyCap: number;
+  status: CrmCampaignStatus;
+  ownerId: string | null;
+  recipientsTotal: number;
+  recipientsQueued: number;
+  recipientsSent: number;
+  recipientsFailed: number;
+  recipientsReplied: number;
+  recipientsStopped: number;
+  approvedAt: number | null;
+  approvedBy: string;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  deletedAt: number | null;
+};
+
+export type CrmCampaignDetail = {
+  campaign: CrmCampaign;
+  recipients: CrmCampaignRecipient[];
 };
 
 export type CrmPermissions = {
@@ -1795,6 +2002,288 @@ export function validateMailLinkInput(
       lastAt,
     },
   };
+}
+
+export function escapeCrmHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function crmThreadKey(message: {
+  uid?: number;
+  messageId?: string;
+  inReplyTo?: string;
+  references?: readonly string[];
+}): string {
+  const normalize = (value: string | undefined) =>
+    value?.trim().replace(/^<|>$/gu, "").toLowerCase() ?? "";
+  const root = message.references?.[0] ?? message.inReplyTo ?? message.messageId;
+  const key = normalize(root);
+  return key ? `thread:${key}` : `uid:${message.uid ?? 0}`;
+}
+
+export function crmTemplateVariables(
+  subject: string,
+  body: string,
+): string[] {
+  const found: string[] = [];
+  const pattern = /\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}/g;
+  for (const source of [subject, body]) {
+    for (const match of source.matchAll(pattern)) {
+      const name = match[1] ?? "";
+      if (name && !found.includes(name)) found.push(name);
+    }
+  }
+  return found;
+}
+
+export function fillCrmTemplate(
+  subjectTemplate: string,
+  bodyTemplate: string,
+  context: Record<string, string>,
+): CrmRenderedTemplate {
+  const values: Record<string, string> = {};
+  for (const name of CRM_TEMPLATE_VARIABLES) values[name] = context[name] ?? "";
+  for (const key of Object.keys(context)) {
+    if (!(key in values)) values[key] = context[key] ?? "";
+  }
+  const replace = (text: string, oneLine: boolean) =>
+    text.replace(/\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}/g, (match, rawKey: string) => {
+      if (!(rawKey in values)) return match;
+      const value = values[rawKey] ?? "";
+      return oneLine ? value.replace(/[\r\n]+/g, " ") : value;
+    });
+  const subject = replace(subjectTemplate, true).replace(/[\r\n]+/g, " ").trim();
+  const body = replace(bodyTemplate, false);
+  const html = `<div>${body
+    .split(/\r?\n/)
+    .map((line) => escapeCrmHtml(line))
+    .join("<br>")}</div>`;
+  return { subject, body, html, variables: values };
+}
+
+export type EmailTemplateInput = {
+  name: string;
+  subject: string;
+  body: string;
+  category: string;
+  active: boolean;
+  isDefault: boolean;
+  ownerId: string | null;
+  tags: string[];
+};
+
+export function validateEmailTemplateInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: EmailTemplateInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add a template name.";
+  if (name.length > CRM_MAX_NAME_CHARS) errors.name = `Name must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+  const subject = typeof raw.subject === "string" ? raw.subject.replace(/[\r\n]+/g, " ").trim() : "";
+  if (!subject) errors.subject = "Add a subject.";
+  if (subject.length > 500) errors.subject = "Subject must be at most 500 characters.";
+  const body = typeof raw.body === "string" ? raw.body : "";
+  if (!body.trim()) errors.body = "Add a body.";
+  if (body.length > CRM_MAX_TEMPLATE_BODY_CHARS) errors.body = `Body must be at most ${CRM_MAX_TEMPLATE_BODY_CHARS} characters.`;
+  const category = typeof raw.category === "string" ? raw.category.replace(/\s+/g, " ").trim().slice(0, 80) : "";
+  for (const variable of crmTemplateVariables(subject, body)) {
+    if (!(CRM_TEMPLATE_VARIABLES as readonly string[]).includes(variable)) {
+      errors.variables = `Unknown variable: {{${variable}}}.`;
+      break;
+    }
+  }
+  const active = !(raw.active === false || raw.active === "false" || raw.active === 0 || raw.active === "0");
+  const isDefault = raw.isDefault === true || raw.isDefault === "true" || raw.isDefault === 1;
+  let ownerId: string | null = null;
+  if (raw.ownerId !== undefined && raw.ownerId !== null && raw.ownerId !== "") {
+    if (isCrmId(raw.ownerId)) ownerId = raw.ownerId;
+    else errors.ownerId = "Choose a valid owner.";
+  }
+  const tags = normalizeTags(raw.tags);
+  if (tags.error) errors.tags = tags.error;
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { name, subject, body, category, active, isDefault, ownerId, tags: tags.tags } };
+}
+
+export type MailComposeInput = {
+  account: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  text: string;
+  html: string;
+  contactId: string | null;
+  dealId: string | null;
+  companyId: string | null;
+  quoteId: string | null;
+  templateId: string | null;
+  replyToUid: number | null;
+  replyAll: boolean;
+  folder: string;
+  threadKey: string;
+};
+
+export function validateMailComposeInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: MailComposeInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const list = (value: unknown, label: string) => {
+    const out: string[] = [];
+    if (value === undefined || value === null || value === "") return out;
+    const items = Array.isArray(value) ? value : typeof value === "string" ? value.split(/[,;\n]/) : [];
+    if (!Array.isArray(value) && typeof value !== "string") {
+      errors[label] = "Send a list of email addresses.";
+      return out;
+    }
+    for (const item of items) {
+      const email = normalizeEmail(item);
+      if (!email) continue;
+      if (!isValidEmail(email)) {
+        errors[label] = `Enter valid email addresses in ${label}.`;
+        return [];
+      }
+      if (!out.includes(email)) out.push(email);
+    }
+    if (out.length > 50) errors[label] = "Use at most 50 addresses.";
+    return out;
+  };
+  const account = normalizeEmail(raw.account);
+  if (!isValidEmail(account)) errors.account = "Choose a connected mailbox.";
+  const to = list(raw.to, "to");
+  const cc = list(raw.cc, "cc");
+  const bcc = list(raw.bcc, "bcc");
+  const replyToUid = typeof raw.replyToUid === "number" && Number.isFinite(raw.replyToUid) && raw.replyToUid > 0 ? Math.trunc(raw.replyToUid) : null;
+  const subject = typeof raw.subject === "string" ? raw.subject.replace(/[\r\n]+/g, " ").trim() : "";
+  if (subject.length > 500) errors.subject = "Subject must be at most 500 characters.";
+  const text = typeof raw.text === "string" ? raw.text : "";
+  if (text.length > CRM_MAX_MAIL_TEXT_CHARS) errors.text = "Message is too long.";
+  const html = typeof raw.html === "string" ? raw.html : "";
+  if (html.length > CRM_MAX_MAIL_TEXT_CHARS) errors.html = "HTML is too long.";
+  const optionalId = (key: string, label: string) => {
+    const value = raw[key];
+    if (value === undefined || value === null || value === "") return null;
+    if (!isCrmId(value)) {
+      errors[key] = `Choose a valid ${label}.`;
+      return null;
+    }
+    return value;
+  };
+  const contactId = optionalId("contactId", "person");
+  const dealId = optionalId("dealId", "lead");
+  const companyId = optionalId("companyId", "organisation");
+  const quoteId = optionalId("quoteId", "quote");
+  const templateId = optionalId("templateId", "template");
+  const folder = typeof raw.folder === "string" && raw.folder.trim() ? raw.folder.trim().slice(0, 200) : "INBOX";
+  const threadKey = typeof raw.threadKey === "string" ? raw.threadKey.trim().slice(0, 300) : "";
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      account, to, cc, bcc, subject, text, html, contactId, dealId, companyId, quoteId, templateId,
+      replyToUid, replyAll: raw.replyAll === true, folder, threadKey,
+    },
+  };
+}
+
+export type MailThreadLinkInput = {
+  mailbox: string;
+  threadKey: string;
+  folder: string;
+  uid: number;
+  subject: string;
+  lastAt: number;
+  recordType: CrmMailRecordType;
+  recordId: string;
+};
+
+export function validateMailThreadLinkInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: MailThreadLinkInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const mailbox = normalizeEmail(raw.mailbox);
+  if (!mailbox || !isValidEmail(mailbox)) errors.mailbox = "Choose a mailbox first.";
+  const threadKey = typeof raw.threadKey === "string" ? raw.threadKey.trim() : "";
+  if (!threadKey || threadKey.length > 300) errors.threadKey = "This thread has no thread key.";
+  const folder = typeof raw.folder === "string" && raw.folder.trim() ? raw.folder.trim().slice(0, 200) : "INBOX";
+  const uid = typeof raw.uid === "number" && Number.isFinite(raw.uid) ? Math.max(0, Math.trunc(raw.uid)) : 0;
+  const subject = typeof raw.subject === "string" ? raw.subject.replace(/\s+/g, " ").trim().slice(0, CRM_MAX_TEXT_CHARS) : "";
+  const lastAt = typeof raw.lastAt === "number" && Number.isFinite(raw.lastAt) ? Math.trunc(raw.lastAt) : 0;
+  const rawType = raw.recordType === "person" ? "contact" : raw.recordType === "organisation" ? "company" : raw.recordType === "lead" ? "deal" : raw.recordType;
+  const recordType = (CRM_MAIL_RECORD_TYPES as readonly unknown[]).includes(rawType) ? (rawType as CrmMailRecordType) : null;
+  if (!recordType) errors.recordType = "Choose a person, organisation, lead or quote.";
+  const recordId = isCrmId(raw.recordId) ? raw.recordId : "";
+  if (!recordId) errors.recordId = "Choose a valid CRM record.";
+  if (Object.keys(errors).length || !recordType || !recordId) return { ok: false, errors };
+  return { ok: true, value: { mailbox, threadKey, folder, uid, subject, lastAt, recordType, recordId } };
+}
+
+export type CampaignRecipientInput = { recipientType: "contact" | "deal"; recipientId: string };
+
+export type CampaignInput = {
+  name: string;
+  templateId: string;
+  mailbox: string;
+  recipients: CampaignRecipientInput[];
+  sendAt: number | null;
+  dailyCap: number;
+};
+
+export function validateCampaignInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: CampaignInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add a campaign name.";
+  if (name.length > CRM_MAX_NAME_CHARS) errors.name = `Name must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+  const templateId = raw.templateId;
+  if (!isCrmId(templateId)) errors.templateId = "Choose an active template.";
+  const mailbox = normalizeEmail(raw.mailbox);
+  if (mailbox && !isValidEmail(mailbox)) errors.mailbox = "Choose a valid mailbox.";
+  let sendAt: number | null = null;
+  if (raw.sendAt !== undefined && raw.sendAt !== null && raw.sendAt !== "") {
+    const parsed = typeof raw.sendAt === "number" ? raw.sendAt : Date.parse(String(raw.sendAt));
+    if (!Number.isFinite(parsed)) errors.sendAt = "Choose a valid send time.";
+    else sendAt = Math.trunc(parsed);
+  }
+  const capRaw = raw.dailyCap === undefined || raw.dailyCap === null || raw.dailyCap === "" ? 100 : Number(raw.dailyCap);
+  const dailyCap = Number.isFinite(capRaw) ? Math.trunc(capRaw) : NaN;
+  if (!Number.isInteger(dailyCap) || dailyCap < 1 || dailyCap > CRM_MAX_CAMPAIGN_DAILY_CAP) errors.dailyCap = `Use a daily cap from 1 to ${CRM_MAX_CAMPAIGN_DAILY_CAP}.`;
+  const list = raw.recipients;
+  const recipients: CampaignRecipientInput[] = [];
+  const seen = new Set<string>();
+  if (list !== undefined && !Array.isArray(list)) errors.recipients = "Send recipients as a list.";
+  else if (Array.isArray(list)) {
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errors.recipients = "Choose valid recipients.";
+        break;
+      }
+      const item = entry as Record<string, unknown>;
+      const typeRaw = item.type ?? item.recipientType;
+      const idRaw = item.id ?? item.recipientId;
+      const type = typeRaw === "person" || typeRaw === "contact" ? "contact" : typeRaw === "lead" || typeRaw === "deal" ? "deal" : null;
+      if (!type || !isCrmId(idRaw)) {
+        errors.recipients = "Choose valid people or leads.";
+        break;
+      }
+      const key = `${type}:${idRaw}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      recipients.push({ recipientType: type, recipientId: idRaw });
+      if (recipients.length > CRM_MAX_CAMPAIGN_RECIPIENTS) {
+        errors.recipients = `Use at most ${CRM_MAX_CAMPAIGN_RECIPIENTS} recipients.`;
+        break;
+      }
+    }
+  }
+  if (Object.keys(errors).length || typeof templateId !== "string" || !Number.isInteger(dailyCap)) return { ok: false, errors };
+  return { ok: true, value: { name, templateId, mailbox, recipients, sendAt, dailyCap } };
 }
 
 export function contactDisplayName(

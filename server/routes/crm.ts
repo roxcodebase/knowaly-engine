@@ -765,6 +765,229 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         return;
       }
 
+      // Email templates (A7)
+      if (path === "/api/crm/templates") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listTemplates(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx, 64 * 1024);
+          const template = manager.saveTemplate(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, template });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/templates/preview") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const payload = await body(ctx, 64 * 1024);
+        const preview = manager.previewTemplate(workspaceFrom(ctx), payload, actor);
+        ctx.json(res, 200, { ok: true, preview });
+        return;
+      }
+      if (path.startsWith("/api/crm/templates/")) {
+        const id = itemId(path, "/api/crm/templates");
+        if (!id) throw new CrmError(404, "Template not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { template: manager.getTemplate(workspaceId, id, actor) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx, 64 * 1024);
+          const template = manager.saveTemplate(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, template });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeTemplate(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // CRM mail (A7), using the Module 3 mail adapter
+      if (path === "/api/crm/mail/accounts") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        ctx.json(res, 200, { status: manager.mailAccountStatus(workspaceFrom(ctx), actor) });
+        return;
+      }
+      if (path === "/api/crm/mail") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const params = ctx.url.searchParams;
+        const mail = await manager.listMail(
+          workspaceFrom(ctx),
+          {
+            view: params.get("view") ?? undefined,
+            all: params.get("all") ?? undefined,
+            mailbox: params.get("mailbox") ?? undefined,
+            q: params.get("q") ?? undefined,
+            label: params.get("label") ?? undefined,
+            limit: params.has("limit") ? Number(params.get("limit")) : undefined,
+          },
+          actor,
+        );
+        ctx.json(res, 200, { mail });
+        return;
+      }
+      if (path === "/api/crm/mail/message") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const params = ctx.url.searchParams;
+        const thread = await manager.getMailThread(
+          workspaceFrom(ctx),
+          {
+            account: params.get("account") ?? undefined,
+            folder: params.get("folder") ?? undefined,
+            uid: params.has("uid") ? Number(params.get("uid")) : 0,
+            threadKey: params.get("threadKey") ?? undefined,
+          },
+          actor,
+        );
+        ctx.json(res, 200, { thread });
+        return;
+      }
+      if (path === "/api/crm/mail/compose") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const payload = await body(ctx, 256 * 1024);
+        const event = await manager.composeMail(workspaceFrom(ctx), payload, actor);
+        ctx.json(res, 201, { ok: true, event });
+        return;
+      }
+      if (path.startsWith("/api/crm/mail/outbox/") && path.endsWith("/approve")) {
+        const id = path.slice("/api/crm/mail/outbox/".length, -"/approve".length);
+        if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Queued mail not found.");
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        await body(ctx);
+        const event = await manager.approveMailSend(workspaceFrom(ctx), id, actor);
+        ctx.json(res, 200, { ok: event.status !== "failed", event });
+        return;
+      }
+      if (path === "/api/crm/mail/links") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const payload = await body(ctx);
+        const link = manager.linkMailThread(workspaceFrom(ctx), payload, actor);
+        ctx.json(res, 201, { ok: true, link });
+        return;
+      }
+      if (path.startsWith("/api/crm/mail/links/")) {
+        const id = itemId(path, "/api/crm/mail/links");
+        if (!id) throw new CrmError(404, "Mail link not found.");
+        if (method !== "DELETE") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        ctx.json(res, 200, manager.unlinkMailThread(workspaceFrom(ctx), id, actor));
+        return;
+      }
+      if (path === "/api/crm/mail/labels") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const payload = await body(ctx);
+        const labels = manager.setMailLabels(workspaceFrom(ctx), payload, actor);
+        ctx.json(res, 200, { ok: true, labels });
+        return;
+      }
+      if (path === "/api/crm/mail/sync") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        await body(ctx);
+        ctx.json(res, 200, await manager.syncMail(workspaceFrom(ctx), actor));
+        return;
+      }
+
+      // Campaigns (A7)
+      if (path === "/api/crm/campaigns") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: await manager.listCampaigns(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx, 256 * 1024);
+          const detail = await manager.saveCampaign(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, detail });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/campaigns/")) {
+        const rest = path.slice("/api/crm/campaigns/".length);
+        const workspaceId = workspaceFrom(ctx);
+        if (rest.endsWith("/approve")) {
+          const id = rest.slice(0, -"/approve".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Campaign not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const payload = await body(ctx);
+          if (payload.approved !== true) throw new CrmError(400, "Approve the recipient list first.");
+          const detail = await manager.approveCampaign(workspaceId, id, actor);
+          ctx.json(res, 200, { ok: true, detail });
+          return;
+        }
+        if (rest.endsWith("/status")) {
+          const id = rest.slice(0, -"/status".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Campaign not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const payload = await body(ctx);
+          const detail = await manager.setCampaignStatus(workspaceId, id, payload.action, actor);
+          ctx.json(res, 200, { ok: true, detail });
+          return;
+        }
+        const id = itemId(path, "/api/crm/campaigns");
+        if (!id) throw new CrmError(404, "Campaign not found.");
+        if (method === "GET") {
+          ctx.json(res, 200, { detail: await manager.getCampaign(workspaceId, id, actor) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx, 256 * 1024);
+          const detail = await manager.saveCampaign(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, detail });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, await manager.removeCampaign(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
       // Mail quick-add
       if (path === "/api/crm/mail/lookup") {
         if (method !== "GET") {

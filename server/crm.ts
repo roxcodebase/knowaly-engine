@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { DATA_DIR } from "./config.ts";
 import { buildQuotePdf } from "./crm-pdf.ts";
+import type { CrmMailTransport } from "./crm-mail.ts";
 import {
   CRM_CSV_COLUMNS,
   CRM_DEFAULT_CURRENCY,
@@ -32,9 +33,12 @@ import {
   contactDisplayName,
   csvColumn,
   crmPermissions,
+  crmThreadKey,
+  fillCrmTemplate,
   formatMinorInput,
   formatSignedMinorInput,
   isCrmId,
+  isValidEmail,
   normalizeCsvHeader,
   normalizeCurrency,
   normalizeDate,
@@ -43,8 +47,12 @@ import {
   parseCsv,
   parseMoneyInput,
   toCsv,
+  validateCampaignInput,
   validateCompanyInput,
   validateContactInput,
+  validateEmailTemplateInput,
+  validateMailComposeInput,
+  validateMailThreadLinkInput,
   validateDealInput,
   validateMailLinkInput,
   validateNoteInput,
@@ -60,7 +68,24 @@ import {
   type CrmActivityParticipant,
   type CrmActivityRelation,
   type CrmAuditEntry,
+  type CrmCampaign,
+  type CrmCampaignDetail,
+  type CrmCampaignRecipient,
+  type CrmCampaignRecipientStatus,
+  type CrmCampaignStatus,
+  type CrmEmailTemplate,
   type CrmLocation,
+  type CrmMailAccountStatus,
+  type CrmMailAttachment,
+  type CrmMailEvent,
+  type CrmMailEventStatus,
+  type CrmMailItem,
+  type CrmMailMessage,
+  type CrmMailRecordType,
+  type CrmMailThreadDetail,
+  type CrmMailThreadLink,
+  type CrmMailView,
+  type CrmMailViewName,
   type CrmProduct,
   type CrmProductStock,
   type CrmQuote,
@@ -125,6 +150,8 @@ export interface CrmManagerOptions {
   /** Defaults to crm-files in the engine's data folder. */
   filesDir?: string;
   now?: () => number;
+  /** Module 3 mail adapter. No adapter means CRM mail views stay empty. */
+  mail?: CrmMailTransport | null;
 }
 
 type Row = Record<string, unknown>;
@@ -665,6 +692,119 @@ function rowToMailLink(row: Row): CrmMailLink {
   };
 }
 
+function rowToEmailTemplate(row: Row): CrmEmailTemplate {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    name: str(row.name),
+    subject: str(row.subject),
+    body: str(row.body),
+    category: str(row.category),
+    active: num(row.active, 1) === 1,
+    isDefault: num(row.is_default) === 1,
+    ownerId: nullableStr(row.owner_id),
+    tags: jsonArray(row.tags),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToMailThreadLink(row: Row): CrmMailThreadLink {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    mailbox: str(row.mailbox),
+    threadKey: str(row.thread_key),
+    recordType: str(row.record_type) as CrmMailRecordType,
+    recordId: str(row.record_id),
+    name: "",
+    subtitle: "",
+    createdBy: str(row.created_by),
+    createdAt: num(row.created_at),
+  };
+}
+
+function rowToMailEvent(row: Row): CrmMailEvent {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    mailbox: str(row.mailbox),
+    threadKey: str(row.thread_key),
+    messageId: str(row.message_id),
+    direction: str(row.direction, "outbound") === "inbound" ? "inbound" : "outbound",
+    status: (str(row.status, "queued") as CrmMailEventStatus),
+    subject: str(row.subject),
+    text: str(row.text),
+    fromAddress: str(row.from_address),
+    toAddresses: jsonArray(row.to_addresses),
+    contactId: nullableStr(row.contact_id),
+    companyId: nullableStr(row.company_id),
+    dealId: nullableStr(row.deal_id),
+    quoteId: nullableStr(row.quote_id),
+    templateId: nullableStr(row.template_id),
+    campaignId: nullableStr(row.campaign_id),
+    campaignRecipientId: nullableStr(row.campaign_recipient_id),
+    error: str(row.error),
+    createdBy: str(row.created_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+  };
+}
+
+function rowToCampaignRecipient(row: Row): CrmCampaignRecipient {
+  return {
+    id: str(row.id),
+    campaignId: str(row.campaign_id),
+    recipientType: str(row.recipient_type) === "deal" ? "deal" : "contact",
+    recipientId: str(row.recipient_id),
+    contactId: nullableStr(row.contact_id),
+    name: str(row.name),
+    email: str(row.email),
+    subject: str(row.subject),
+    body: str(row.body),
+    html: str(row.html),
+    status: (str(row.status, "queued") as CrmCampaignRecipientStatus),
+    error: str(row.error),
+    eventId: nullableStr(row.event_id),
+    sentAt: intOrNull(row.sent_at),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+  };
+}
+
+function rowToCampaign(row: Row, counts?: Pick<CrmCampaign, "recipientsTotal" | "recipientsQueued" | "recipientsSent" | "recipientsFailed" | "recipientsReplied" | "recipientsStopped">): CrmCampaign {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    name: str(row.name),
+    templateId: str(row.template_id),
+    templateName: str(row.template_name),
+    mailbox: str(row.mailbox),
+    sendAt: intOrNull(row.send_at),
+    dailyCap: num(row.daily_cap, 100),
+    status: (str(row.status, "draft") as CrmCampaignStatus),
+    ownerId: nullableStr(row.owner_id),
+    recipientsTotal: counts?.recipientsTotal ?? 0,
+    recipientsQueued: counts?.recipientsQueued ?? 0,
+    recipientsSent: counts?.recipientsSent ?? 0,
+    recipientsFailed: counts?.recipientsFailed ?? 0,
+    recipientsReplied: counts?.recipientsReplied ?? 0,
+    recipientsStopped: counts?.recipientsStopped ?? 0,
+    approvedAt: intOrNull(row.approved_at),
+    approvedBy: str(row.approved_by),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
 function rowToAudit(row: Row): CrmAuditEntry {
   return {
     id: str(row.id),
@@ -686,11 +826,13 @@ export class CrmManager {
   readonly filesDir: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
+  private readonly mail: CrmMailTransport | null;
 
   constructor(options: CrmManagerOptions = {}) {
     this.file = options.file ?? join(DATA_DIR, "crm.db");
     this.filesDir = options.filesDir ?? join(DATA_DIR, "crm-files");
     this.now = options.now ?? Date.now;
+    this.mail = options.mail ?? null;
     mkdirSync(dirname(this.file), { recursive: true });
     this.db = new DatabaseSync(this.file);
     this.db.exec("PRAGMA journal_mode = WAL");
@@ -1280,7 +1422,112 @@ export class CrmManager {
         quantity REAL NOT NULL DEFAULT 1,
         unit_price INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS crm_email_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        mailbox TEXT NOT NULL DEFAULT '',
+        thread_key TEXT NOT NULL DEFAULT '',
+        message_id TEXT NOT NULL DEFAULT '',
+        direction TEXT NOT NULL DEFAULT 'outbound',
+        status TEXT NOT NULL DEFAULT 'queued',
+        subject TEXT NOT NULL DEFAULT '',
+        text TEXT NOT NULL DEFAULT '',
+        from_address TEXT NOT NULL DEFAULT '',
+        to_addresses TEXT NOT NULL DEFAULT '[]',
+        cc_addresses TEXT NOT NULL DEFAULT '[]',
+        bcc_addresses TEXT NOT NULL DEFAULT '[]',
+        contact_id TEXT,
+        company_id TEXT,
+        deal_id TEXT,
+        quote_id TEXT,
+        template_id TEXT,
+        campaign_id TEXT,
+        campaign_recipient_id TEXT,
+        error TEXT NOT NULL DEFAULT '',
+        reply_to_uid INTEGER,
+        reply_all INTEGER NOT NULL DEFAULT 0,
+        draft_mailbox TEXT NOT NULL DEFAULT '',
+        draft_uid INTEGER,
+        folder TEXT NOT NULL DEFAULT 'INBOX',
+        message_uid INTEGER,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS crm_email_events_thread_idx ON crm_email_events(workspace_id, mailbox, thread_key, deleted_at);
+      CREATE INDEX IF NOT EXISTS crm_email_events_campaign_idx ON crm_email_events(workspace_id, campaign_id);
+      CREATE TABLE IF NOT EXISTS crm_mail_thread_links (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        mailbox TEXT NOT NULL,
+        thread_key TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        deleted_at INTEGER
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_mail_thread_links_unique_idx
+        ON crm_mail_thread_links(workspace_id, mailbox, thread_key, record_type, record_id)
+        WHERE deleted_at IS NULL;
+      CREATE INDEX IF NOT EXISTS crm_mail_thread_links_record_idx
+        ON crm_mail_thread_links(workspace_id, record_type, record_id, deleted_at);
+      CREATE TABLE IF NOT EXISTS crm_mail_thread_meta (
+        workspace_id TEXT NOT NULL,
+        mailbox TEXT NOT NULL,
+        thread_key TEXT NOT NULL,
+        labels TEXT NOT NULL DEFAULT '[]',
+        updated_by TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (workspace_id, mailbox, thread_key)
+      );
+      CREATE TABLE IF NOT EXISTS crm_campaign_recipients (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        campaign_id TEXT NOT NULL,
+        recipient_type TEXT NOT NULL DEFAULT 'contact',
+        recipient_id TEXT NOT NULL,
+        contact_id TEXT,
+        name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL DEFAULT '',
+        html TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        error TEXT NOT NULL DEFAULT '',
+        event_id TEXT,
+        sent_at INTEGER,
+        position INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_campaign_recipients_email_idx
+        ON crm_campaign_recipients(campaign_id, email);
+      CREATE INDEX IF NOT EXISTS crm_campaign_recipients_campaign_idx
+        ON crm_campaign_recipients(campaign_id, position);
     `);
+    ensureColumn("crm_templates", "subject", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_templates", "category", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_templates", "active", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("crm_templates", "is_default", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_templates", "owner_id", "TEXT");
+    ensureColumn("crm_templates", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("crm_templates", "created_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_templates", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_templates", "revision", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("crm_campaigns", "template_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_campaigns", "mailbox", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_campaigns", "send_at", "INTEGER");
+    ensureColumn("crm_campaigns", "daily_cap", "INTEGER NOT NULL DEFAULT 100");
+    ensureColumn("crm_campaigns", "owner_id", "TEXT");
+    ensureColumn("crm_campaigns", "approved_at", "INTEGER");
+    ensureColumn("crm_campaigns", "approved_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_campaigns", "created_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_campaigns", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_campaigns", "revision", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("crm_email_events", "cc_addresses", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("crm_email_events", "bcc_addresses", "TEXT NOT NULL DEFAULT '[]'");
     ensureColumn("crm_deal_products", "name", "TEXT NOT NULL DEFAULT ''");
     ensureColumn("crm_activities", "starts_at", "INTEGER");
     ensureColumn("crm_activities", "ends_at", "INTEGER");
@@ -2056,6 +2303,21 @@ export class CrmManager {
       )) {
         const item = rowToMailLink(row);
         entries.push({ id: item.id, kind: "mail", title: item.subject || "Mail thread", body: `${item.mailbox} · ${item.folder}`, at: item.lastAt || item.createdAt, actorId: item.createdBy, actorName: "", recordType, recordId: recordIdRaw });
+      }
+    }
+    if (recordType === "contact" || recordType === "deal") {
+      const column = recordType === "contact" ? "contact_id" : "deal_id";
+      for (const row of this.all(
+        `SELECT * FROM crm_email_events WHERE workspace_id = ? AND deleted_at IS NULL AND ${column} = ? ORDER BY updated_at DESC LIMIT 100`,
+        workspaceId, recordIdRaw,
+      )) {
+        const event = rowToMailEvent(row);
+        const label = event.status === "reply_received" ? "Reply received" : event.status === "sent" ? "Email sent" : event.status === "failed" ? "Email failed" : "Email queued";
+        entries.push({
+          id: `email:${event.id}`, kind: "mail", title: `${label}: ${event.subject || "(no subject)"}`,
+          body: [event.toAddresses.join(", ") || event.fromAddress, event.error].filter(Boolean).join(" · "),
+          at: event.updatedAt || event.createdAt, actorId: event.createdBy, actorName: "", recordType, recordId: recordIdRaw,
+        });
       }
     }
     if (recordType === "deal") {
@@ -5494,6 +5756,1092 @@ export class CrmManager {
       actor.id,
     )?.n);
     return { ok: true, unread };
+  }
+
+  // ---- A7 email templates, CRM mail, events and campaigns ----
+
+  private templateRow(workspaceId: string, id: string): Row | null {
+    return this.get("SELECT * FROM crm_templates WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", id, workspaceId) ?? null;
+  }
+
+  private canUseTemplate(row: Row, actor: CrmActor): boolean {
+    return isAdmin(actor) || nullableStr(row.owner_id) === actor.id || str(row.created_by) === actor.id || num(row.is_default) === 1;
+  }
+
+  private canOwnRecord(row: Row, actor: CrmActor): boolean {
+    return isAdmin(actor) || nullableStr(row.owner_id) === actor.id || str(row.created_by) === actor.id;
+  }
+
+  private templateContext(
+    workspaceId: string,
+    actor: CrmActor,
+    refs: { contactId?: string | null; dealId?: string | null; companyId?: string | null; quoteId?: string | null },
+  ): Record<string, string> {
+    let contactId = refs.contactId ?? null;
+    let dealId = refs.dealId ?? null;
+    let companyId = refs.companyId ?? null;
+    const quote = refs.quoteId ? this.quoteRowHome(workspaceId, refs.quoteId) : null;
+    if (refs.quoteId && !quote) throw new CrmError(404, "Quote not found in this workspace.");
+    if (quote) {
+      contactId = contactId ?? nullableStr(quote.contact_id);
+      dealId = dealId ?? nullableStr(quote.deal_id);
+      companyId = companyId ?? nullableStr(quote.company_id);
+    }
+    const deal = dealId ? this.dealRowHome(workspaceId, dealId) : null;
+    if (dealId && !deal) throw new CrmError(404, "Lead not found in this workspace.");
+    if (deal) {
+      contactId = contactId ?? nullableStr(deal.contact_id);
+      companyId = companyId ?? nullableStr(deal.company_id);
+    }
+    const contact = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+    if (contactId && !contact) throw new CrmError(404, "Person not found in this workspace.");
+    if (contact) companyId = companyId ?? nullableStr(contact.company_id);
+    const company = companyId ? this.companyRowVisible(workspaceId, companyId) : null;
+    if (companyId && !company) throw new CrmError(404, "Organisation not found in this workspace.");
+    const ownerName = actor.name?.trim() || actor.id;
+    const money = (minor: number | null, currency: string) => (minor === null ? "" : `${currency} ${(minor / 100).toFixed(2)}`);
+    return {
+      "person.name": contact ? contactDisplayName(rowToContact(contact)) : "",
+      "person.email": contact ? str(contact.email) : "",
+      "person.phone": contact ? jsonArray(contact.phones)[0] ?? "" : "",
+      "organisation.name": company ? str(company.name) : "",
+      "organisation.domain": company ? str(company.domain) : "",
+      "lead.title": deal ? str(deal.title) : "",
+      "lead.amount": deal ? money(intOrNull(deal.amount), str(deal.currency, CRM_DEFAULT_CURRENCY)) : "",
+      "quote.number": quote ? str(quote.number) : "",
+      "quote.total": quote ? money(num(quote.grand_total) || num(quote.total), str(quote.currency, CRM_DEFAULT_CURRENCY)) : "",
+      "workspace.name": workspaceId,
+      "owner.name": ownerName,
+    };
+  }
+
+  listTemplates(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): { items: CrmEmailTemplate[]; total: number; page: number; limit: number; hasMore: boolean } {
+    if (actor) requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where = ["t.deleted_at IS NULL", "t.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    if (actor && !isAdmin(actor)) {
+      where.push("(t.is_default = 1 OR t.owner_id = ? OR t.created_by = ?)");
+      params.push(actor.id, actor.id);
+    }
+    if (query.status === "active") where.push("t.active = 1");
+    if (query.status === "inactive") where.push("t.active = 0");
+    for (const term of searchTerms(query.q)) {
+      const pattern = `%${escapeLike(term)}%`;
+      where.push("(lower(t.name) LIKE ? ESCAPE '\\' OR lower(t.subject) LIKE ? ESCAPE '\\' OR lower(t.body) LIKE ? ESCAPE '\\' OR lower(t.category) LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern, pattern, pattern);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_templates t WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(query, { name: "t.name COLLATE NOCASE", updated: "t.updated_at", created: "t.created_at" }, "updated");
+    const rows = this.all(`SELECT t.* FROM crm_templates t WHERE ${clause} ORDER BY ${order}, t.created_at DESC LIMIT ? OFFSET ?`, ...params, limit, (page - 1) * limit);
+    return { items: rows.map(rowToEmailTemplate), total, page, limit, hasMore: page * limit < total };
+  }
+
+  getTemplate(workspaceId: string, id: string, actor: CrmActor): CrmEmailTemplate {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.templateRow(workspaceId, id) : null;
+    if (!row || !this.canUseTemplate(row, actor)) throw new CrmError(404, "Template not found in this workspace.");
+    return rowToEmailTemplate(row);
+  }
+
+  saveTemplate(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): CrmEmailTemplate {
+    requireWritable(actor);
+    requirePerson(actor, "manage email templates");
+    this.ensureWorkspace(workspaceId, actor);
+    const existingRow = id ? (isCrmId(id) ? this.templateRow(workspaceId, id) : null) : null;
+    if (id && !existingRow) throw new CrmError(404, "Template not found in this workspace.");
+    if (existingRow && !this.canUseTemplate(existingRow, actor)) throw new CrmError(404, "Template not found in this workspace.");
+    if (existingRow && !this.canOwnRecord(existingRow, actor)) throw new CrmError(403, "Only the owner or an admin can change this template.");
+    const existing = existingRow ? rowToEmailTemplate(existingRow) : null;
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existing?.name,
+      subject: payload.subject !== undefined ? payload.subject : existing?.subject,
+      body: payload.body !== undefined ? payload.body : existing?.body,
+      category: payload.category !== undefined ? payload.category : existing?.category,
+      active: payload.active !== undefined ? payload.active === true : existing?.active ?? true,
+      isDefault: payload.isDefault !== undefined ? payload.isDefault === true : existing?.isDefault ?? false,
+      ownerId: payload.ownerId !== undefined ? payload.ownerId : existing?.ownerId ?? actor.id,
+      tags: payload.tags !== undefined ? payload.tags : existing?.tags,
+    };
+    const checked = validateEmailTemplateInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the template.", checked.errors);
+    const value = checked.value;
+    if (!isAdmin(actor) && value.ownerId && value.ownerId !== actor.id) throw new CrmError(403, "Members can only own their own templates.");
+    if (value.isDefault && !value.active) throw new CrmError(400, "An inactive template cannot be the default.");
+    const templateId = existingRow ? str(existingRow.id) : randomUUID();
+    const at = this.now();
+    if (value.isDefault) this.run("UPDATE crm_templates SET is_default = 0 WHERE workspace_id = ? AND id <> ?", workspaceId, templateId);
+    if (existingRow) {
+      this.run(
+        `UPDATE crm_templates SET name = ?, subject = ?, body = ?, category = ?, active = ?, is_default = ?, owner_id = ?, tags = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+        value.name, value.subject, value.body, value.category, value.active ? 1 : 0, value.isDefault ? 1 : 0, value.ownerId, JSON.stringify(value.tags), actor.id, at, templateId,
+      );
+    } else {
+      this.run(
+        `INSERT INTO crm_templates (id, workspace_id, name, subject, body, category, active, is_default, owner_id, tags, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        templateId, workspaceId, value.name, value.subject, value.body, value.category, value.active ? 1 : 0, value.isDefault ? 1 : 0, value.ownerId, JSON.stringify(value.tags), actor.id, actor.id, at, at,
+      );
+    }
+    this.audit(workspaceId, "template_save", "template", templateId, actor, value.name);
+    return rowToEmailTemplate(this.templateRow(workspaceId, templateId)!);
+  }
+
+  removeTemplate(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireWritable(actor);
+    requirePerson(actor, "delete email templates");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.templateRow(workspaceId, id) : null;
+    if (!row || !this.canUseTemplate(row, actor)) throw new CrmError(404, "Template not found in this workspace.");
+    if (!this.canOwnRecord(row, actor)) throw new CrmError(403, "Only the owner or an admin can delete this template.");
+    const at = this.now();
+    this.run("UPDATE crm_templates SET deleted_at = ?, is_default = 0, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, actor.id, at, id);
+    this.audit(workspaceId, "template_delete", "template", id, actor, str(row.name));
+    return { ok: true };
+  }
+
+  previewTemplate(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor) {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    let subject = typeof payload.subject === "string" ? payload.subject : "";
+    let body = typeof payload.body === "string" ? payload.body : "";
+    if (typeof payload.templateId === "string" && payload.templateId) {
+      const row = isCrmId(payload.templateId) ? this.templateRow(workspaceId, payload.templateId) : null;
+      if (!row || !this.canUseTemplate(row, actor)) throw new CrmError(404, "Template not found in this workspace.");
+      subject = str(row.subject);
+      body = str(row.body);
+    }
+    if (subject.length > 500 || body.length > 20000) throw new CrmError(400, "Template is too long.");
+    const contactId = typeof payload.contactId === "string" && isCrmId(payload.contactId) ? payload.contactId : null;
+    const dealId = typeof payload.dealId === "string" && isCrmId(payload.dealId) ? payload.dealId : null;
+    const companyId = typeof payload.companyId === "string" && isCrmId(payload.companyId) ? payload.companyId : null;
+    const quoteId = typeof payload.quoteId === "string" && isCrmId(payload.quoteId) ? payload.quoteId : null;
+    const context = this.templateContext(workspaceId, actor, { contactId, dealId, companyId, quoteId });
+    return fillCrmTemplate(subject, body, context);
+  }
+
+  private threadLabels(workspaceId: string, mailbox: string, threadKey: string): string[] {
+    const row = this.get("SELECT labels FROM crm_mail_thread_meta WHERE workspace_id = ? AND mailbox = ? AND thread_key = ?", workspaceId, mailbox, threadKey);
+    return row ? jsonArray(row.labels) : [];
+  }
+
+  setMailLabels(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): string[] {
+    requireWritable(actor);
+    requirePerson(actor, "label CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    const mailbox = normalizeEmail(payload.mailbox);
+    const threadKey = typeof payload.threadKey === "string" ? payload.threadKey.trim() : "";
+    const label = typeof payload.label === "string" ? payload.label.replace(/[\r\n,]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 40) : "";
+    if (!mailbox || !isValidEmail(mailbox)) throw new CrmError(400, "Choose a mailbox first.");
+    if (!threadKey || threadKey.length > 300) throw new CrmError(400, "This thread has no thread key.");
+    if (!label) throw new CrmError(400, "Add a label.");
+    const action = payload.action === "remove" ? "remove" : "add";
+    const current = this.threadLabels(workspaceId, mailbox, threadKey);
+    const next = action === "add" ? [...new Set([...current, label])] : current.filter((item) => item.toLowerCase() !== label.toLowerCase());
+    const at = this.now();
+    this.run(
+      `INSERT INTO crm_mail_thread_meta (workspace_id, mailbox, thread_key, labels, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(workspace_id, mailbox, thread_key) DO UPDATE SET labels = excluded.labels, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
+      workspaceId, mailbox, threadKey, JSON.stringify(next), actor.id, at,
+    );
+    return next;
+  }
+
+  private decorateThreadLink(row: Row): CrmMailThreadLink {
+    const workspaceId = str(row.workspace_id);
+    const recordType = str(row.record_type) as CrmMailRecordType;
+    const recordId = str(row.record_id);
+    let name = "(removed record)";
+    let subtitle: string = recordType;
+    if (recordType === "contact") {
+      const contact = this.contactRowVisible(workspaceId, recordId);
+      if (contact) { name = contactDisplayName(rowToContact(contact)); subtitle = str(contact.email) || "Person"; }
+    } else if (recordType === "company") {
+      const company = this.companyRowVisible(workspaceId, recordId);
+      if (company) { name = str(company.name); subtitle = "Organisation"; }
+    } else if (recordType === "deal") {
+      const deal = this.dealRowHome(workspaceId, recordId);
+      if (deal) { name = str(deal.title); subtitle = "Lead"; }
+    } else if (recordType === "quote") {
+      const quote = this.quoteRowHome(workspaceId, recordId);
+      if (quote) { name = [str(quote.number), str(quote.subject) || str(quote.title)].filter(Boolean).join(" · "); subtitle = "Quote"; }
+    }
+    return { ...rowToMailThreadLink(row), name, subtitle };
+  }
+
+  private threadLinksFor(workspaceId: string, mailbox: string, threadKey: string): CrmMailThreadLink[] {
+    const links = this.all(
+      "SELECT * FROM crm_mail_thread_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL ORDER BY created_at",
+      workspaceId, mailbox, threadKey,
+    ).map((row) => this.decorateThreadLink(row));
+    const legacy = this.all(
+      "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? ORDER BY last_at DESC",
+      workspaceId, mailbox, threadKey,
+    );
+    for (const row of legacy) {
+      const contactId = str(row.contact_id);
+      if (links.some((link) => link.recordType === "contact" && link.recordId === contactId)) continue;
+      const contact = this.contactRowVisible(workspaceId, contactId);
+      links.push({
+        id: `legacy:${str(row.id)}`, workspaceId, mailbox, threadKey, recordType: "contact", recordId: contactId,
+        name: contact ? contactDisplayName(rowToContact(contact)) : "(removed record)", subtitle: contact ? str(contact.email) || "Person" : "Person",
+        createdBy: str(row.created_by), createdAt: num(row.created_at),
+      });
+    }
+    return links;
+  }
+
+  private upsertThreadLink(
+    workspaceId: string,
+    actorId: string,
+    mailbox: string,
+    threadKey: string,
+    recordType: CrmMailRecordType,
+    recordId: string,
+    subject: string,
+    folder: string,
+    uid: number,
+    at: number,
+  ): void {
+    if (!mailbox || !threadKey || !recordId) return;
+    const existing = this.get(
+      "SELECT * FROM crm_mail_thread_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = ? AND record_id = ? AND deleted_at IS NULL",
+      workspaceId, mailbox, threadKey, recordType, recordId,
+    );
+    if (!existing) {
+      this.run(
+        "INSERT INTO crm_mail_thread_links (id, workspace_id, mailbox, thread_key, record_type, record_id, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        randomUUID(), workspaceId, mailbox, threadKey, recordType, recordId, actorId, at,
+      );
+    }
+    if (recordType === "contact") {
+      const legacy = this.get(
+        "SELECT id FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?",
+        workspaceId, mailbox, threadKey, recordId,
+      );
+      if (legacy) {
+        this.run("UPDATE crm_mail_links SET folder = ?, uid = ?, subject = ?, last_at = ? WHERE id = ?", folder, uid, subject, at, str(legacy.id));
+      } else {
+        this.run(
+          `INSERT INTO crm_mail_links (id, workspace_id, contact_id, mailbox, folder, uid, thread_key, subject, last_at, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          randomUUID(), workspaceId, recordId, mailbox, folder, uid, threadKey, subject, at, actorId, at,
+        );
+      }
+    }
+  }
+
+  linkMailThread(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmMailThreadLink {
+    requireWritable(actor);
+    requirePerson(actor, "link CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    const checked = validateMailThreadLinkInput(payload);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the mail link.", checked.errors);
+    const value = checked.value;
+    const exists =
+      value.recordType === "contact" ? this.contactRowVisible(workspaceId, value.recordId) :
+      value.recordType === "company" ? this.companyRowVisible(workspaceId, value.recordId) :
+      value.recordType === "deal" ? this.dealRowHome(workspaceId, value.recordId) :
+      this.quoteRowHome(workspaceId, value.recordId);
+    if (!exists) throw new CrmError(404, "CRM record not found in this workspace.");
+    const at = this.now();
+    this.upsertThreadLink(workspaceId, actor.id, value.mailbox, value.threadKey, value.recordType, value.recordId, value.subject, value.folder, value.uid, value.lastAt || at);
+    const row = this.get(
+      "SELECT * FROM crm_mail_thread_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND record_type = ? AND record_id = ? AND deleted_at IS NULL",
+      workspaceId, value.mailbox, value.threadKey, value.recordType, value.recordId,
+    );
+    if (!row) throw new CrmError(500, "The mail link could not be saved.");
+    this.audit(workspaceId, "mail_link", value.recordType, value.recordId, actor, value.subject ? `Linked mail: ${value.subject}` : "Linked mail thread");
+    return this.decorateThreadLink(row);
+  }
+
+  unlinkMailThread(workspaceId: string, linkId: string, actor: CrmActor): { ok: true } {
+    requireWritable(actor);
+    requirePerson(actor, "unlink CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(linkId) ? this.get("SELECT * FROM crm_mail_thread_links WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", linkId, workspaceId) : undefined;
+    if (!row) throw new CrmError(404, "Mail link not found in this workspace.");
+    if (!isAdmin(actor) && str(row.created_by) !== actor.id) throw new CrmError(403, "Only the person who linked this thread or an admin can remove the link.");
+    const at = this.now();
+    this.run("UPDATE crm_mail_thread_links SET deleted_at = ? WHERE id = ?", at, linkId);
+    if (str(row.record_type) === "contact") {
+      this.run(
+        "DELETE FROM crm_mail_links WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND contact_id = ?",
+        workspaceId, str(row.mailbox), str(row.thread_key), str(row.record_id),
+      );
+    }
+    return { ok: true };
+  }
+
+  private senderEmail(from: string): string {
+    const match = /<([^<>\s]+@[^<>\s]+)>/u.exec(from);
+    return normalizeEmail(match ? match[1] : from);
+  }
+
+  private normalizeMessageId(value: string | undefined): string {
+    return (value ?? "").trim().replace(/^<|>$/gu, "").toLowerCase();
+  }
+
+  mailAccountStatus(workspaceId: string, actor: CrmActor): CrmMailAccountStatus {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (!this.mail) return { connected: false, accounts: [], error: "Mail is not available on this engine." };
+    try {
+      const status = this.mail.status();
+      if (status.state === "unavailable") return { connected: false, accounts: [], error: status.reason ?? "Mail is not available." };
+      return { connected: status.accounts.length > 0, accounts: [...status.accounts], ...(status.reason ? { error: status.reason } : {}) };
+    } catch (error) {
+      return { connected: false, accounts: [], error: error instanceof Error ? error.message : "Mail could not be read." };
+    }
+  }
+
+  private folderForView(folders: readonly { path: string; role?: string; selectable: boolean }[], view: CrmMailViewName): string | null {
+    const usable = folders.filter((folder) => folder.selectable !== false);
+    if (view === "inbox") return usable.find((folder) => folder.role === "inbox" || folder.path.toUpperCase() === "INBOX")?.path ?? usable[0]?.path ?? null;
+    if (view === "outbox") return null;
+    const role = view;
+    const pattern = view === "drafts" ? /drafts/iu : view === "sent" ? /(^|[./])sent$/iu : /trash/iu;
+    return usable.find((folder) => folder.role === role)?.path ?? usable.find((folder) => pattern.test(folder.path))?.path ?? null;
+  }
+
+  private linksFromEvent(workspaceId: string, event: CrmMailEvent): CrmMailThreadLink[] {
+    const links = event.threadKey ? this.threadLinksFor(workspaceId, event.mailbox, event.threadKey) : [];
+    const entries: Array<[CrmMailRecordType, string | null]> = [
+      ["contact", event.contactId], ["company", event.companyId], ["deal", event.dealId], ["quote", event.quoteId],
+    ];
+    for (const [recordType, recordId] of entries) {
+      if (!recordId || links.some((link) => link.recordType === recordType && link.recordId === recordId)) continue;
+      links.push(this.decorateThreadLink({
+        id: `event:${event.id}:${recordType}`, workspace_id: workspaceId, mailbox: event.mailbox, thread_key: event.threadKey,
+        record_type: recordType, record_id: recordId, created_by: event.createdBy, created_at: event.createdAt,
+      }));
+    }
+    return links;
+  }
+
+  private markEventFailed(eventId: string, error: string, at: number): void {
+    const row = this.get("SELECT * FROM crm_email_events WHERE id = ?", eventId);
+    if (!row) return;
+    this.run("UPDATE crm_email_events SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", error, at, eventId);
+    const recipientId = nullableStr(row.campaign_recipient_id);
+    if (recipientId) {
+      this.run("UPDATE crm_campaign_recipients SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'sent')", error, at, recipientId);
+    }
+  }
+
+  private async reconcileInbound(
+    workspaceId: string,
+    account: string,
+    folderPath: string,
+    messages: readonly { uid: number; from: string; to: string[]; subject: string; date: string | null; unread: boolean; messageId?: string; inReplyTo?: string; references?: string[] }[],
+  ): Promise<{ replies: number; failures: number }> {
+    let replies = 0;
+    let failures = 0;
+    const at = this.now();
+    const events = this.all(
+      "SELECT * FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND direction = 'outbound' AND status = 'sent' AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 300",
+      workspaceId, account,
+    ).map(rowToMailEvent);
+    for (const summary of messages) {
+      const sender = this.senderEmail(summary.from);
+      if (!sender || sender === account.toLowerCase()) continue;
+      const local = sender.split("@")[0] ?? "";
+      const bounce = /^(mailer-daemon|postmaster)$/iu.test(local) || /delivery status notification|mail delivery failed|undeliverable|returned mail/iu.test(summary.subject);
+      if (bounce) {
+        let text = `${summary.subject}\n${summary.from}`;
+        try {
+          if (this.mail) {
+            const read = await this.mail.read(account, { mailbox: folderPath, uid: summary.uid });
+            text += `\n${read.text}`;
+          }
+        } catch {}
+        let matched = false;
+        for (const event of events) {
+          if (event.toAddresses.some((address) => text.toLowerCase().includes(address.toLowerCase()))) {
+            this.markEventFailed(event.id, "The mail server reported a bounce.", at);
+            event.status = "failed";
+            failures += 1;
+            matched = true;
+          }
+        }
+        if (matched) continue;
+      }
+      const key = crmThreadKey(summary as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+      const refs = [summary.inReplyTo ?? "", ...(summary.references ?? []), summary.messageId ?? ""].map((item) => this.normalizeMessageId(item)).filter(Boolean);
+      for (const event of events) {
+        if (event.status !== "sent") continue;
+        const messageKey = this.normalizeMessageId(event.messageId);
+        const matches = event.threadKey === key || (messageKey !== "" && (refs.includes(messageKey) || this.normalizeMessageId(summary.inReplyTo) === messageKey));
+        if (!matches) continue;
+        this.run("UPDATE crm_email_events SET status = 'reply_received', updated_at = ? WHERE id = ? AND status = 'sent'", at, event.id);
+        event.status = "reply_received";
+        replies += 1;
+        if (event.campaignRecipientId) {
+          this.run("UPDATE crm_campaign_recipients SET status = 'replied', updated_at = ? WHERE id = ? AND status IN ('queued', 'sent')", at, event.campaignRecipientId);
+        }
+        const email = event.toAddresses[0] ?? "";
+        if (email) {
+          const queued = this.all(
+            "SELECT id, event_id FROM crm_campaign_recipients WHERE workspace_id = ? AND lower(email) = lower(?) AND status = 'queued' AND id <> ?",
+            workspaceId, email, event.campaignRecipientId ?? "",
+          );
+          for (const row of queued) {
+            this.run("UPDATE crm_campaign_recipients SET status = 'stopped', error = 'Stopped after a reply.', updated_at = ? WHERE id = ? AND status = 'queued'", at, str(row.id));
+            if (str(row.event_id)) this.run("UPDATE crm_email_events SET deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'", at, at, str(row.event_id));
+          }
+        }
+      }
+    }
+    return { replies, failures };
+  }
+
+  private async syncMailAccounts(workspaceId: string): Promise<{ accounts: number; replies: number; failures: number; notice?: string }> {
+    if (!this.mail) return { accounts: 0, replies: 0, failures: 0 };
+    let status: ReturnType<CrmMailTransport["status"]>;
+    try { status = this.mail.status(); } catch { return { accounts: 0, replies: 0, failures: 0 }; }
+    let accounts = 0, replies = 0, failures = 0, notice = "";
+    for (const account of status.accounts) {
+      try {
+        const folderList = await this.mail.folders(account, {});
+        const inbox = this.folderForView(folderList.folders, "inbox");
+        if (!inbox) continue;
+        const page = await this.mail.messages(account, { mailbox: inbox, limit: 50 }, {});
+        accounts += 1;
+        const result = await this.reconcileInbound(workspaceId, account, inbox, page.messages);
+        replies += result.replies;
+        failures += result.failures;
+      } catch (error) {
+        notice = error instanceof Error ? error.message : "Mail could not be synced.";
+      }
+    }
+    return { accounts, replies, failures, ...(notice ? { notice } : {}) };
+  }
+
+  async syncMail(workspaceId: string, actor: CrmActor): Promise<{ ok: true; accounts: number; replies: number; failures: number; notice?: string }> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    await this.processDueCampaigns(workspaceId);
+    return { ok: true, ...(await this.syncMailAccounts(workspaceId)) };
+  }
+
+  async listMail(
+    workspaceId: string,
+    query: { view?: string; all?: string | boolean; mailbox?: string; q?: string; label?: string; limit?: number },
+    actor: CrmActor,
+  ): Promise<CrmMailView> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    await this.processDueCampaigns(workspaceId);
+    const view: CrmMailViewName = (["inbox", "drafts", "outbox", "sent", "trash"] as const).includes(query.view as CrmMailViewName) ? (query.view as CrmMailViewName) : "inbox";
+    const all = query.all === true || query.all === "1" || query.all === "true";
+    const limit = Math.min(100, Math.max(1, Math.trunc(Number(query.limit) || 50)));
+    const search = (query.q ?? "").trim().toLowerCase();
+    const labelFilter = (query.label ?? "").trim().toLowerCase();
+    const status = this.mailAccountStatus(workspaceId, actor);
+    if (view === "outbox") {
+      const where = ["e.workspace_id = ?", "e.deleted_at IS NULL", "e.direction = 'outbound'", "e.status = 'queued'"];
+      const params: SqlParam[] = [workspaceId];
+      if (!isAdmin(actor)) { where.push("e.created_by = ?"); params.push(actor.id); }
+      if (!all) where.push("(e.contact_id IS NOT NULL OR e.company_id IS NOT NULL OR e.deal_id IS NOT NULL OR e.quote_id IS NOT NULL OR EXISTS (SELECT 1 FROM crm_mail_thread_links l WHERE l.workspace_id = e.workspace_id AND l.mailbox = e.mailbox AND l.thread_key = e.thread_key AND l.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM crm_mail_links m WHERE m.workspace_id = e.workspace_id AND m.mailbox = e.mailbox AND m.thread_key = e.thread_key))");
+      const rows = this.all(`SELECT e.* FROM crm_email_events e WHERE ${where.join(" AND ")} ORDER BY e.created_at DESC LIMIT 300`, ...params);
+      const items: CrmMailItem[] = [];
+      for (const row of rows) {
+        const event = rowToMailEvent(row);
+        if (search && !`${event.subject} ${event.toAddresses.join(" ")} ${event.fromAddress}`.toLowerCase().includes(search)) continue;
+        const labels = event.threadKey ? this.threadLabels(workspaceId, event.mailbox, event.threadKey) : [];
+        if (labelFilter && !labels.some((label) => label.toLowerCase() === labelFilter)) continue;
+        items.push({
+          account: event.mailbox, folder: "Outbox", uid: 0, threadKey: event.threadKey, subject: event.subject,
+          from: event.fromAddress, to: event.toAddresses, date: new Date(event.createdAt).toISOString(), unread: false,
+          labels, links: this.linksFromEvent(workspaceId, event), eventId: event.id, eventStatus: event.status,
+        });
+      }
+      return { view, all, accounts: status.accounts, connected: status.connected, ...(status.error ? { notice: status.error } : {}), items: items.slice(0, limit), total: items.length };
+    }
+    if (!status.connected || !this.mail) {
+      return { view, all, accounts: status.accounts, connected: false, ...(status.error ? { notice: status.error } : {}), items: [], total: 0 };
+    }
+    const accounts = query.mailbox ? status.accounts.filter((account) => account.toLowerCase() === normalizeEmail(query.mailbox)) : status.accounts;
+    const items: CrmMailItem[] = [];
+    let notice = status.error ?? "";
+    for (const account of accounts) {
+      let folderPath: string | null = null;
+      try {
+        const folderList = await this.mail.folders(account, {});
+        folderPath = this.folderForView(folderList.folders, view);
+        if (!folderPath) continue;
+        const page = await this.mail.messages(account, { mailbox: folderPath, limit: Math.max(limit, 50) }, {});
+        if (view === "inbox") {
+          const result = await this.reconcileInbound(workspaceId, account, folderPath, page.messages);
+          if (result.failures) notice = "A delivery failure was recorded in the mail events.";
+        }
+        for (const summary of page.messages) {
+          const threadKey = crmThreadKey(summary as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+          const links = this.threadLinksFor(workspaceId, account, threadKey);
+          const eventRow = this.get(
+            "SELECT * FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL AND direction = 'outbound' ORDER BY created_at DESC LIMIT 1",
+            workspaceId, account, threadKey,
+          );
+          if (!all && links.length === 0 && !eventRow) continue;
+          if (eventRow) {
+            const event = rowToMailEvent(eventRow);
+            for (const link of this.linksFromEvent(workspaceId, event)) {
+              if (!links.some((one) => one.recordType === link.recordType && one.recordId === link.recordId)) links.push(link);
+            }
+          }
+          if (search && !`${summary.subject} ${summary.from} ${summary.to.join(" ")}`.toLowerCase().includes(search)) continue;
+          const labels = this.threadLabels(workspaceId, account, threadKey);
+          if (labelFilter && !labels.some((label) => label.toLowerCase() === labelFilter)) continue;
+          items.push({
+            account, folder: folderPath, uid: summary.uid, threadKey, subject: summary.subject, from: summary.from, to: summary.to,
+            date: summary.date, unread: summary.unread, labels, links,
+            ...(eventRow ? { eventId: str(eventRow.id), eventStatus: str(eventRow.status) as CrmMailEventStatus } : {}),
+          });
+        }
+      } catch (error) {
+        notice = error instanceof Error ? error.message : "Mail could not be read.";
+      }
+    }
+    items.sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "") || b.uid - a.uid);
+    return { view, all, accounts: status.accounts, connected: true, ...(notice ? { notice } : {}), items: items.slice(0, limit), total: items.length };
+  }
+
+  async getMailThread(
+    workspaceId: string,
+    query: { account?: string; folder?: string; uid?: number; threadKey?: string },
+    actor: CrmActor,
+  ): Promise<CrmMailThreadDetail> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (!this.mail) throw new CrmError(503, "Mail is not available on this engine.");
+    const account = normalizeEmail(query.account);
+    if (!isValidEmail(account)) throw new CrmError(400, "Choose a connected mailbox.");
+    const folder = typeof query.folder === "string" && query.folder.trim() ? query.folder.trim().slice(0, 200) : "INBOX";
+    const uid = typeof query.uid === "number" ? Math.trunc(query.uid) : 0;
+    if (uid <= 0) throw new CrmError(400, "Choose a message to read.");
+    let full: Awaited<ReturnType<CrmMailTransport["read"]>>;
+    try {
+      full = await this.mail.read(account, { mailbox: folder, uid }, {});
+    } catch (error) {
+      throw new CrmError(502, error instanceof Error ? error.message : "The message could not be read.");
+    }
+    const computed = crmThreadKey(full as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+    const threadKey = typeof query.threadKey === "string" && query.threadKey.trim() ? query.threadKey.trim().slice(0, 300) : (computed.startsWith("uid:") ? computed : computed);
+    const links = this.threadLinksFor(workspaceId, account, threadKey);
+    const labels = this.threadLabels(workspaceId, account, threadKey);
+    const eventRows = this.all(
+      "SELECT * FROM crm_email_events WHERE workspace_id = ? AND mailbox = ? AND thread_key = ? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100",
+      workspaceId, account, threadKey,
+    );
+    const events = eventRows.map(rowToMailEvent);
+    for (const event of events) {
+      for (const link of this.linksFromEvent(workspaceId, event)) {
+        if (!links.some((one) => one.recordType === link.recordType && one.recordId === link.recordId)) links.push(link);
+      }
+    }
+    const messages: CrmMailItem[] = [];
+    try {
+      const page = await this.mail.messages(account, { mailbox: folder, limit: 50 }, {});
+      for (const summary of page.messages) {
+        const key = crmThreadKey(summary as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+        if (key !== threadKey && summary.uid !== uid) continue;
+        messages.push({
+          account, folder, uid: summary.uid, threadKey: key, subject: summary.subject, from: summary.from, to: summary.to,
+          date: summary.date, unread: summary.unread, labels, links,
+        });
+      }
+      if (!messages.some((item) => item.uid === uid)) {
+        messages.push({ account, folder, uid, threadKey, subject: full.subject, from: full.from, to: full.to, date: full.date, unread: full.unread, labels, links });
+      }
+    } catch {
+      messages.push({ account, folder, uid, threadKey, subject: full.subject, from: full.from, to: full.to, date: full.date, unread: full.unread, labels, links });
+    }
+    messages.sort((a, b) => (b.date ?? "").localeCompare(a.date ?? "") || b.uid - a.uid);
+    const message: CrmMailMessage = {
+      account, folder, uid: full.uid, threadKey, from: full.from, to: full.to ?? [], cc: full.cc ?? [], replyTo: full.replyTo ?? [],
+      subject: full.subject, date: full.date, unread: full.unread, text: full.text ?? "", html: "",
+      attachments: (full.attachments ?? []).map((item, index): CrmMailAttachment => ({ index: typeof item.index === "number" ? item.index : index, filename: item.filename, contentType: item.contentType, size: item.size })),
+    };
+    return { message, messages, events, links, labels };
+  }
+
+  async composeMail(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): Promise<CrmMailEvent> {
+    requireWritable(actor);
+    requirePerson(actor, "send CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    const checked = validateMailComposeInput(payload);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the message.", checked.errors);
+    const value = checked.value;
+    if (!this.mail) throw new CrmError(503, "Mail is not available on this engine.");
+    let mailStatus: ReturnType<CrmMailTransport["status"]>;
+    try { mailStatus = this.mail.status(); } catch (error) { throw new CrmError(503, error instanceof Error ? error.message : "Mail is not available."); }
+    if (mailStatus.state === "unavailable") throw new CrmError(503, mailStatus.reason ?? "Mail is not available.");
+    if (!mailStatus.accounts.some((account) => account.toLowerCase() === value.account)) throw new CrmError(400, "Choose a connected mailbox.");
+    let contactId = value.contactId;
+    let dealId = value.dealId;
+    let companyId = value.companyId;
+    const quoteId = value.quoteId;
+    if (contactId && !this.contactRowVisible(workspaceId, contactId)) throw new CrmError(404, "Person not found in this workspace.");
+    if (companyId && !this.companyRowVisible(workspaceId, companyId)) throw new CrmError(404, "Organisation not found in this workspace.");
+    if (dealId && !this.dealRowHome(workspaceId, dealId)) throw new CrmError(404, "Lead not found in this workspace.");
+    if (quoteId && !this.quoteRowHome(workspaceId, quoteId)) throw new CrmError(404, "Quote not found in this workspace.");
+    const quote = quoteId ? this.quoteRowHome(workspaceId, quoteId) : null;
+    if (quote) {
+      contactId = contactId ?? nullableStr(quote.contact_id);
+      dealId = dealId ?? nullableStr(quote.deal_id);
+      companyId = companyId ?? nullableStr(quote.company_id);
+    }
+    const deal = dealId ? this.dealRowHome(workspaceId, dealId) : null;
+    if (deal) {
+      contactId = contactId ?? nullableStr(deal.contact_id);
+      companyId = companyId ?? nullableStr(deal.company_id);
+    }
+    const contact = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+    if (contact) companyId = companyId ?? nullableStr(contact.company_id);
+    let subject = value.subject;
+    let text = value.text;
+    let html = value.html;
+    if (value.templateId) {
+      const template = isCrmId(value.templateId) ? this.templateRow(workspaceId, value.templateId) : null;
+      if (!template || !this.canUseTemplate(template, actor)) throw new CrmError(404, "Template not found in this workspace.");
+      if (num(template.active, 1) !== 1) throw new CrmError(400, "This template is not active.");
+      const rendered = fillCrmTemplate(str(template.subject), str(template.body), this.templateContext(workspaceId, actor, { contactId, dealId, companyId, quoteId }));
+      subject = rendered.subject;
+      text = rendered.body;
+      html = rendered.html;
+    }
+    let to = value.to;
+    let replyThread = "";
+    if (!to.length && value.replyToUid !== null) {
+      try {
+        const original = await this.mail.read(value.account, { mailbox: value.folder, uid: value.replyToUid }, {});
+        const sender = this.senderEmail(original.from);
+        if (sender && isValidEmail(sender)) to = [sender];
+        const key = crmThreadKey(original as { uid?: number; messageId?: string; inReplyTo?: string; references?: readonly string[] });
+        if (!key.startsWith("uid:")) replyThread = key;
+      } catch (error) {
+        throw new CrmError(400, error instanceof Error ? error.message : "The message being answered could not be read.");
+      }
+    }
+    if (!to.length && contact) {
+      const email = normalizeEmail(contact.email);
+      if (isValidEmail(email)) to = [email];
+    }
+    if (!to.length) throw new CrmError(400, "Add at least one recipient.");
+    if (!subject) throw new CrmError(400, "Add a subject.");
+    if (!text.trim()) throw new CrmError(400, "Add a message.");
+    let draft: Awaited<ReturnType<CrmMailTransport["saveDraft"]>>;
+    try {
+      draft = await this.mail.saveDraft(value.account, {
+        ...(to.length ? { to } : {}), ...(value.cc.length ? { cc: value.cc } : {}), ...(value.bcc.length ? { bcc: value.bcc } : {}),
+        subject, text, ...(html.trim() ? { html } : {}),
+      });
+    } catch (error) {
+      throw new CrmError(502, error instanceof Error ? error.message : "The message could not be saved to Outbox.");
+    }
+    const id = randomUUID();
+    const at = this.now();
+    const threadKey = value.threadKey || replyThread || `draft:${id}`;
+    this.run(
+      `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, cc_addresses, bcc_addresses, contact_id, company_id, deal_id, quote_id, template_id, error, reply_to_uid, reply_all, draft_mailbox, draft_uid, folder, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '', 'outbound', 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, workspaceId, value.account, threadKey, subject, text, value.account, JSON.stringify(to), JSON.stringify(value.cc), JSON.stringify(value.bcc),
+      contactId, companyId, dealId, quoteId, value.templateId, value.replyToUid, value.replyAll ? 1 : 0, draft.mailbox, draft.uid ?? null, value.folder, actor.id, at, at,
+    );
+    this.audit(workspaceId, "mail_queue", "mail", id, actor, subject || "Queued CRM mail");
+    return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", id)!);
+  }
+
+  async approveMailSend(workspaceId: string, eventId: string, actor: CrmActor): Promise<CrmMailEvent> {
+    requireWritable(actor);
+    requirePerson(actor, "approve CRM mail");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(eventId) ? this.get("SELECT * FROM crm_email_events WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", eventId, workspaceId) : undefined;
+    if (!row) throw new CrmError(404, "Queued mail not found in this workspace.");
+    if (!this.canOwnRecord(row, actor)) throw new CrmError(403, "Only the sender or an admin can approve this mail.");
+    if (str(row.status) !== "queued") throw new CrmError(400, "This message has already been processed.");
+    if (!this.mail) throw new CrmError(503, "Mail is not available on this engine.");
+    const event = rowToMailEvent(row);
+    const at = this.now();
+    let status: ReturnType<CrmMailTransport["status"]>;
+    try { status = this.mail.status(); } catch { status = { state: "unavailable", accounts: [] }; }
+    if (!status.accounts.some((account) => account.toLowerCase() === event.mailbox.toLowerCase())) {
+      this.markEventFailed(event.id, "The mailbox is not connected.", at);
+      this.audit(workspaceId, "mail_failed", "mail", event.id, actor, event.subject);
+      return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+    }
+    const to = jsonArray(row.to_addresses);
+    const cc = jsonArray(row.cc_addresses);
+    const bcc = jsonArray(row.bcc_addresses);
+    const replyToUid = intOrNull(row.reply_to_uid);
+    const draftMailbox = str(row.draft_mailbox);
+    const draftUid = intOrNull(row.draft_uid);
+    let sent: Awaited<ReturnType<CrmMailTransport["send"]>>;
+    try {
+      sent = await this.mail.send(event.mailbox, {
+        ...(to.length ? { to } : {}), ...(cc.length ? { cc } : {}), ...(bcc.length ? { bcc } : {}),
+        subject: event.subject, text: event.text,
+        ...(replyToUid !== null ? { replyToUid, replyAll: num(row.reply_all) === 1 } : {}),
+        ...(draftMailbox && draftUid !== null ? { draftMailbox, draftUid } : {}),
+      });
+    } catch (error) {
+      this.markEventFailed(event.id, error instanceof Error ? error.message : "The message could not be sent.", at);
+      this.audit(workspaceId, "mail_failed", "mail", event.id, actor, event.subject);
+      return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+    }
+    const intended = [...to, ...cc, ...bcc].map((address) => address.toLowerCase());
+    const accepted = sent.accepted.map((address) => address.trim().toLowerCase());
+    const rejected = sent.rejected.map((address) => address.trim().toLowerCase());
+    const rejectedForUs = rejected.filter((address) => intended.includes(address));
+    const failed = rejectedForUs.length > 0 || (intended.length > 0 && !intended.some((address) => accepted.includes(address)));
+    if (failed) {
+      const message = rejectedForUs.length ? `Rejected by the mail server: ${rejectedForUs.join(", ")}` : "The mail server did not accept this message.";
+      this.run("UPDATE crm_email_events SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", message, at, event.id);
+      this.audit(workspaceId, "mail_failed", "mail", event.id, actor, event.subject);
+      return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+    }
+    const messageId = sent.messageId || "";
+    const threadKey = messageId ? crmThreadKey({ messageId }) : event.threadKey;
+    this.run(
+      "UPDATE crm_email_events SET status = 'sent', message_id = ?, thread_key = ?, error = '', updated_at = ? WHERE id = ?",
+      messageId, threadKey, at, event.id,
+    );
+    const links: Array<[CrmMailRecordType, string | null]> = [
+      ["contact", event.contactId], ["company", event.companyId], ["deal", event.dealId], ["quote", event.quoteId],
+    ];
+    for (const [recordType, recordId] of links) {
+      if (recordId) this.upsertThreadLink(workspaceId, actor.id, event.mailbox, threadKey, recordType, recordId, event.subject, "Sent", 0, at);
+    }
+    this.audit(workspaceId, "mail_sent", "mail", event.id, actor, event.subject);
+    return rowToMailEvent(this.get("SELECT * FROM crm_email_events WHERE id = ?", event.id)!);
+  }
+
+  private campaignRow(workspaceId: string, id: string): Row | null {
+    return this.get(
+      `SELECT c.*, COALESCE((SELECT t.name FROM crm_templates t WHERE t.id = c.template_id), '') AS template_name
+       FROM crm_campaigns c WHERE c.id = ? AND c.workspace_id = ? AND c.deleted_at IS NULL`,
+      id, workspaceId,
+    ) ?? null;
+  }
+
+  private campaignCounts(campaignId: string): Pick<CrmCampaign, "recipientsTotal" | "recipientsQueued" | "recipientsSent" | "recipientsFailed" | "recipientsReplied" | "recipientsStopped"> {
+    const rows = this.all("SELECT status, COUNT(*) AS n FROM crm_campaign_recipients WHERE campaign_id = ? GROUP BY status", campaignId);
+    const count = (status: CrmCampaignRecipientStatus) => rows.filter((row) => str(row.status) === status).reduce((sum, row) => sum + num(row.n), 0);
+    const queued = count("queued"), sent = count("sent"), failed = count("failed"), replied = count("replied"), stopped = count("stopped");
+    return { recipientsTotal: queued + sent + failed + replied + stopped, recipientsQueued: queued, recipientsSent: sent, recipientsFailed: failed, recipientsReplied: replied, recipientsStopped: stopped };
+  }
+
+  private campaignRecipients(campaignId: string): CrmCampaignRecipient[] {
+    return this.all("SELECT * FROM crm_campaign_recipients WHERE campaign_id = ? ORDER BY position, created_at, id", campaignId).map(rowToCampaignRecipient);
+  }
+
+  private campaignDetail(workspaceId: string, id: string): CrmCampaignDetail {
+    const row = this.campaignRow(workspaceId, id)!;
+    return { campaign: rowToCampaign(row, this.campaignCounts(id)), recipients: this.campaignRecipients(id) };
+  }
+
+  private buildCampaignRecipients(
+    workspaceId: string,
+    template: Row,
+    recipients: ReadonlyArray<{ recipientType: "contact" | "deal"; recipientId: string }>,
+    actor: CrmActor,
+  ) {
+    const out: Array<{ recipientType: "contact" | "deal"; recipientId: string; contactId: string | null; name: string; email: string; subject: string; body: string; html: string }> = [];
+    const seen = new Set<string>();
+    for (const item of recipients) {
+      let recipientId = item.recipientId;
+      let recipientType: "contact" | "deal" = item.recipientType;
+      let contactRow: Row | null = null;
+      let dealRow: Row | null = null;
+      let email = "";
+      let name = "";
+      if (recipientType === "contact") {
+        contactRow = this.contactRowVisible(workspaceId, recipientId);
+        if (!contactRow) throw new CrmError(404, "Person not found in this workspace.");
+        email = normalizeEmail(contactRow.email);
+        name = contactDisplayName(rowToContact(contactRow));
+      } else {
+        dealRow = this.dealRowHome(workspaceId, recipientId);
+        if (!dealRow) throw new CrmError(404, "Lead not found in this workspace.");
+        const contactId = nullableStr(dealRow.contact_id);
+        contactRow = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
+        email = contactRow ? normalizeEmail(contactRow.email) : "";
+        name = contactRow ? contactDisplayName(rowToContact(contactRow)) : str(dealRow.title);
+      }
+      if (!isValidEmail(email)) throw new CrmError(400, `${name || "This recipient"} has no email address.`);
+      const key = email.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const context = this.templateContext(workspaceId, actor, {
+        contactId: contactRow ? str(contactRow.id) : null,
+        dealId: dealRow ? str(dealRow.id) : null,
+        companyId: nullableStr(contactRow?.company_id ?? dealRow?.company_id ?? null),
+      });
+      const rendered = fillCrmTemplate(str(template.subject), str(template.body), context);
+      out.push({
+        recipientType, recipientId, contactId: contactRow ? str(contactRow.id) : null, name,
+        email, subject: rendered.subject, body: rendered.body, html: rendered.html,
+      });
+    }
+    return out;
+  }
+
+  async saveCampaign(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): Promise<CrmCampaignDetail> {
+    requireWritable(actor);
+    requirePerson(actor, "manage campaigns");
+    this.ensureWorkspace(workspaceId, actor);
+    const existingRow = id ? (isCrmId(id) ? this.campaignRow(workspaceId, id) : null) : null;
+    if (id && !existingRow) throw new CrmError(404, "Campaign not found in this workspace.");
+    if (existingRow && !this.canOwnRecord(existingRow, actor)) throw new CrmError(403, "Only the owner or an admin can change this campaign.");
+    if (existingRow && str(existingRow.status) !== "draft") throw new CrmError(400, "Only draft campaigns can be edited.");
+    const existingRecipients = existingRow ? this.campaignRecipients(str(existingRow.id)).map((item) => ({ type: item.recipientType, id: item.recipientId })) : [];
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existingRow?.name,
+      templateId: payload.templateId !== undefined ? payload.templateId : existingRow?.template_id,
+      mailbox: payload.mailbox !== undefined ? payload.mailbox : existingRow?.mailbox,
+      recipients: payload.recipients !== undefined ? payload.recipients : existingRecipients,
+      sendAt: payload.sendAt !== undefined ? payload.sendAt : existingRow?.send_at,
+      dailyCap: payload.dailyCap !== undefined ? payload.dailyCap : existingRow?.daily_cap,
+    };
+    const checked = validateCampaignInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the campaign.", checked.errors);
+    const value = checked.value;
+    if (!value.recipients.length) throw new CrmError(400, "Choose at least one person or lead.");
+    const template = this.templateRow(workspaceId, value.templateId);
+    if (!template || !this.canUseTemplate(template, actor)) throw new CrmError(404, "Template not found in this workspace.");
+    if (num(template.active, 1) !== 1) throw new CrmError(400, "This template is not active.");
+    if (value.mailbox && this.mail) {
+      try {
+        const status = this.mail.status();
+        if (status.accounts.length && !status.accounts.some((account) => account.toLowerCase() === value.mailbox)) throw new CrmError(400, "Choose a connected mailbox.");
+      } catch (error) {
+        if (error instanceof CrmError) throw error;
+      }
+    }
+    const rows = this.buildCampaignRecipients(workspaceId, template, value.recipients, actor);
+    if (!rows.length) throw new CrmError(400, "Choose at least one recipient with an email address.");
+    const campaignId = existingRow ? str(existingRow.id) : randomUUID();
+    const at = this.now();
+    if (existingRow) {
+      this.run(
+        `UPDATE crm_campaigns SET name = ?, template_id = ?, mailbox = ?, send_at = ?, daily_cap = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?`,
+        value.name, value.templateId, value.mailbox, value.sendAt, value.dailyCap, actor.id, at, campaignId,
+      );
+    } else {
+      this.run(
+        `INSERT INTO crm_campaigns (id, workspace_id, name, template_id, mailbox, send_at, daily_cap, status, owner_id, approved_at, approved_by, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, NULL, '', ?, ?, ?, ?, 1)`,
+        campaignId, workspaceId, value.name, value.templateId, value.mailbox, value.sendAt, value.dailyCap, actor.id, actor.id, actor.id, at, at,
+      );
+    }
+    this.run("DELETE FROM crm_campaign_recipients WHERE campaign_id = ?", campaignId);
+    rows.forEach((item, index) => {
+      this.run(
+        `INSERT INTO crm_campaign_recipients (id, workspace_id, campaign_id, recipient_type, recipient_id, contact_id, name, email, subject, body, html, status, error, event_id, sent_at, position, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '', NULL, NULL, ?, ?, ?)`,
+        randomUUID(), workspaceId, campaignId, item.recipientType, item.recipientId, item.contactId, item.name, item.email, item.subject, item.body, item.html, index, at, at,
+      );
+    });
+    this.audit(workspaceId, "campaign_save", "campaign", campaignId, actor, value.name);
+    return this.campaignDetail(workspaceId, campaignId);
+  }
+
+  async listCampaigns(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): Promise<{ items: CrmCampaign[]; total: number; page: number; limit: number; hasMore: boolean }> {
+    if (actor) requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    await this.processDueCampaigns(workspaceId);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where = ["c.deleted_at IS NULL", "c.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    if (actor && !isAdmin(actor)) { where.push("(c.owner_id = ? OR c.created_by = ?)"); params.push(actor.id, actor.id); }
+    if (query.status && (["draft", "approved", "paused", "stopped", "completed"] as const).includes(query.status as CrmCampaignStatus)) { where.push("c.status = ?"); params.push(query.status); }
+    for (const term of searchTerms(query.q)) { where.push("lower(c.name) LIKE ? ESCAPE '\\'"); params.push(`%${escapeLike(term)}%`); }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_campaigns c WHERE ${clause}`, ...params)?.n);
+    const rows = this.all(
+      `SELECT c.*, COALESCE((SELECT t.name FROM crm_templates t WHERE t.id = c.template_id), '') AS template_name
+       FROM crm_campaigns c WHERE ${clause} ORDER BY c.updated_at DESC, c.created_at DESC LIMIT ? OFFSET ?`,
+      ...params, limit, (page - 1) * limit,
+    );
+    return { items: rows.map((row) => rowToCampaign(row, this.campaignCounts(str(row.id)))), total, page, limit, hasMore: page * limit < total };
+  }
+
+  async getCampaign(workspaceId: string, id: string, actor: CrmActor): Promise<CrmCampaignDetail> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    await this.processDueCampaigns(workspaceId);
+    const row = isCrmId(id) ? this.campaignRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Campaign not found in this workspace.");
+    if (!this.canOwnRecord(row, actor) && !isAdmin(actor)) throw new CrmError(404, "Campaign not found in this workspace.");
+    return { campaign: rowToCampaign(row, this.campaignCounts(id)), recipients: this.campaignRecipients(id) };
+  }
+
+  async removeCampaign(workspaceId: string, id: string, actor: CrmActor): Promise<{ ok: true }> {
+    requireWritable(actor);
+    requirePerson(actor, "delete campaigns");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.campaignRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Campaign not found in this workspace.");
+    if (!this.canOwnRecord(row, actor)) throw new CrmError(403, "Only the owner or an admin can delete this campaign.");
+    const at = this.now();
+    const queued = this.all("SELECT id, event_id FROM crm_campaign_recipients WHERE campaign_id = ? AND status = 'queued'", id);
+    for (const item of queued) {
+      this.run("UPDATE crm_campaign_recipients SET status = 'stopped', error = 'Campaign deleted.', updated_at = ? WHERE id = ?", at, str(item.id));
+      if (str(item.event_id)) this.run("UPDATE crm_email_events SET deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'", at, at, str(item.event_id));
+    }
+    this.run("UPDATE crm_campaigns SET deleted_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, actor.id, at, id);
+    this.audit(workspaceId, "campaign_delete", "campaign", id, actor, str(row.name));
+    return { ok: true };
+  }
+
+  async approveCampaign(workspaceId: string, id: string, actor: CrmActor): Promise<CrmCampaignDetail> {
+    requireWritable(actor);
+    requirePerson(actor, "approve campaigns");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.campaignRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Campaign not found in this workspace.");
+    if (!this.canOwnRecord(row, actor)) throw new CrmError(403, "Only the owner or an admin can approve this campaign.");
+    if (str(row.status) !== "draft") throw new CrmError(400, "Only draft campaigns can be approved.");
+    const template = this.templateRow(workspaceId, str(row.template_id));
+    if (!template || num(template.active, 1) !== 1) throw new CrmError(400, "This campaign's template is not active.");
+    const recipients = this.campaignRecipients(id);
+    if (!recipients.length) throw new CrmError(400, "Choose at least one recipient before approving this campaign.");
+    const at = this.now();
+    this.run("UPDATE crm_campaigns SET status = 'approved', approved_at = ?, approved_by = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, actor.name || actor.id, actor.id, at, id);
+    for (const recipient of recipients) {
+      if (recipient.eventId) continue;
+      const eventId = randomUUID();
+      const dealId = recipient.recipientType === "deal" ? recipient.recipientId : null;
+      const contactId = recipient.contactId ?? (recipient.recipientType === "contact" ? recipient.recipientId : null);
+      this.run(
+        `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, contact_id, company_id, deal_id, quote_id, template_id, campaign_id, campaign_recipient_id, error, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, '', '', 'outbound', 'queued', ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, '', ?, ?, ?)`,
+        eventId, workspaceId, str(row.mailbox), recipient.subject, recipient.body, str(row.mailbox), JSON.stringify([recipient.email]),
+        contactId, dealId, str(row.template_id), id, recipient.id, str(row.created_by), at, at,
+      );
+      this.run("UPDATE crm_campaign_recipients SET event_id = ?, updated_at = ? WHERE id = ?", eventId, at, recipient.id);
+    }
+    await this.processDueCampaigns(workspaceId);
+    return this.campaignDetail(workspaceId, id);
+  }
+
+  async setCampaignStatus(workspaceId: string, id: string, actionRaw: unknown, actor: CrmActor): Promise<CrmCampaignDetail> {
+    requireWritable(actor);
+    requirePerson(actor, "change campaigns");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.campaignRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Campaign not found in this workspace.");
+    if (!this.canOwnRecord(row, actor)) throw new CrmError(403, "Only the owner or an admin can change this campaign.");
+    const action = actionRaw === "pause" || actionRaw === "resume" || actionRaw === "stop" ? actionRaw : null;
+    if (!action) throw new CrmError(400, "Choose pause, resume or stop.");
+    const current = str(row.status);
+    const at = this.now();
+    if (action === "pause") {
+      if (current !== "approved") throw new CrmError(400, "Only an approved campaign can be paused.");
+      this.run("UPDATE crm_campaigns SET status = 'paused', updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, at, id);
+    } else if (action === "resume") {
+      if (current !== "paused") throw new CrmError(400, "Only a paused campaign can be resumed.");
+      this.run("UPDATE crm_campaigns SET status = 'approved', updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, at, id);
+      await this.processDueCampaigns(workspaceId);
+    } else {
+      if (current === "stopped" || current === "completed") throw new CrmError(400, "This campaign has already finished.");
+      this.run("UPDATE crm_campaigns SET status = 'stopped', updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", actor.id, at, id);
+      const queued = this.all("SELECT id, event_id FROM crm_campaign_recipients WHERE campaign_id = ? AND status = 'queued'", id);
+      for (const item of queued) {
+        this.run("UPDATE crm_campaign_recipients SET status = 'stopped', error = 'Stopped by the user.', updated_at = ? WHERE id = ?", at, str(item.id));
+        if (str(item.event_id)) this.run("UPDATE crm_email_events SET deleted_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'", at, at, str(item.event_id));
+      }
+    }
+    this.audit(workspaceId, `campaign_${action}`, "campaign", id, actor, str(row.name));
+    return this.campaignDetail(workspaceId, id);
+  }
+
+  private async processDueCampaigns(workspaceId: string): Promise<void> {
+    if (!this.mail) return;
+    const at = this.now();
+    const rows = this.all(
+      "SELECT * FROM crm_campaigns WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'approved' AND (send_at IS NULL OR send_at <= ?) ORDER BY send_at, created_at LIMIT 20",
+      workspaceId, at,
+    );
+    for (const row of rows) await this.dispatchCampaign(row, at);
+  }
+
+  private async dispatchCampaign(row: Row, at: number): Promise<void> {
+    if (!this.mail) return;
+    const campaignId = str(row.id);
+    const queued = this.campaignRecipients(campaignId).filter((item) => item.status === "queued");
+    if (!queued.length) {
+      this.run("UPDATE crm_campaigns SET status = 'completed', updated_at = ? WHERE id = ? AND status = 'approved'", at, campaignId);
+      return;
+    }
+    let accounts: string[] = [];
+    try { accounts = this.mail.status().accounts; } catch { accounts = []; }
+    const mailbox = str(row.mailbox) || accounts[0] || "";
+    if (!mailbox || !accounts.some((account) => account.toLowerCase() === mailbox.toLowerCase())) {
+      for (const recipient of queued) {
+        const error = "No mailbox is connected.";
+        this.run("UPDATE crm_campaign_recipients SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'", error, at, recipient.id);
+        if (recipient.eventId) this.run("UPDATE crm_email_events SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status = 'queued'", error, at, recipient.eventId);
+      }
+      this.run("UPDATE crm_campaigns SET status = 'completed', updated_at = ? WHERE id = ? AND status = 'approved'", at, campaignId);
+      return;
+    }
+    const date = new Date(at);
+    const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+    const sentToday = num(this.get(
+      "SELECT COUNT(*) AS n FROM crm_campaign_recipients WHERE campaign_id = ? AND status = 'sent' AND sent_at >= ? AND sent_at < ?",
+      campaignId, start, start + 86_400_000,
+    )?.n);
+    let remaining = Math.max(0, num(row.daily_cap, 100) - sentToday);
+    for (const recipient of queued) {
+      if (remaining <= 0) break;
+      let eventId = recipient.eventId;
+      if (!eventId) {
+        eventId = randomUUID();
+        const dealId = recipient.recipientType === "deal" ? recipient.recipientId : null;
+        const contactId = recipient.contactId ?? (recipient.recipientType === "contact" ? recipient.recipientId : null);
+        this.run(
+          `INSERT INTO crm_email_events (id, workspace_id, mailbox, thread_key, message_id, direction, status, subject, text, from_address, to_addresses, contact_id, company_id, deal_id, quote_id, template_id, campaign_id, campaign_recipient_id, error, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, '', '', 'outbound', 'queued', ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, '', ?, ?, ?)`,
+          eventId, str(row.workspace_id), mailbox, recipient.subject, recipient.body, mailbox, JSON.stringify([recipient.email]),
+          contactId, dealId, str(row.template_id), campaignId, recipient.id, str(row.created_by), at, at,
+        );
+        this.run("UPDATE crm_campaign_recipients SET event_id = ?, updated_at = ? WHERE id = ?", eventId, at, recipient.id);
+      }
+      try {
+        const sent = await this.mail.send(mailbox, {
+          to: [recipient.email], subject: recipient.subject, text: recipient.body, ...(recipient.html ? { html: recipient.html } : {}),
+        });
+        const accepted = sent.accepted.map((address) => address.trim().toLowerCase());
+        const rejected = sent.rejected.map((address) => address.trim().toLowerCase());
+        if (rejected.includes(recipient.email.toLowerCase()) || (accepted.length > 0 && !accepted.includes(recipient.email.toLowerCase()))) {
+          const error = rejected.length ? `Rejected by the mail server: ${rejected.join(", ")}` : "The mail server did not accept this message.";
+          this.run("UPDATE crm_email_events SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", error, at, eventId);
+          this.run("UPDATE crm_campaign_recipients SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", error, at, recipient.id);
+          continue;
+        }
+        const messageId = sent.messageId || "";
+        const threadKey = messageId ? crmThreadKey({ messageId }) : `draft:${eventId}`;
+        this.run("UPDATE crm_email_events SET status = 'sent', message_id = ?, thread_key = ?, error = '', updated_at = ? WHERE id = ?", messageId, threadKey, at, eventId);
+        this.run("UPDATE crm_campaign_recipients SET status = 'sent', sent_at = ?, error = '', updated_at = ? WHERE id = ?", at, at, recipient.id);
+        const contactId = recipient.contactId ?? (recipient.recipientType === "contact" ? recipient.recipientId : null);
+        if (contactId) this.upsertThreadLink(str(row.workspace_id), str(row.created_by), mailbox, threadKey, "contact", contactId, recipient.subject, "Sent", 0, at);
+        if (recipient.recipientType === "deal") this.upsertThreadLink(str(row.workspace_id), str(row.created_by), mailbox, threadKey, "deal", recipient.recipientId, recipient.subject, "Sent", 0, at);
+        remaining -= 1;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "The message could not be sent.";
+        this.run("UPDATE crm_email_events SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", message, at, eventId);
+        this.run("UPDATE crm_campaign_recipients SET status = 'failed', error = ?, updated_at = ? WHERE id = ?", message, at, recipient.id);
+      }
+    }
+    const left = num(this.get("SELECT COUNT(*) AS n FROM crm_campaign_recipients WHERE campaign_id = ? AND status = 'queued'", campaignId)?.n);
+    this.run("UPDATE crm_campaigns SET status = ?, updated_at = ? WHERE id = ? AND status = 'approved'", left === 0 ? "completed" : "approved", at, campaignId);
   }
 
   tool(workspaceId: string, envelope: CrmToolEnvelope, actor: CrmActor): Record<string, unknown> {
