@@ -7,6 +7,7 @@ import { CrmError, crmWorkspaceId, type CrmListQuery, type CrmManager } from "..
 import {
   CRM_DEFAULT_WORKSPACE,
   CRM_MAX_IMPORT_BYTES,
+  CRM_DOCUMENT_MAX_BYTES,
   isCrmId,
   type CrmActor,
 } from "../../shared/crm.ts";
@@ -1303,6 +1304,47 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         return;
       }
 
+      // A10 Dashboard
+      if (path === "/api/crm/dashboard" || path === "/api/crm/dashboard/pdf") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = {
+          from: ctx.url.searchParams.get("from") ?? undefined,
+          to: ctx.url.searchParams.get("to") ?? undefined,
+          scope: ctx.url.searchParams.get("scope") ?? "workspace",
+        };
+        if (path === "/api/crm/dashboard") {
+          ctx.json(res, 200, { dashboard: manager.dashboard(workspaceId, payload, actor) });
+          return;
+        }
+        ctx.json(res, 200, { ok: true, ...manager.dashboardPdf(workspaceId, payload, actor) });
+        return;
+      }
+
+      // A10 Document capture
+      if (path === "/api/crm/capture/status") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        ctx.json(res, 200, manager.captureStatus());
+        return;
+      }
+      if (path === "/api/crm/capture/extract") {
+        if (method !== "POST") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const payload = await body(ctx, Math.ceil((CRM_DOCUMENT_MAX_BYTES * 4) / 3) + 128 * 1024);
+        const result = await manager.extractDocument(workspaceId, payload, actor);
+        ctx.json(res, 200, { ok: true, result });
+        return;
+      }
+
       // Export
       if (path === "/api/crm/export") {
         if (method !== "GET") {
@@ -1324,15 +1366,68 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         ctx.json(res, 200, { ...result, ok: true });
         return;
       }
+      if (path === "/api/crm/export/data") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const params = ctx.url.searchParams;
+        const entity = params.get("entity") ?? params.get("type");
+        const columns = params.get("columns") ?? undefined;
+        const result = manager.exportEntityCsv(workspaceId, entity, listQuery(ctx), columns, actor);
+        ctx.json(res, 200, { ok: true, ...result });
+        return;
+      }
+      if (path === "/api/crm/export/stream") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const params = ctx.url.searchParams;
+        const entity = params.get("entity") ?? params.get("type");
+        const columns = params.get("columns") ?? undefined;
+        if (typeof res.write === "function" && typeof res.end === "function" && typeof res.writeHead === "function") {
+          let started = false;
+          try {
+            manager.streamEntityCsv(workspaceId, entity, listQuery(ctx), columns, actor, (chunk) => {
+              if (!started) {
+                res.writeHead(200, { "content-type": "text/csv; charset=utf-8", "cache-control": "no-store" });
+                started = true;
+              }
+              res.write(chunk);
+            });
+            res.end();
+          } catch (error) {
+            if (!started) fail(res, ctx.json, error);
+            else res.end();
+          }
+          return;
+        }
+        const result = manager.exportEntityCsv(workspaceId, entity, listQuery(ctx), columns, actor);
+        ctx.json(res, 200, { ok: true, ...result });
+        return;
+      }
 
       // Import
-      if (path === "/api/crm/import/preview" || path === "/api/crm/import/commit" || path === "/api/crm/import/json") {
+      if (path === "/api/crm/import/preview" || path === "/api/crm/import/commit" || path === "/api/crm/import/json" || path === "/api/crm/import/plan" || path === "/api/crm/import/run") {
         if (method !== "POST") {
           ctx.json(res, 405, { error: "Method not allowed." });
           return;
         }
         const workspaceId = workspaceFrom(ctx);
         const payload = await body(ctx, CRM_MAX_IMPORT_BYTES + 64 * 1024);
+        if (path === "/api/crm/import/plan") {
+          const plan = manager.planImport(workspaceId, payload, actor);
+          ctx.json(res, 200, { ok: true, plan });
+          return;
+        }
+        if (path === "/api/crm/import/run") {
+          const result = manager.commitImportV2(workspaceId, payload, actor);
+          ctx.json(res, 200, { ok: true, result });
+          return;
+        }
         if (path === "/api/crm/import/preview") {
           const preview = manager.previewImport(workspaceId, payload.type, payload.csv, actor);
           ctx.json(res, 200, { preview });

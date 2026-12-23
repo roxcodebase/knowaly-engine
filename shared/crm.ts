@@ -3165,3 +3165,229 @@ export function validateCrmWebformInput(
   if (Object.keys(errors).length) return { ok: false, errors };
   return { ok: true, value: { name, active, fields, targetPipelineId, targetStageId, ownerId, source, tags, thankYouMessage, redirectUrl } };
 }
+
+// ---- A10: dashboard, CSV import/export and document capture ----
+export const CRM_DASHBOARD_SCOPES = ["mine", "workspace"] as const;
+export type CrmDashboardScope = (typeof CRM_DASHBOARD_SCOPES)[number];
+export const CRM_DASHBOARD_CARDS = [
+  "openLeads",
+  "leadsWonThisMonth",
+  "pipelineValue",
+  "quotesSent",
+  "quotesAccepted",
+  "activitiesDueToday",
+  "mailSentThisWeek",
+] as const;
+export type CrmDashboard = {
+  workspaceId: string;
+  from: string;
+  to: string;
+  scope: CrmDashboardScope;
+  generatedAt: number;
+  cards: {
+    openLeads: number;
+    leadsWonThisMonth: number;
+    pipelineValue: number;
+    pipelineCurrency: string;
+    quotesSent: number;
+    quotesAccepted: number;
+    activitiesDueToday: number;
+    mailSentThisWeek: number;
+  };
+  charts: {
+    leadsByStage: { id: string; label: string; count: number }[];
+    leadsBySource: { label: string; count: number }[];
+    wonLostByMonth: { month: string; won: number; lost: number }[];
+    activitiesByType: { kind: string; label: string; count: number }[];
+  };
+};
+
+export const CRM_IMPORT_ENTITIES = ["leads", "persons", "organisations", "products"] as const;
+export type CrmImportEntity = (typeof CRM_IMPORT_ENTITIES)[number];
+export type CrmImportField = { key: string; label: string; required?: boolean };
+export const CRM_IMPORT_FIELDS: Record<CrmImportEntity, CrmImportField[]> = {
+  leads: [
+    { key: "title", label: "Lead title", required: true },
+    { key: "amount", label: "Amount" },
+    { key: "currency", label: "Currency" },
+    { key: "closeDate", label: "Close date" },
+    { key: "stage", label: "Stage" },
+    { key: "pipeline", label: "Pipeline" },
+    { key: "source", label: "Source" },
+    { key: "leadType", label: "Lead type" },
+    { key: "description", label: "Description" },
+    { key: "tags", label: "Tags" },
+    { key: "personEmail", label: "Person email" },
+    { key: "companyName", label: "Organisation name" },
+  ],
+  persons: [
+    { key: "name", label: "Name" },
+    { key: "email", label: "Email" },
+    { key: "phone", label: "Phone" },
+    { key: "title", label: "Job title" },
+    { key: "status", label: "Status" },
+    { key: "source", label: "Source" },
+    { key: "description", label: "Description" },
+    { key: "tags", label: "Tags" },
+    { key: "companyName", label: "Organisation name" },
+  ],
+  organisations: [
+    { key: "name", label: "Name", required: true },
+    { key: "domain", label: "Domain" },
+    { key: "website", label: "Website" },
+    { key: "phone", label: "Phone" },
+    { key: "address", label: "Address" },
+    { key: "description", label: "Description" },
+    { key: "tags", label: "Tags" },
+  ],
+  products: [
+    { key: "name", label: "Name", required: true },
+    { key: "sku", label: "SKU" },
+    { key: "description", label: "Description" },
+    { key: "price", label: "Price" },
+    { key: "currency", label: "Currency" },
+    { key: "active", label: "Active (yes/no)" },
+    { key: "tags", label: "Tags" },
+  ],
+};
+export const CRM_IMPORT_CUSTOM_PREFIX = "custom:";
+export type CrmImportMapping = Record<string, string>;
+export type CrmImportChoice = "skip" | "create";
+export type CrmImportDuplicateField = "email" | "phone" | "name";
+export type CrmImportPlanRow = {
+  line: number;
+  raw: Record<string, string>;
+  mapped: Record<string, string>;
+  attributes: Record<string, string>;
+  errors: string[];
+  duplicateField: CrmImportDuplicateField | null;
+  duplicateOf: string | null;
+  action: "create" | "skip" | "invalid";
+};
+export type CrmImportPlan = {
+  entity: CrmImportEntity;
+  columns: string[];
+  mapping: CrmImportMapping;
+  rows: CrmImportPlanRow[];
+  sample: CrmImportPlanRow[];
+  summary: { rows: number; wouldCreate: number; wouldSkip: number; invalid: number; duplicates: number };
+  caps: { maxBytes: number; maxRows: number };
+};
+export type CrmImportRunRow = {
+  line: number;
+  status: "created" | "skipped" | "invalid";
+  recordId?: string;
+  error?: string;
+};
+export type CrmImportRunResult = {
+  entity: CrmImportEntity;
+  imported: number;
+  skipped: number;
+  invalid: number;
+  results: CrmImportRunRow[];
+  summary: { rows: number; created: number; skipped: number; invalid: number };
+  caps: { maxBytes: number; maxRows: number };
+};
+
+export const CRM_EXPORT_ENTITIES = ["leads", "persons", "organisations", "products", "quotes", "activities"] as const;
+export type CrmExportEntity = (typeof CRM_EXPORT_ENTITIES)[number];
+export const CRM_EXPORT_FIELDS: Record<CrmExportEntity, CrmImportField[]> = {
+  leads: [
+    { key: "title", label: "Title" },
+    { key: "stage", label: "Stage" },
+    { key: "pipeline", label: "Pipeline" },
+    { key: "amount", label: "Amount" },
+    { key: "currency", label: "Currency" },
+    { key: "outcome", label: "Outcome" },
+    { key: "source", label: "Source" },
+    { key: "ownerId", label: "Owner" },
+    { key: "closeDate", label: "Close date" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+  persons: [
+    { key: "name", label: "Name" },
+    { key: "email", label: "Email" },
+    { key: "phone", label: "Phone" },
+    { key: "title", label: "Job title" },
+    { key: "companyName", label: "Organisation" },
+    { key: "status", label: "Status" },
+    { key: "source", label: "Source" },
+    { key: "ownerId", label: "Owner" },
+    { key: "tags", label: "Tags" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+  organisations: [
+    { key: "name", label: "Name" },
+    { key: "domain", label: "Domain" },
+    { key: "website", label: "Website" },
+    { key: "phone", label: "Phone" },
+    { key: "address", label: "Address" },
+    { key: "tags", label: "Tags" },
+    { key: "ownerId", label: "Owner" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+  products: [
+    { key: "name", label: "Name" },
+    { key: "sku", label: "SKU" },
+    { key: "price", label: "Price" },
+    { key: "currency", label: "Currency" },
+    { key: "active", label: "Active" },
+    { key: "tags", label: "Tags" },
+    { key: "ownerId", label: "Owner" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+  quotes: [
+    { key: "number", label: "Number" },
+    { key: "subject", label: "Subject" },
+    { key: "status", label: "Status" },
+    { key: "total", label: "Total" },
+    { key: "currency", label: "Currency" },
+    { key: "ownerId", label: "Owner" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+  activities: [
+    { key: "kind", label: "Type" },
+    { key: "title", label: "Title" },
+    { key: "dueAt", label: "Due" },
+    { key: "completedAt", label: "Completed" },
+    { key: "ownerId", label: "Owner" },
+    { key: "createdAt", label: "Created" },
+    { key: "updatedAt", label: "Updated" },
+  ],
+};
+export type CrmExportResult = {
+  entity: CrmExportEntity;
+  filename: string;
+  csv: string;
+  count: number;
+  columns: { key: string; label: string }[];
+};
+
+export const CRM_DOCUMENT_MAX_BYTES = 1 * 1024 * 1024;
+export const CRM_DOCUMENT_TYPES = ["application/pdf", "image/png", "image/jpeg", "image/webp"] as const;
+export type CrmDocumentType = (typeof CRM_DOCUMENT_TYPES)[number];
+export type CrmCaptureEntity = "lead" | "person";
+export type CrmCaptureStatus = { available: boolean; maxBytes: number; types: readonly string[] };
+export type CrmCaptureFields = {
+  title: string;
+  description: string;
+  amount: string;
+  currency: string;
+  closeDate: string;
+  leadType: string;
+  name: string;
+  email: string;
+  phone: string;
+  jobTitle: string;
+  companyName: string;
+};
+export type CrmCaptureResult = {
+  entity: CrmCaptureEntity;
+  fields: CrmCaptureFields;
+  saved: false;
+};

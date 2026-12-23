@@ -5585,7 +5585,30 @@ function ensureCrm(): CrmManager | null {
     if (crm) { crm.close(); crm = null; }
     return null;
   }
-  if (!crm) crm = new CrmManager({ file: join(DATA_DIR, "crm.db"), mail: createCrmMailTransport(emailService) });
+  if (!crm) crm = new CrmManager({
+    file: join(DATA_DIR, "crm.db"),
+    mail: createCrmMailTransport(emailService),
+    documentExtractor: async ({ entity, fileName, mime, dataBase64 }) => {
+      const bot = store.bots[0];
+      if (!bot) return null;
+      const job = sideJobs.text("suggested-reply", bot.id);
+      if (!job) return null;
+      const wanted = entity === "lead"
+        ? ["title", "description", "amount", "currency", "closeDate", "leadType", "companyName"]
+        : ["name", "email", "phone", "jobTitle", "title", "companyName", "description"];
+      const prompt = [
+        `Read the attached ${mime} document named "${fileName}".`,
+        `Extract CRM ${entity} fields. Reply with one JSON object only, using these keys: ${wanted.join(", ")}.`,
+        "Use empty strings for fields that are not in the document. Dates use YYYY-MM-DD. Amount is a plain number without a currency symbol.",
+        `Document bytes (base64): ${dataBase64}`,
+      ].join("\n");
+      try {
+        return await job.generateText(prompt, { timeoutMs: 60_000, maxOutputTokens: 700 });
+      } catch {
+        return null;
+      }
+    },
+  });
   return crm;
 }
 function learningPromptPart(workspaceId: string, query: string | undefined, turnId: string | undefined, withTools: boolean): { id: string; label: string; text: string } {

@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { DATA_DIR } from "./config.ts";
 import { buildQuotePdf } from "./crm-pdf.ts";
+import { buildDashboardPdf } from "./crm-dashboard-pdf.ts";
 import type { CrmMailTransport } from "./crm-mail.ts";
 import {
   CRM_CSV_COLUMNS,
@@ -41,6 +42,12 @@ import {
   validateCrmAttributeInput,
   validateCrmAttributeValue,
   CRM_MAX_EXPORT_ROWS,
+  CRM_IMPORT_FIELDS,
+  CRM_IMPORT_CUSTOM_PREFIX,
+  CRM_EXPORT_ENTITIES,
+  CRM_EXPORT_FIELDS,
+  CRM_DOCUMENT_MAX_BYTES,
+  CRM_DOCUMENT_TYPES,
   CRM_MAX_IMPORT_BYTES,
   CRM_MAX_IMPORT_ROWS,
   CRM_MAX_PAGE_SIZE,
@@ -88,6 +95,22 @@ import {
   validateStageName,
   validateWarehouseInput,
   type CrmActor,
+  type CrmDashboard,
+  type CrmDashboardScope,
+  type CrmImportEntity,
+  type CrmImportMapping,
+  type CrmImportPlan,
+  type CrmImportPlanRow,
+  type CrmImportRunResult,
+  type CrmImportRunRow,
+  type CrmImportChoice,
+  type CrmImportDuplicateField,
+  type CrmExportEntity,
+  type CrmExportResult,
+  type CrmCaptureEntity,
+  type CrmCaptureFields,
+  type CrmCaptureResult,
+  type CrmCaptureStatus,
   type CrmActivity,
   type CrmAttribute,
   type CrmAttributeEntity,
@@ -195,6 +218,13 @@ export type CrmWebhookSender = (input: {
   timeoutMs: number;
 }) => Promise<{ status: number; error?: string }>;
 
+export type CrmDocumentExtractor = (input: {
+  entity: "lead" | "person";
+  fileName: string;
+  mime: string;
+  dataBase64: string;
+}) => Promise<string | null>;
+
 export interface CrmManagerOptions {
   /** Defaults to crm.db in the engine's data folder. */
   file?: string;
@@ -209,6 +239,8 @@ export interface CrmManagerOptions {
   webhookSchedule?: (task: () => void, delayMs: number) => void;
   /** Test overrides for public webform throttling. */
   webformRateLimit?: Partial<{ tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number }>;
+  /** Existing engine AI provider for document capture. Absent means manual entry only. */
+  documentExtractor?: CrmDocumentExtractor | null;
 }
 
 type Row = Record<string, unknown>;
@@ -909,6 +941,7 @@ export class CrmManager {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly mail: CrmMailTransport | null;
+  private readonly documentExtractor: CrmDocumentExtractor | null;
   private readonly webhookSender: CrmWebhookSender;
   private readonly webhookSchedule: (task: () => void, delayMs: number) => void;
   private readonly webformRate: { tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number };
@@ -920,6 +953,7 @@ export class CrmManager {
     this.filesDir = options.filesDir ?? join(DATA_DIR, "crm-files");
     this.now = options.now ?? Date.now;
     this.mail = options.mail ?? null;
+    this.documentExtractor = options.documentExtractor ?? null;
     this.webhookSender = options.webhookSender ?? defaultWebhookSender;
     this.webhookSchedule = options.webhookSchedule ?? ((task, delayMs) => {
       const timer = setTimeout(task, delayMs);
@@ -4716,6 +4750,876 @@ export class CrmManager {
     return this.auditFor(workspaceId, recordType, recordId, Math.min(Math.max(limit, 1), 100));
   }
 
+  // ---- A10: dashboard ----
+  dashboard(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmDashboard {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const effective = this.effectivePermissions(workspaceId, actor);
+    const canLeads = crmHasPermission(effective.permissions, "leads.view");
+    const canQuotes = crmHasPermission(effective.permissions, "quotes.view");
+    const canActivities = crmHasPermission(effective.permissions, "activities.view");
+    const canMail = crmHasPermission(effective.permissions, "mail.view");
+    if (!canLeads && !canQuotes && !canActivities && !canMail) {
+      throw new CrmError(403, "You do not have permission to view the dashboard.");
+    }
+    const now = this.now();
+    const today = new Date(now).toISOString().slice(0, 10);
+    const monthStart = `${today.slice(0, 8)}01`;
+    const rawFrom = typeof payload.from === "string" ? payload.from.trim() : "";
+    const rawTo = typeof payload.to === "string" ? payload.to.trim() : "";
+    const from = normalizeDate(rawFrom || monthStart);
+    const to = normalizeDate(rawTo || today);
+    if (!from || !to) throw new CrmError(400, "Use dates in YYYY-MM-DD format.");
+    if (from > to) throw new CrmError(400, "The start date must be on or before the end date.");
+    const scope: CrmDashboardScope = payload.scope === "mine" ? "mine" : "workspace";
+    const fromMs = Date.parse(`${from}T00:00:00Z`);
+    const toMs = Date.parse(`${to}T00:00:00Z`) + 86_400_000;
+    const mineDeal = scope === "mine" ? " AND d.owner_id = ?" : "";
+    const dealParams = (): SqlParam[] => (scope === "mine" ? [workspaceId, fromMs, toMs, actor.id] : [workspaceId, fromMs, toMs]);
+    const dayStart = Date.parse(`${today}T00:00:00Z`);
+    const dayEnd = dayStart + 86_400_000;
+    const monthFrom = Date.parse(`${monthStart}T00:00:00Z`);
+    const nextMonthDate = new Date(monthFrom);
+    nextMonthDate.setUTCMonth(nextMonthDate.getUTCMonth() + 1);
+    const monthTo = nextMonthDate.getTime();
+    const weekday = new Date(dayStart).getUTCDay();
+    const weekStart = dayStart - ((weekday + 6) % 7) * 86_400_000;
+    const weekEnd = weekStart + 7 * 86_400_000;
+
+    let openLeads = 0;
+    let leadsWonThisMonth = 0;
+    let pipelineValue = 0;
+    const leadsByStage: { id: string; label: string; count: number }[] = [];
+    const leadsBySource: { label: string; count: number }[] = [];
+    const wonLostByMonth: { month: string; won: number; lost: number }[] = [];
+    if (canLeads) {
+      openLeads = num(this.get(
+        `SELECT COUNT(*) AS n, COALESCE(SUM(d.amount), 0) AS total FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.outcome = '' AND d.created_at >= ? AND d.created_at < ?${mineDeal}`,
+        ...dealParams(),
+      )?.n);
+      pipelineValue = num(this.get(
+        `SELECT COALESCE(SUM(d.amount), 0) AS total FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.outcome = '' AND d.created_at >= ? AND d.created_at < ?${mineDeal}`,
+        ...dealParams(),
+      )?.total);
+      leadsWonThisMonth = num(this.get(
+        `SELECT COUNT(*) AS n FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.outcome = 'won' AND d.closed_at >= ? AND d.closed_at < ?${scope === "mine" ? " AND d.owner_id = ?" : ""}`,
+        ...(scope === "mine" ? [workspaceId, monthFrom, monthTo, actor.id] : [workspaceId, monthFrom, monthTo]),
+      )?.n);
+      for (const row of this.all(
+        `SELECT d.stage_id AS id, COALESCE(s.name, 'No stage') AS label, COUNT(*) AS count FROM crm_deals d LEFT JOIN crm_stages s ON s.id = d.stage_id AND s.workspace_id = d.workspace_id WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.created_at >= ? AND d.created_at < ?${mineDeal} GROUP BY d.stage_id, s.name ORDER BY count DESC, label COLLATE NOCASE ASC`,
+        ...dealParams(),
+      )) leadsByStage.push({ id: str(row.id), label: str(row.label), count: num(row.count) });
+      for (const row of this.all(
+        `SELECT COALESCE(NULLIF(TRIM(d.source), ''), 'Unknown') AS label, COUNT(*) AS count FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.created_at >= ? AND d.created_at < ?${mineDeal} GROUP BY label ORDER BY count DESC, label COLLATE NOCASE ASC`,
+        ...dealParams(),
+      )) leadsBySource.push({ label: str(row.label), count: num(row.count) });
+      for (const row of this.all(
+        `SELECT strftime('%Y-%m', d.closed_at / 1000, 'unixepoch') AS month, COALESCE(SUM(CASE WHEN d.outcome = 'won' THEN d.amount ELSE 0 END), 0) AS won, COALESCE(SUM(CASE WHEN d.outcome = 'lost' THEN d.amount ELSE 0 END), 0) AS lost FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL AND d.outcome IN ('won', 'lost') AND d.closed_at >= ? AND d.closed_at < ?${mineDeal} GROUP BY month ORDER BY month ASC`,
+        ...dealParams(),
+      )) {
+        wonLostByMonth.push({ month: str(row.month), won: num(row.won), lost: num(row.lost) });
+      }
+    }
+    let quotesSent = 0;
+    let quotesAccepted = 0;
+    if (canQuotes) {
+      const qMine = scope === "mine" ? " AND q.owner_id = ?" : "";
+      const qParams = (): SqlParam[] => (scope === "mine" ? [workspaceId, fromMs, toMs, actor.id] : [workspaceId, fromMs, toMs]);
+      quotesSent = num(this.get(
+        `SELECT COUNT(*) AS n FROM crm_quotes q WHERE q.workspace_id = ? AND q.deleted_at IS NULL AND q.status <> 'draft' AND q.created_at >= ? AND q.created_at < ?${qMine}`,
+        ...qParams(),
+      )?.n);
+      quotesAccepted = num(this.get(
+        `SELECT COUNT(*) AS n FROM crm_quotes q WHERE q.workspace_id = ? AND q.deleted_at IS NULL AND q.status = 'accepted' AND q.created_at >= ? AND q.created_at < ?${qMine}`,
+        ...qParams(),
+      )?.n);
+    }
+    let activitiesDueToday = 0;
+    const activitiesByType: { kind: string; label: string; count: number }[] = [];
+    if (canActivities) {
+      const aMine = scope === "mine" ? " AND (a.owner_id = ? OR (a.owner_id IS NULL AND a.created_by = ?))" : "";
+      activitiesDueToday = num(this.get(
+        `SELECT COUNT(*) AS n FROM crm_activities a WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND a.due_at >= ? AND a.due_at < ?${aMine}`,
+        ...(scope === "mine" ? [workspaceId, dayStart, dayEnd, actor.id, actor.id] : [workspaceId, dayStart, dayEnd]),
+      )?.n);
+      for (const row of this.all(
+        `SELECT a.kind AS kind, COUNT(*) AS count FROM crm_activities a WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND a.created_at >= ? AND a.created_at < ?${aMine} GROUP BY a.kind ORDER BY count DESC, a.kind ASC`,
+        ...(scope === "mine" ? [workspaceId, fromMs, toMs, actor.id, actor.id] : [workspaceId, fromMs, toMs]),
+      )) {
+        const kind = str(row.kind);
+        activitiesByType.push({ kind, label: kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)}` : "Other", count: num(row.count) });
+      }
+    }
+    let mailSentThisWeek = 0;
+    if (canMail) {
+      const mMine = scope === "mine" ? " AND created_by = ?" : "";
+      mailSentThisWeek = num(this.get(
+        `SELECT COUNT(*) AS n FROM crm_email_events WHERE workspace_id = ? AND deleted_at IS NULL AND direction = 'outbound' AND status = 'sent' AND created_at >= ? AND created_at < ?${mMine}`,
+        ...(scope === "mine" ? [workspaceId, weekStart, weekEnd, actor.id] : [workspaceId, weekStart, weekEnd]),
+      )?.n);
+    }
+    return {
+      workspaceId,
+      from,
+      to,
+      scope,
+      generatedAt: now,
+      cards: {
+        openLeads,
+        leadsWonThisMonth,
+        pipelineValue,
+        pipelineCurrency: CRM_DEFAULT_CURRENCY,
+        quotesSent,
+        quotesAccepted,
+        activitiesDueToday,
+        mailSentThisWeek,
+      },
+      charts: { leadsByStage, leadsBySource, wonLostByMonth, activitiesByType },
+    };
+  }
+
+  dashboardPdf(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { filename: string; mime: string; dataBase64: string } {
+    const data = this.dashboard(workspaceId, payload, actor);
+    const pdf = buildDashboardPdf(data);
+    return { filename: `crm-dashboard-${data.from}-to-${data.to}.pdf`, mime: "application/pdf", dataBase64: pdf.toString("base64") };
+  }
+
+  // ---- A10: mapped CSV import ----
+  private importEntity(raw: unknown): CrmImportEntity {
+    const value = String(raw ?? "").trim().toLowerCase();
+    if (value === "leads" || value === "deals") return "leads";
+    if (value === "persons" || value === "contacts") return "persons";
+    if (value === "organisations" || value === "organizations" || value === "companies") return "organisations";
+    if (value === "products") return "products";
+    throw new CrmError(400, "Choose leads, persons, organisations or products.");
+  }
+
+  private importAttrEntity(entity: CrmImportEntity): CrmAttributeEntity {
+    return entity === "leads" ? "lead" : entity === "persons" ? "person" : entity === "organisations" ? "organisation" : "product";
+  }
+
+  private exportAttrEntity(entity: CrmExportEntity): CrmAttributeEntity {
+    return entity === "leads" ? "lead" : entity === "persons" ? "person" : entity === "organisations" ? "organisation" : entity === "products" ? "product" : entity === "quotes" ? "quote" : "activity";
+  }
+
+  private importPermission(entity: CrmImportEntity | CrmExportEntity, action: "create" | "export"): string {
+    return `${entity}.${action}`;
+  }
+
+  private parseMappedCsv(csv: unknown): { columns: string[]; rows: { line: number; cells: string[] }[] } {
+    if (typeof csv !== "string" || !csv.trim()) throw new CrmError(400, "The CSV file is empty.");
+    if (Buffer.byteLength(csv, "utf8") > CRM_MAX_IMPORT_BYTES) {
+      throw new CrmError(413, `The CSV file is larger than the ${Math.round(CRM_MAX_IMPORT_BYTES / (1024 * 1024))} MB cap.`);
+    }
+    const table = parseCsv(csv).filter((row) => row.some((cell) => cell.trim() !== ""));
+    if (!table.length) throw new CrmError(400, "The CSV file is empty.");
+    const header = table[0]!;
+    const columns = header.map((cell, index) => cell.trim() || `Column ${index + 1}`);
+    const dataRows = table.slice(1);
+    if (dataRows.length > CRM_MAX_IMPORT_ROWS) {
+      throw new CrmError(413, `Use at most ${CRM_MAX_IMPORT_ROWS} rows per import. The file has ${dataRows.length} rows.`);
+    }
+    return { columns, rows: dataRows.map((cells, index) => ({ line: index + 2, cells })) };
+  }
+
+  private resolveImportMapping(
+    workspaceId: string,
+    entity: CrmImportEntity,
+    columns: string[],
+    rawMapping: unknown,
+  ): { mapping: CrmImportMapping; attrAliases: Map<string, string> } {
+    const fields = CRM_IMPORT_FIELDS[entity];
+    const allowed = new Set(fields.map((field) => field.key));
+    const attributes = this.attributeRows(workspaceId, this.importAttrEntity(entity)).map((row) => this.attributeFromRow(row));
+    const attrAliases = new Map<string, string>();
+    for (const attr of attributes) {
+      allowed.add(`${CRM_IMPORT_CUSTOM_PREFIX}${attr.key}`);
+      attrAliases.set(normalizeCsvHeader(attr.key), `${CRM_IMPORT_CUSTOM_PREFIX}${attr.key}`);
+      attrAliases.set(normalizeCsvHeader(attr.label), `${CRM_IMPORT_CUSTOM_PREFIX}${attr.key}`);
+    }
+    const mapping: CrmImportMapping = {};
+    if (rawMapping && typeof rawMapping === "object" && !Array.isArray(rawMapping)) {
+      const entries = Object.entries(rawMapping as Record<string, unknown>);
+      for (const [columnKey, targetRaw] of entries) {
+        const target = typeof targetRaw === "string" ? targetRaw.trim() : "";
+        if (!target) continue;
+        if (!allowed.has(target)) throw new CrmError(400, `Unknown import target: ${target}.`);
+        let index = /^\d+$/.test(columnKey) ? Number(columnKey) : columns.findIndex((name) => name === columnKey);
+        if (index < 0 || index >= columns.length) {
+          index = columns.findIndex((name) => normalizeCsvHeader(name) === normalizeCsvHeader(columnKey));
+        }
+        if (index < 0) throw new CrmError(400, `CSV column "${columnKey}" was not found.`);
+        mapping[String(index)] = target;
+      }
+    } else {
+      const aliases: Record<string, string[]> = {
+        name: ["name", "full_name", "contact_name", "company_name", "organisation", "organization"],
+        title: ["title", "job_title", "role"],
+        email: ["email", "e_mail", "mail", "contact_email"],
+        phone: ["phone", "mobile", "phone_number"],
+        companyName: ["company", "company_name", "organisation", "organization"],
+        personEmail: ["person_email", "contact_email", "email"],
+        closeDate: ["close_date", "closedate", "close date"],
+        leadType: ["lead_type", "type"],
+        jobTitle: ["job_title", "title", "role"],
+        active: ["active", "enabled"],
+        price: ["price", "unit_price"],
+        sku: ["sku", "code"],
+      };
+      const usedTargets = new Set<string>();
+      columns.forEach((column, index) => {
+        const normalized = normalizeCsvHeader(column);
+        const fieldMatch = fields.find((field) => field.key.toLowerCase() === normalized)
+          ?? fields.find((field) => normalizeCsvHeader(field.label) === normalized)
+          ?? fields.find((field) => (aliases[field.key] ?? []).includes(normalized));
+        let target = fieldMatch && !usedTargets.has(fieldMatch.key) ? fieldMatch.key : "";
+        if (!target) {
+          const custom = attrAliases.get(normalized);
+          if (custom && !usedTargets.has(custom)) target = custom;
+        }
+        if (target) {
+          mapping[String(index)] = target;
+          usedTargets.add(target);
+        }
+      });
+    }
+    const mappedTargets = new Set(Object.values(mapping));
+    if (entity === "leads" && !mappedTargets.has("title")) throw new CrmError(400, "Map a CSV column to Lead title.");
+    if (entity === "persons" && !mappedTargets.has("name") && !mappedTargets.has("email")) {
+      throw new CrmError(400, "Map a CSV column to Name or Email.");
+    }
+    if (entity === "organisations" && !mappedTargets.has("name")) throw new CrmError(400, "Map a CSV column to Name.");
+    if (entity === "products" && !mappedTargets.has("name")) throw new CrmError(400, "Map a CSV column to Name.");
+    return { mapping, attrAliases };
+  }
+
+  private evaluateMappedRow(
+    workspaceId: string,
+    entity: CrmImportEntity,
+    cells: string[],
+    mapping: CrmImportMapping,
+    actor: CrmActor,
+  ): { mapped: Record<string, string>; attributes: Record<string, string>; errors: string[] } {
+    const mapped: Record<string, string> = {};
+    const attributes: Record<string, string> = {};
+    for (const [indexKey, target] of Object.entries(mapping)) {
+      const value = (cells[Number(indexKey)] ?? "").trim().slice(0, 4000);
+      if (target.startsWith(CRM_IMPORT_CUSTOM_PREFIX)) attributes[target.slice(CRM_IMPORT_CUSTOM_PREFIX.length)] = value;
+      else mapped[target] = value;
+    }
+    const errors: string[] = [];
+    try {
+      if (entity === "persons") {
+        const statusRaw = (mapped.status ?? "").trim().toLowerCase();
+        const status = statusRaw === "" ? "lead" : statusRaw === "lead" || statusRaw === "customer" ? statusRaw : "";
+        if (!status) errors.push("Status must be lead or customer.");
+        const checked = validateContactInput({
+          name: mapped.name ?? "",
+          email: mapped.email ?? "",
+          phones: mapped.phone ? [mapped.phone] : [],
+          title: mapped.title ?? "",
+          status: status || "lead",
+          description: mapped.description ?? "",
+          tags: mapped.tags ?? "",
+        });
+        if (!checked.ok) errors.push(...Object.values(checked.errors));
+        if (mapped.companyName) {
+          const company = this.companyByName(workspaceId, mapped.companyName);
+          if (!company) errors.push(`Organisation "${mapped.companyName}" was not found.`);
+        }
+      } else if (entity === "organisations") {
+        const checked = validateCompanyInput({
+          name: mapped.name ?? "",
+          domain: mapped.domain ?? "",
+          website: mapped.website ?? "",
+          phone: mapped.phone ?? "",
+          address: mapped.address ?? "",
+          description: mapped.description ?? "",
+          tags: mapped.tags ?? "",
+        });
+        if (!checked.ok) errors.push(...Object.values(checked.errors));
+      } else if (entity === "products") {
+        const checked = validateProductInput({
+          name: mapped.name ?? "",
+          sku: mapped.sku ?? "",
+          description: mapped.description ?? "",
+          price: mapped.price ?? "",
+          currency: mapped.currency || CRM_DEFAULT_CURRENCY,
+          active: mapped.active ?? "true",
+          tags: mapped.tags ?? "",
+        });
+        if (!checked.ok) errors.push(...Object.values(checked.errors));
+      } else {
+        const amount = mapped.amount ? parseMoneyInput(mapped.amount) : null;
+        if (mapped.amount && amount === null) errors.push("Amount is not a valid number.");
+        const currency = normalizeCurrency(mapped.currency ?? "") ?? CRM_DEFAULT_CURRENCY;
+        const pipeline = mapped.pipeline
+          ? this.pipelinesOf(workspaceId).find((item) => item.name.toLowerCase() === mapped.pipeline!.trim().toLowerCase())
+          : this.defaultPipeline(workspaceId);
+        if (!pipeline) errors.push(`Pipeline "${mapped.pipeline}" was not found.`);
+        let stage = pipeline?.stages[0];
+        if (pipeline && mapped.stage) {
+          stage = pipeline.stages.find((item) => item.name.toLowerCase() === mapped.stage!.trim().toLowerCase());
+          if (!stage) errors.push(`Stage "${mapped.stage}" was not found in pipeline "${pipeline.name}".`);
+        }
+        if (mapped.personEmail && !this.contactByEmail(workspaceId, mapped.personEmail, true)) {
+          errors.push(`Person "${mapped.personEmail}" was not found.`);
+        }
+        if (mapped.companyName && !this.companyByName(workspaceId, mapped.companyName)) {
+          errors.push(`Organisation "${mapped.companyName}" was not found.`);
+        }
+        let closeDate: string | null = null;
+        if (mapped.closeDate) {
+          closeDate = normalizeDate(mapped.closeDate) ?? null;
+          if (!closeDate) errors.push("Close date must be YYYY-MM-DD.");
+        }
+        if (!stage) errors.push("The pipeline has no stages.");
+        const checked = validateDealInput({
+          title: mapped.title ?? "",
+          amount: mapped.amount && amount !== null ? mapped.amount : null,
+          currency,
+          closeDate,
+          pipelineId: pipeline?.id ?? "",
+          stageId: stage?.id ?? "",
+          description: mapped.description ?? "",
+          leadType: mapped.leadType ?? "",
+          source: mapped.source ?? "",
+          tags: mapped.tags ?? "",
+        });
+        if (!checked.ok) errors.push(...Object.values(checked.errors));
+      }
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : "Row validation failed.");
+    }
+    try {
+      this.prepareAttributes(workspaceId, this.importAttrEntity(entity), null, attributes, actor);
+    } catch (error) {
+      if (error instanceof CrmError && error.errors) errors.push(...Object.values(error.errors));
+      else errors.push(error instanceof Error ? error.message : "Custom attributes failed validation.");
+    }
+    return { mapped, attributes, errors: [...new Set(errors)] };
+  }
+
+  private findImportDuplicate(
+    workspaceId: string,
+    entity: CrmImportEntity,
+    mapped: Record<string, string>,
+    attributes: Record<string, string>,
+    seen: Map<string, number>,
+  ): { field: CrmImportDuplicateField | null; of: string | null } {
+    const check = (field: CrmImportDuplicateField, value: string, existingId: string | null): { field: CrmImportDuplicateField; of: string } | null => {
+      const normalized = value.trim().toLowerCase();
+      if (!normalized) return null;
+      const key = `${field}:${normalized}`;
+      const earlier = seen.get(key);
+      if (earlier !== undefined) return { field, of: `row ${earlier}` };
+      seen.set(key, seen.get("__current") ?? 0);
+      return existingId ? { field, of: existingId } : null;
+    };
+    if (entity === "persons") {
+      const email = mapped.email ?? "";
+      if (email) {
+        const match = this.contactByEmail(workspaceId, email, true);
+        const found = check("email", email, match?.id ?? null);
+        if (found) return found;
+      }
+      const phone = mapped.phone ?? "";
+      if (phone) {
+        const row = this.get(
+          "SELECT id FROM crm_contacts WHERE workspace_id = ? AND deleted_at IS NULL AND (phones LIKE ? OR EXISTS (SELECT 1 FROM crm_contact_methods m WHERE m.contact_id = crm_contacts.id AND m.kind = 'phone' AND replace(m.value, ' ', '') = replace(?, ' ', ''))) LIMIT 1",
+          workspaceId,
+          `%${phone}%`,
+          phone,
+        );
+        const found = check("phone", phone, row ? str(row.id) : null);
+        if (found) return found;
+      }
+      const name = mapped.name ?? "";
+      if (name) {
+        const row = this.get("SELECT id FROM crm_contacts WHERE workspace_id = ? AND deleted_at IS NULL AND lower(name) = ? LIMIT 1", workspaceId, name.toLowerCase());
+        const found = check("name", name, row ? str(row.id) : null);
+        if (found) return found;
+      }
+      return { field: null, of: null };
+    }
+    if (entity === "organisations") {
+      const phone = mapped.phone ?? "";
+      if (phone) {
+        const row = this.get("SELECT id FROM crm_companies WHERE workspace_id = ? AND deleted_at IS NULL AND replace(phone, ' ', '') = replace(?, ' ', '') LIMIT 1", workspaceId, phone);
+        const found = check("phone", phone, row ? str(row.id) : null);
+        if (found) return found;
+      }
+      const domain = normalizeDomain(mapped.domain || mapped.website || "");
+      if (domain) {
+        const match = this.companyByDomain(workspaceId, domain, false);
+        const found = check("name", domain, match?.id ?? null);
+        if (found) return found;
+      }
+      const name = mapped.name ?? "";
+      if (name) {
+        const match = this.companyByName(workspaceId, name);
+        const found = check("name", name, match?.id ?? null);
+        if (found) return found;
+      }
+      return { field: null, of: null };
+    }
+    if (entity === "products") {
+      const name = mapped.name ?? "";
+      if (name) {
+        const row = this.get("SELECT id FROM crm_products WHERE workspace_id = ? AND deleted_at IS NULL AND lower(name) = ? LIMIT 1", workspaceId, name.toLowerCase());
+        const found = check("name", name, row ? str(row.id) : null);
+        if (found) return found;
+      }
+      const sku = mapped.sku ?? "";
+      if (sku) {
+        const row = this.get("SELECT id FROM crm_products WHERE workspace_id = ? AND deleted_at IS NULL AND lower(sku) = ? LIMIT 1", workspaceId, sku.toLowerCase());
+        const found = check("name", sku, row ? str(row.id) : null);
+        if (found) return found;
+      }
+      return { field: null, of: null };
+    }
+    const personEmail = mapped.personEmail ?? "";
+    if (personEmail) {
+      const match = this.contactByEmail(workspaceId, personEmail, true);
+      const found = check("email", personEmail, match?.id ?? null);
+      if (found) return found;
+    }
+    const companyName = mapped.companyName ?? "";
+    if (companyName) {
+      const match = this.companyByName(workspaceId, companyName);
+      const found = check("name", companyName, match?.id ?? null);
+      if (found) return found;
+    }
+    const title = mapped.title ?? "";
+    if (title) {
+      const row = this.get("SELECT id FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL AND lower(title) = ? LIMIT 1", workspaceId, title.toLowerCase());
+      const found = check("name", title, row ? str(row.id) : null);
+      if (found) return found;
+    }
+    void attributes;
+    return { field: null, of: null };
+  }
+
+  planImport(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmImportPlan {
+    requireActor(actor);
+    const entity = this.importEntity(payload.entity ?? payload.type);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, this.importPermission(entity, "create"));
+    const { columns, rows } = this.parseMappedCsv(payload.csv);
+    const { mapping } = this.resolveImportMapping(workspaceId, entity, columns, payload.mapping);
+    const choicesRaw = payload.choices && typeof payload.choices === "object" && !Array.isArray(payload.choices)
+      ? payload.choices as Record<string, unknown>
+      : {};
+    const seen = new Map<string, number>();
+    const planRows: CrmImportPlanRow[] = [];
+    let wouldCreate = 0;
+    let wouldSkip = 0;
+    let invalid = 0;
+    let duplicates = 0;
+    for (const row of rows) {
+      seen.set("__current", row.line);
+      const evaluated = this.evaluateMappedRow(workspaceId, entity, row.cells, mapping, actor);
+      const duplicate = evaluated.errors.length
+        ? { field: null, of: null }
+        : this.findImportDuplicate(workspaceId, entity, evaluated.mapped, evaluated.attributes, seen);
+      const raw = Object.fromEntries(columns.map((column, index) => [column, (row.cells[index] ?? "").trim()]));
+      const choice: CrmImportChoice = choicesRaw[String(row.line)] === "create" ? "create" : "skip";
+      let action: CrmImportPlanRow["action"];
+      if (evaluated.errors.length) {
+        invalid += 1;
+        action = "invalid";
+      } else if (duplicate.field) {
+        duplicates += 1;
+        action = choice === "create" ? "create" : "skip";
+        if (action === "create") wouldCreate += 1;
+        else wouldSkip += 1;
+      } else {
+        wouldCreate += 1;
+        action = "create";
+      }
+      planRows.push({
+        line: row.line,
+        raw,
+        mapped: evaluated.mapped,
+        attributes: evaluated.attributes,
+        errors: evaluated.errors,
+        duplicateField: duplicate.field,
+        duplicateOf: duplicate.of,
+        action,
+      });
+    }
+    return {
+      entity,
+      columns,
+      mapping,
+      rows: planRows,
+      sample: planRows.slice(0, 10),
+      summary: { rows: planRows.length, wouldCreate, wouldSkip, invalid, duplicates },
+      caps: { maxBytes: CRM_MAX_IMPORT_BYTES, maxRows: CRM_MAX_IMPORT_ROWS },
+    };
+  }
+
+  private saveMappedImportRow(workspaceId: string, entity: CrmImportEntity, row: CrmImportPlanRow, actor: CrmActor): string {
+    const mapped = row.mapped;
+    if (entity === "persons") {
+      const company = mapped.companyName ? this.companyByName(workspaceId, mapped.companyName) : null;
+      const saved = this.saveContact(workspaceId, null, {
+        name: mapped.name ?? "",
+        email: mapped.email ?? "",
+        phones: mapped.phone ? [mapped.phone] : [],
+        title: mapped.title ?? "",
+        status: mapped.status || "lead",
+        description: mapped.description ?? "",
+        tags: mapped.tags ?? "",
+        companyId: company?.id ?? null,
+        attributes: row.attributes,
+      }, actor, { source: mapped.source?.trim() || "import" });
+      return saved.id;
+    }
+    if (entity === "organisations") {
+      const saved = this.saveCompany(workspaceId, null, {
+        name: mapped.name ?? "",
+        domain: mapped.domain ?? "",
+        website: mapped.website ?? "",
+        phone: mapped.phone ?? "",
+        address: mapped.address ?? "",
+        description: mapped.description ?? "",
+        tags: mapped.tags ?? "",
+        attributes: row.attributes,
+      }, actor, { source: mapped.source?.trim() || "import" });
+      return saved.id;
+    }
+    if (entity === "products") {
+      const activeRaw = (mapped.active ?? "").trim().toLowerCase();
+      const saved = this.saveProduct(workspaceId, null, {
+        name: mapped.name ?? "",
+        sku: mapped.sku ?? "",
+        description: mapped.description ?? "",
+        price: mapped.price ?? 0,
+        currency: mapped.currency || CRM_DEFAULT_CURRENCY,
+        active: !(activeRaw === "false" || activeRaw === "0" || activeRaw === "no"),
+        tags: mapped.tags ?? "",
+        attributes: row.attributes,
+      }, actor);
+      return saved.id;
+    }
+    const pipeline = mapped.pipeline
+      ? this.pipelinesOf(workspaceId).find((item) => item.name.toLowerCase() === mapped.pipeline.trim().toLowerCase())
+      : this.defaultPipeline(workspaceId);
+    const stage = mapped.stage
+      ? pipeline?.stages.find((item) => item.name.toLowerCase() === mapped.stage.trim().toLowerCase())
+      : pipeline?.stages[0];
+    const contact = mapped.personEmail ? this.contactByEmail(workspaceId, mapped.personEmail, true) : null;
+    const company = mapped.companyName ? this.companyByName(workspaceId, mapped.companyName) : null;
+    const saved = this.saveDeal(workspaceId, null, {
+      title: mapped.title ?? "",
+      amount: mapped.amount || null,
+      currency: mapped.currency || CRM_DEFAULT_CURRENCY,
+      closeDate: mapped.closeDate || null,
+      contactId: contact?.id ?? null,
+      companyId: company?.id ?? null,
+      pipelineId: pipeline?.id,
+      stageId: stage?.id,
+      description: mapped.description ?? "",
+      leadType: mapped.leadType ?? "",
+      source: mapped.source ?? "",
+      tags: mapped.tags ?? "",
+      attributes: row.attributes,
+    }, actor, { source: "import" });
+    return saved.id;
+  }
+
+  commitImportV2(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmImportRunResult {
+    const plan = this.planImport(workspaceId, payload, actor);
+    const results: CrmImportRunRow[] = [];
+    let imported = 0;
+    let skipped = 0;
+    let invalid = 0;
+    for (const row of plan.rows) {
+      if (row.action === "skip") {
+        skipped += 1;
+        results.push({ line: row.line, status: "skipped" });
+        continue;
+      }
+      if (row.action === "invalid") {
+        invalid += 1;
+        results.push({ line: row.line, status: "invalid", error: row.errors.join(" ") || "Check the row." });
+        continue;
+      }
+      try {
+        const recordId = this.saveMappedImportRow(workspaceId, plan.entity, row, actor);
+        imported += 1;
+        results.push({ line: row.line, status: "created", recordId });
+      } catch (error) {
+        invalid += 1;
+        results.push({ line: row.line, status: "invalid", error: error instanceof Error ? error.message : "Row failed." });
+      }
+    }
+    return {
+      entity: plan.entity,
+      imported,
+      skipped,
+      invalid,
+      results,
+      summary: { rows: plan.rows.length, created: imported, skipped, invalid },
+      caps: plan.caps,
+    };
+  }
+
+  // ---- A10: picked-column streaming CSV export ----
+  private exportEntity(raw: unknown): CrmExportEntity {
+    const value = String(raw ?? "").trim().toLowerCase();
+    if (CRM_EXPORT_ENTITIES.includes(value as CrmExportEntity)) return value as CrmExportEntity;
+    if (value === "deals") return "leads";
+    if (value === "contacts") return "persons";
+    if (value === "companies") return "organisations";
+    throw new CrmError(400, `Choose an export entity: ${CRM_EXPORT_ENTITIES.join(", ")}.`);
+  }
+
+  private exportColumns(workspaceId: string, entity: CrmExportEntity, columnsRaw: unknown): { key: string; label: string }[] {
+    const requested = Array.isArray(columnsRaw)
+      ? columnsRaw.map((item) => String(item).trim()).filter(Boolean)
+      : typeof columnsRaw === "string"
+        ? columnsRaw.split(",").map((item) => item.trim()).filter(Boolean)
+        : [];
+    const base = CRM_EXPORT_FIELDS[entity];
+    const attributes = this.attributeRows(workspaceId, this.exportAttrEntity(entity)).map((row) => this.attributeFromRow(row));
+    const keys = requested.length ? requested : base.map((field) => field.key);
+    const columns: { key: string; label: string }[] = [];
+    const seen = new Set<string>();
+    for (const key of keys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (key.startsWith(CRM_IMPORT_CUSTOM_PREFIX)) {
+        const code = key.slice(CRM_IMPORT_CUSTOM_PREFIX.length);
+        const attribute = attributes.find((item) => item.key === code);
+        if (!attribute) throw new CrmError(400, `Unknown export column: ${key}.`);
+        columns.push({ key, label: attribute.label });
+      } else {
+        const field = base.find((item) => item.key === key);
+        if (!field) throw new CrmError(400, `Unknown export column: ${key}.`);
+        columns.push({ key, label: field.label });
+      }
+    }
+    return columns;
+  }
+
+  private *exportEntityChunks(
+    workspaceId: string,
+    entityRaw: unknown,
+    query: CrmListQuery,
+    columnsRaw: unknown,
+    actor: CrmActor,
+  ): Generator<string, { filename: string; count: number; columns: { key: string; label: string }[]; entity: CrmExportEntity }, void> {
+    requireActor(actor);
+    const entity = this.exportEntity(entityRaw);
+    this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, this.importPermission(entity, "export"));
+    const columns = this.exportColumns(workspaceId, entity, columnsRaw);
+    const pageSize = 200;
+    let page = 1;
+    let count = 0;
+    let pipelines: ReturnType<CrmManager["pipelinesOf"]> | null = null;
+    yield `${toCsv([columns.map((column) => column.label)])}`;
+    const maxRows = 100_000;
+    while (page * pageSize - pageSize < maxRows) {
+      const listQuery: CrmListQuery = { ...query, page, limit: pageSize };
+      let items: Record<string, unknown>[] = [];
+      let hasMore = false;
+      if (entity === "leads") {
+        const list = this.listDeals(workspaceId, listQuery);
+        items = list.items as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+        pipelines = pipelines ?? this.pipelinesOf(workspaceId);
+      } else if (entity === "persons") {
+        const list = this.listContacts(workspaceId, listQuery);
+        items = list.items as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+      } else if (entity === "organisations") {
+        const list = this.listCompanies(workspaceId, listQuery);
+        items = list.items as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+      } else if (entity === "products") {
+        const list = this.listProducts(workspaceId, listQuery, actor);
+        items = list.items as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+      } else if (entity === "quotes") {
+        const list = this.listQuotes(workspaceId, listQuery, actor);
+        items = list.items.map((item) => this.withAttributes("quote", item)) as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+      } else {
+        const list = this.listActivities(workspaceId, listQuery, actor);
+        items = list.items.map((item) => this.withAttributes("activity", item)) as unknown as Record<string, unknown>[];
+        hasMore = list.hasMore;
+      }
+      if (!items.length) break;
+      const rows = items.map((item) => {
+        const attributes = (item.attributes && typeof item.attributes === "object" ? item.attributes : {}) as Record<string, string>;
+        return columns.map((column) => {
+          if (column.key.startsWith(CRM_IMPORT_CUSTOM_PREFIX)) {
+            return attributes[column.key.slice(CRM_IMPORT_CUSTOM_PREFIX.length)] ?? "";
+          }
+          return this.exportCellValue(entity, item, column.key, pipelines);
+        });
+      });
+      count += items.length;
+      yield toCsv(rows);
+      if (!hasMore || items.length < pageSize || count >= maxRows) break;
+      page += 1;
+    }
+    const stamp = new Date(this.now()).toISOString().slice(0, 10);
+    return { filename: `crm-${entity}-${stamp}.csv`, count, columns, entity };
+  }
+
+  private exportCellValue(
+    entity: CrmExportEntity,
+    item: Record<string, unknown>,
+    key: string,
+    pipelines: ReturnType<CrmManager["pipelinesOf"]> | null,
+  ): string {
+    const iso = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? new Date(value).toISOString() : "");
+    const list = (value: unknown) => (Array.isArray(value) ? value.join("; ") : "");
+    const text = (value: unknown) => (value === null || value === undefined ? "" : String(value));
+    if (key === "createdAt") return iso(item.createdAt);
+    if (key === "updatedAt") return iso(item.updatedAt);
+    if (key === "ownerId") return text(item.ownerId);
+    if (entity === "leads") {
+      const pipeline = pipelines?.find((entry) => entry.id === item.pipelineId);
+      const stage = pipeline?.stages.find((entry) => entry.id === item.stageId);
+      if (key === "stage") return stage?.name ?? "";
+      if (key === "pipeline") return pipeline?.name ?? "";
+      if (key === "amount") return formatMinorInput(item.amount as number | null);
+      if (key === "title") return text(item.title);
+      if (key === "currency") return text(item.currency);
+      if (key === "outcome") return text(item.outcome);
+      if (key === "source") return text(item.source);
+      if (key === "closeDate") return text(item.closeDate);
+    }
+    if (entity === "persons") {
+      if (key === "phone") return list(item.phones);
+      return text(item[key]);
+    }
+    if (entity === "organisations") {
+      if (key === "tags") return list(item.tags);
+      if (key === "name" || key === "domain" || key === "website" || key === "phone" || key === "address") return text(item[key]);
+    }
+    if (entity === "products") {
+      if (key === "price") return formatMinorInput(item.price as number | null);
+      if (key === "tags") return list(item.tags);
+      if (key === "active") return item.active ? "true" : "false";
+      return text(item[key]);
+    }
+    if (entity === "quotes") {
+      if (key === "total") return formatMinorInput((item.grandTotal as number | undefined) ?? (item.total as number | undefined) ?? 0);
+      if (key === "number" || key === "subject" || key === "status" || key === "currency") return text(item[key]);
+    }
+    if (entity === "activities") {
+      if (key === "kind" || key === "title") return text(item[key]);
+      if (key === "dueAt") return iso(item.dueAt ?? item.startsAt);
+      if (key === "completedAt") return iso(item.completedAt);
+    }
+    return text(item[key]);
+  }
+
+  exportEntityCsv(
+    workspaceId: string,
+    entity: unknown,
+    query: CrmListQuery,
+    columnsRaw: unknown,
+    actor: CrmActor,
+  ): CrmExportResult {
+    const iterator = this.exportEntityChunks(workspaceId, entity, query, columnsRaw, actor);
+    let csv = "";
+    let meta: { filename: string; count: number; columns: { key: string; label: string }[]; entity: CrmExportEntity } | undefined;
+    while (true) {
+      const next = iterator.next();
+      if (next.done) {
+        meta = next.value;
+        break;
+      }
+      csv += next.value;
+    }
+    return { entity: meta?.entity ?? "leads", filename: meta?.filename ?? "crm-export.csv", csv, count: meta?.count ?? 0, columns: meta?.columns ?? [] };
+  }
+
+  streamEntityCsv(
+    workspaceId: string,
+    entity: unknown,
+    query: CrmListQuery,
+    columnsRaw: unknown,
+    actor: CrmActor,
+    write: (chunk: string) => void,
+  ): { filename: string; count: number; columns: { key: string; label: string }[]; entity: CrmExportEntity } {
+    const iterator = this.exportEntityChunks(workspaceId, entity, query, columnsRaw, actor);
+    while (true) {
+      const next = iterator.next();
+      if (next.done) return next.value;
+      write(next.value);
+    }
+  }
+
+  // ---- A10: document capture ----
+  captureStatus(): CrmCaptureStatus {
+    return { available: Boolean(this.documentExtractor), maxBytes: CRM_DOCUMENT_MAX_BYTES, types: CRM_DOCUMENT_TYPES };
+  }
+
+  async extractDocument(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): Promise<CrmCaptureResult> {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const entity: CrmCaptureEntity = payload.entity === "person" ? "person" : payload.entity === "lead" ? "lead" : (() => {
+      throw new CrmError(400, "Choose Lead or Person for document capture.");
+    })();
+    this.requirePermission(workspaceId, actor, entity === "lead" ? "leads.create" : "persons.create");
+    const mime = String(payload.mime ?? "").trim().toLowerCase();
+    if (!(CRM_DOCUMENT_TYPES as readonly string[]).includes(mime)) {
+      throw new CrmError(400, "Upload a PDF, PNG, JPEG or WebP file.");
+    }
+    const data = String(payload.dataBase64 ?? "").replace(/^data:[^,]+,/, "");
+    if (!data) throw new CrmError(400, "Choose a document to read.");
+    const bytes = Buffer.from(data, "base64");
+    if (!bytes.length) throw new CrmError(400, "Choose a document to read.");
+    if (bytes.length > CRM_DOCUMENT_MAX_BYTES) {
+      throw new CrmError(413, `The document is larger than the ${Math.round(CRM_DOCUMENT_MAX_BYTES / (1024 * 1024))} MB upload limit.`);
+    }
+    if (!this.documentExtractor) {
+      throw new CrmError(503, "No AI provider is set. Type the fields by hand.");
+    }
+    let raw: string | null;
+    try {
+      raw = await this.documentExtractor({
+        entity,
+        fileName: String(payload.fileName ?? "document").slice(0, 200),
+        mime,
+        dataBase64: bytes.toString("base64"),
+      });
+    } catch (error) {
+      throw new CrmError(502, error instanceof Error ? `The document could not be read: ${error.message}` : "The document could not be read.");
+    }
+    if (!raw) throw new CrmError(503, "No AI provider is set. Type the fields by hand.");
+    let parsed: Record<string, unknown> = {};
+    try {
+      const value = JSON.parse(raw) as unknown;
+      if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+    } catch {
+      throw new CrmError(502, "The AI provider did not return usable fields. Type the fields by hand.");
+    }
+    const text = (key: string) => (typeof parsed[key] === "string" ? parsed[key].trim().slice(0, 4000) : "");
+    const fields: CrmCaptureFields = {
+      title: text("title"),
+      description: text("description"),
+      amount: text("amount"),
+      currency: text("currency") || CRM_DEFAULT_CURRENCY,
+      closeDate: text("closeDate"),
+      leadType: text("leadType"),
+      name: text("name"),
+      email: text("email"),
+      phone: text("phone"),
+      jobTitle: text("jobTitle") || text("title"),
+      companyName: text("companyName"),
+    };
+    return { entity, fields, saved: false };
+  }
+
   exportCsv(
     workspaceId: string,
     type: unknown,
@@ -7552,11 +8456,26 @@ export class CrmManager {
       need("leads.view");
       return;
     }
+    if (path.startsWith("/api/crm/dashboard")) {
+      this.requireAnyPermission(workspaceId, actor, ["leads.view", "quotes.view", "activities.view", "mail.view"]);
+      return;
+    }
+    if (path.startsWith("/api/crm/capture")) {
+      // extractDocument checks the create right for the target entity after reading the body.
+      if (isGet) this.requireAnyPermission(workspaceId, actor, ["leads.create", "persons.create"]);
+      return;
+    }
     if (path.startsWith("/api/crm/export")) {
-      need("leads.export");
+      const rawEntity = params?.get("entity") ?? params?.get("type") ?? "";
+      const entity = rawEntity === "contacts" || rawEntity === "deals" || rawEntity === "companies"
+        ? this.exportEntity(rawEntity)
+        : rawEntity ? this.exportEntity(rawEntity) : "leads";
+      need(`${entity}.export`);
       return;
     }
     if (path.startsWith("/api/crm/import")) {
+      // A10 mapped import plan/run checks the create right for the chosen entity inside the manager.
+      if (path === "/api/crm/import/plan" || path === "/api/crm/import/run") return;
       need("leads.create");
       return;
     }
