@@ -4,6 +4,7 @@ import type { DriverCreateInput, ModelCatalog, ProviderInstance, ProviderSnapsho
 import { newEventId, newId } from "../contracts.ts";
 import { CustomHeaderError, customHeaderSecrets, maskCustomSecrets, resolveCustomHeaders, scrubErrorSecrets, type OpenAICompatCustomHeadersConfig, type RuntimeHeaderContext } from "./openai-compat-headers.ts";
 import { ASK_USER_TOOL, ASK_USER_TOOL_DEFINITION, askQuestionSummary, parseAskQuestions, questionChoices } from "../../shared/ask-question.ts";
+import { ASK_CARD_TOOL, askCardSummary, parseAskCardCall } from "../../shared/ask-card.ts";
 import { allowsTool, parseToolScope } from "../../shared/tool-scope.ts";
 import { redactSecretsInText } from "../redact.ts";
 import { toolDetailPreview } from "../tool-summary.ts";
@@ -519,6 +520,16 @@ export function createOpenAIChatRuntime<Config>(options: RuntimeOptions<Config>)
         ...base(turn.threadId, turnId), type: "request.resolved", requestId: ask.id,
         behavior: answered ? "answer" : "deny", source,
       }),
+      openAskCard: (ask, call) => {
+        const labels = call.card.options?.map((option) => option.label);
+        emit({
+          ...base(turn.threadId, turnId), type: "request.opened",
+          requestType: call.card.kind === "approval" ? "permission" : "question",
+          requestId: ask.id, tool: ASK_CARD_TOOL,
+          summary: askCardSummary(call.card, call.title), askCard: call.card,
+          ...(labels?.length ? { choices: labels } : {}),
+        });
+      },
     });
     let resolveDone!: () => void;
     const done = new Promise<void>((resolve) => { resolveDone = resolve; });
@@ -821,9 +832,25 @@ export function createOpenAIChatRuntime<Config>(options: RuntimeOptions<Config>)
                 abort.signal.throwIfAborted();
                 emit({ ...base(turn.threadId, turnId), type: "item.started", itemType: "tool", itemId: call.id, title: call.function.name, ...(inputPreview ? { input: inputPreview } : {}) });
                 started = true;
-                if (!questions) {
+                const card = parseAskCardCall(args);
+                if (card) {
+                  const safeCard = {
+                    ...card,
+                    title: safeText(card.title),
+                    ...(card.detail ? { detail: safeText(card.detail) } : {}),
+                    card: {
+                      ...card.card,
+                      ...(card.card.options
+                        ? { options: card.card.options.map((option) => ({ ...option, label: safeText(option.label), ...(option.description ? { description: safeText(option.description) } : {}) })) }
+                        : {}),
+                    },
+                  };
+                  const answer = await approval.askCard(safeCard);
+                  abort.signal.throwIfAborted();
+                  result = { ok: true, text: answer };
+                } else if (!questions) {
                   denials.push(ASK_USER_TOOL);
-                  result = { ok: false, text: "The ask_user arguments are malformed: pass a JSON object with a questions array of one to six questions, each with a question string and at most twelve options carrying a label. Ask again with valid arguments." };
+                  result = { ok: false, text: "The ask_user arguments are malformed: pass a JSON object with a questions array of one to six questions, each with a question string and at most twelve options carrying a label, or a single card with kind, title and optional options. Ask again with valid arguments." };
                 } else {
                   const safeQuestions = redactAskQuestions(questions, safeText);
                   const answer = await approval.question(ASK_USER_TOOL, askQuestionSummary(safeQuestions), safeQuestions);

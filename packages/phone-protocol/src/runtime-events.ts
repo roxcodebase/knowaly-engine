@@ -1,6 +1,7 @@
 /** Canonical runtime-event shapes, as they ride the live wire and the
  * inspector log. */
 import type { AskQuestion } from "./ask-question.ts";
+import type { AskCardRequest } from "./ask-card.ts";
 import type { ServerText, ServerTextParams } from "./server-text.ts";
 import type { LiveStep, TurnProgressFields } from "./turn-progress.ts";
 import type { SubagentEntry, SubagentUsage } from "./subagents.ts";
@@ -161,6 +162,8 @@ export type RuntimeEvent = RuntimeEventBase &
         requestType: "permission" | "question";
         tool: string;
         summary: string;
+        /** Shared ask/approval card metadata. Present only for explicit ask_card calls. */
+        askCard?: AskCardRequest;
         /** Fixed `chat.notice.*` summary words beside their English fallback; absent for provider-authored text. */
         summaryCode?: string;
         summaryParams?: ServerTextParams;

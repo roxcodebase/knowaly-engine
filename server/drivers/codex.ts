@@ -444,7 +444,7 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
         const mountedNames = new Set<string>();
         const selectedMcp = new Map<string, StdioMcpSpec>();
         const selectedApprovals = new Map<string, McpApprovalMode>();
-        const directoryMounts = new Set<string>(), searchOf = codexToolSearch(turn, plan || !!config.endpoint, [...Object.keys(turn.integrations?.custom ?? {}), "data", "email", "device", "phone"]);
+        const directoryMounts = new Set<string>(), searchOf = codexToolSearch(turn, plan || !!config.endpoint, [...Object.keys(turn.integrations?.custom ?? {}), "data", "email", "device", "phone", "ask_card"]);
         const directMounts: string[] = [];
         const literalEnvs = new Map<string, Record<string, string>>(), customMcpConfig: Record<string, unknown> = {};
         const scopedServer = (name: string, mountName: string, server: McpServerSpec): StdioMcpSpec | null => {
@@ -518,6 +518,8 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
           );
           }
         }
+        // The small ask_card MCP bridge uses the shared card system in Codex.
+        if (turn.integrations?.askCards) mountSelected("ask_card", "openmausbot_ask_card", turn.integrations.askCards);
 
         // Codex hands MCP children its shell environment, so mounted variables (and box-admitted custom env) leave that shell.
         const customBox = customServerEnvBox(turn.integrations?.custom, selectedMcp), boxAdmitted = boxAdmittedEnv(customBox);
@@ -1542,6 +1544,7 @@ export const CodexDriver: ProviderDriver<CodexConfig> = {
       },
       respondToRequest: async (threadId, requestId, decision) => {
         const turn = active.get(threadId);
+        if (decision.behavior === "later") return "unavailable";
         const finish = turn?.asks.get(requestId);
         if (!finish) return "unavailable";
         return (await finish(decision.behavior, decision.message, "user"))

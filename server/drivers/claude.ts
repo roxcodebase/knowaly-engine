@@ -14,6 +14,7 @@ import { execCliProbe } from "../cli-probe-cache.ts"; import { cliToLaunch, cliV
 import { claudeSignIn, readClaudeAccount, type ClaudeAccountRead } from "./claude-sign-in.ts";
 import { CLAUDE_SESSION_TITLE, ClaudeInput, claudeSpawner, loadClaudeSdk, runClaudeOnce, withoutCanUseToolShadowedWarning, type ClaudeChild, type ClaudeQuery, type ClaudeQueryOptions, type SDKUserMessage } from "./claude-sdk.ts";
 import { ASK_SERVER, ASK_TOOL, claudeAskServer, claudeAsks, claudeCanUseTool, type Ask, type ClaudeAsks } from "./claude-asks.ts";
+import type { AskCardRequest } from "../../shared/ask-card.ts";
 import { projectMcpServers } from "./claude-project-mcp.ts";
 import { botSettingsFor, folderSettingsEnv, withBotSettings } from "./claude-bot-settings.ts"; import { withoutSessionNaming } from "./claude-session-naming.ts"; import { claudeHookSettings, resolveClaudeConfigDir, withUserClaudeHooks } from "./claude-hooks.ts";
 import { claudeBilling, claudeCallUsage } from "./claude-billing.ts";
@@ -276,6 +277,7 @@ function askQuestions(ask: Ask): AskQuestion[] | null {
 }
 
 function askSummary(ask: Ask): string {
+  if (typeof ask.input.askTitle === "string" && ask.input.askTitle.trim()) return ask.input.askTitle.trim();
   const questions = askQuestions(ask);
   if (questions) return askQuestionSummary(questions);
   return askInputSummary(ask.input) ?? ask.tool ?? "tool";
@@ -985,7 +987,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
                 ? "local-computer"
                 : undefined,
             questions: questions ?? undefined,
-            choices: questions ? questionChoices(questions) : parseChoices(ask.input?.choices),
+            choices: questions ? questionChoices(questions) : ask.input.askCard ? (ask.input.askCard as { options?: Array<{ label: string }> }).options?.map((option) => option.label) : parseChoices(ask.input?.choices),
+            ...(ask.input.askCard ? { askCard: ask.input.askCard as AskCardRequest } : {}),
           });
         },
         onResolve: (resolved) => {
@@ -1723,6 +1726,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeConfig> = {
         steer,
         interruptTurn: async (threadId) => active.get(threadId)?.stop(),
         respondToRequest: async (threadId, requestId, decision) => {
+          if (decision.behavior === "later") {
+            const cardAsks = sessions.get(threadId)?.asks ?? active.get(threadId)?.asks;
+            return cardAsks?.answer(requestId, "later") ? "parked" : "unavailable";
+          }
           const elicited = sessions.get(threadId)?.elicit.answer(requestId, decision.behavior, decision.message);
           if (elicited) return elicited === "declined" || decision.behavior === "deny" ? "rejected" : decision.behavior === "allow" ? "allowed-once" : "answered";
           const asks = sessions.get(threadId)?.asks ?? active.get(threadId)?.asks;

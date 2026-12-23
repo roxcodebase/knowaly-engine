@@ -58,7 +58,26 @@ type SkillResolution =
 
 type CardAnswer = { botId: string; botName?: string; threadId: string; requestId: string; behavior: string };
 
-type Behavior = "allow" | "deny" | "answer";
+type Behavior = "allow" | "deny" | "answer" | "later";
+
+/** Text a parked card sends when settled after its live wait ended; null when the behavior does not settle it. */
+function lateCardAnswerText(
+  card: Message["card"] | undefined,
+  behavior: Behavior,
+  message: unknown,
+): string | null {
+  if (!card) return null;
+  if (card.askCard) {
+    if (card.askCard.kind === "approval") {
+      if (behavior === "allow") return card.askCard.approveLabel ?? "Approved";
+      if (behavior === "deny") return card.askCard.declineLabel ?? "Declined";
+      return null;
+    }
+    if (behavior === "answer") return typeof message === "string" ? message.trim() : "";
+    return null;
+  }
+  return behavior === "answer" && isPersistentQuestionCard(card) && typeof message === "string" ? message.trim() : null;
+}
 
 export interface BotMessageRouteDeps {
   store: Pick<Store,
@@ -708,7 +727,7 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       const bot = botForThread(selected.id, answering)!;
       const behavior = requestBehavior(body.behavior);
       const reviewedSha256 = typeof body.reviewedSha256 === "string" ? body.reviewedSha256 : undefined;
-      if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, or answer" });
+      if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, answer, or later" });
       const refusal = cardAnswerRefusal(auth, selected.threadId, String(body.requestId), behavior) ??
         (selected.threadId === bot.threadId ? null : cardAnswerRefusal(auth, bot.threadId, String(body.requestId), behavior));
       if (refusal) return json(res, 403, refusalText(refusal));
@@ -761,12 +780,15 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
         const dismissed = dismissQuestionCard(store, bot.threadId, pending, body);
         if (dismissed) return json(res, dismissed.status, dismissed.body);
         const outcome = await answerRequest(bot.threadId, bot.modelSelection.instanceId, requestId, behavior, body.message, { id: bot.id, name: bot.name }, body.always === true, body.rememberCommand === true);
-        if (outcome === "unavailable" && isPersistentQuestionCard(pending?.card) && behavior === "answer") {
+        if (outcome === "parked" || (behavior === "later" && outcome === "unavailable" && pending?.card)) {
+          return json(res, 200, { ok: true, outcome: "parked" });
+        }
+        const lateAnswer = outcome === "unavailable" ? lateCardAnswerText(pending?.card, behavior, body.message) : null;
+        if (lateAnswer !== null) {
           if (!pending) return json(res, 404, userError("serverError.chat.questionGone"));
-          const answer = typeof body.message === "string" ? body.message.trim() : "";
-          if (!answer) return json(res, 400, { error: "a question answer is required" });
+          if (!lateAnswer) return json(res, 400, { error: "a question answer is required" });
           try {
-            const reply = await deliverLateQuestionAnswer(auth, bot.threadId, requestId, answer, pending, bot);
+            const reply = await deliverLateQuestionAnswer(auth, bot.threadId, requestId, lateAnswer, pending, bot);
             return json(res, 200, { ok: true, outcome: "answered", late: true, ...(reply.queued ? { queued: true } : {}) });
           } catch (error) {
             return json(res, 409, { error: error instanceof Error ? error.message : "the late answer could not be queued" });
@@ -780,7 +802,7 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
       const body = await readBody(req);
       const behavior = requestBehavior(body.behavior);
       const reviewedSha256 = typeof body.reviewedSha256 === "string" ? body.reviewedSha256 : undefined;
-      if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, or answer" });
+      if (!behavior) return json(res, 400, { error: "behavior must be allow, deny, answer, or later" });
       const requestId = String(body.requestId);
       const threadId = answeredIn(m[1], requestId);
       const refusal = cardAnswerRefusal(auth, m[1], requestId, behavior) ?? (threadId === m[1] ? null : cardAnswerRefusal(auth, threadId, requestId, behavior));
@@ -889,13 +911,16 @@ export function createBotMessageRoutes(deps: BotMessageRouteDeps): RouteHandler 
         if (!owner && !pending) return json(res, 404, { error: "nothing is waiting on an answer in this conversation" });
         const requestOwner = owner ? botForThread(owner.id, threadId) : null;
         const outcome = await answerRequest(threadId, requestOwner?.modelSelection.instanceId ?? "", requestId, behavior, body.message, owner ? { id: owner.id, name: owner.name } : undefined, body.always === true, body.rememberCommand === true);
-        if (outcome === "unavailable" && isPersistentQuestionCard(pending?.card) && behavior === "answer") {
+        if (outcome === "parked" || (behavior === "later" && outcome === "unavailable" && pending?.card)) {
+          return json(res, 200, { ok: true, outcome: "parked" });
+        }
+        const lateAnswer = outcome === "unavailable" ? lateCardAnswerText(pending?.card, behavior, body.message) : null;
+        if (lateAnswer !== null) {
           if (!pending?.card) return json(res, 404, userError("serverError.chat.questionGone"));
-          const answer = typeof body.message === "string" ? body.message.trim() : "";
-          if (!answer) return json(res, 400, { error: "a question answer is required" });
+          if (!lateAnswer) return json(res, 400, { error: "a question answer is required" });
           if (!owner) return json(res, 409, userError("serverError.chat.askerGone"));
           try {
-            const reply = await deliverLateQuestionAnswer(auth, threadId, requestId, answer, pending, owner);
+            const reply = await deliverLateQuestionAnswer(auth, threadId, requestId, lateAnswer, pending, owner);
             return json(res, 200, { ok: true, outcome: "answered", late: true, ...(reply.queued ? { queued: true } : {}) });
           } catch (error) {
             return json(res, 409, { error: error instanceof Error ? error.message : "the late answer could not be queued" });

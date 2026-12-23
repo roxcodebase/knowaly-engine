@@ -35,6 +35,7 @@ export function turnStdioMcpServers(turn: SendTurnInput, options: { schemaProfil
   add("data", turn.integrations?.data);
   add("email", turn.integrations?.email);
   add("device", turn.integrations?.device);
+  add("ask_card", turn.integrations?.askCards);
   // Cua connections expose Cua Driver's own MCP server; a cloud turn runs on its boat, so none is mounted.
   add("computer", turn.integrations?.localComputer);
   // The person's own servers before the connected-apps aggregation: an engine lists tools in mount order, so a dedicated

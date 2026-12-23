@@ -6,6 +6,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { allowsTool, canUseMcpServer, parseToolScope, type ToolIdentity } from "../../shared/tool-scope.ts";
 import { ASK_USER_TOOL, formatQuestionAnswers, MAX_OPTIONS, MAX_QUESTIONS, parseAskQuestions } from "../../shared/ask-question.ts";
+import { parseAskCardCall } from "../../shared/ask-card.ts";
 import { CALL_TOOL, DESCRIBE_TOOL, SEARCH_TOOL, ToolDirectory, directoryCallTarget, isDirectoryTool, type DirectoryResult } from "../mcp-directory.ts";
 import { planToolMenu, type MenuOptions } from "../mcp-tool-menu.ts";
 import { REMOTE_MCP_STARTUP_MS } from "../mcp-http.ts";
@@ -566,19 +567,53 @@ function askUserTool(allowed: () => boolean): PiToolDefinition {
     name: ASK_USER_TOOL,
     label: "Ask the person",
     description:
-      "Ask the person questions when the decision is theirs. Offer concrete options where they exist; they can always answer in their own words. Ask up to six questions in one call rather than one at a time. Each question takes one answer.",
+      "Ask the person questions when the decision is theirs. Offer concrete options where they exist; they can always answer in their own words. Ask up to six questions with questions, or one shared card with kind, title, detail, options, allowText and allowLater. Each question takes one answer.",
     parameters: Type.Object({
-      questions: Type.Array(Type.Object({
+      kind: Type.Optional(Type.Union([Type.Literal("question"), Type.Literal("approval")])),
+      title: Type.Optional(Type.String()),
+      detail: Type.Optional(Type.String()),
+      options: Type.Optional(Type.Array(Type.String(), { maxItems: 12 })),
+      allowText: Type.Optional(Type.Boolean()),
+      allowLater: Type.Optional(Type.Boolean()),
+      approveLabel: Type.Optional(Type.String()),
+      declineLabel: Type.Optional(Type.String()),
+      questions: Type.Optional(Type.Array(Type.Object({
         question: Type.String({ description: "The question to show the person." }),
         options: Type.Optional(Type.Array(
           Type.Object({ label: Type.String(), description: Type.Optional(Type.String()) }),
           { maxItems: MAX_OPTIONS, description: "Suggested answers; the person picks one or writes their own." },
-        )),
-      }), { minItems: 1, maxItems: MAX_QUESTIONS }),
+        )        ),
+      }), { minItems: 1, maxItems: MAX_QUESTIONS })),
     }),
     exposure: "model-only",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!allowed()) throw new Error("Tool selection excludes this tool");
+      const card = parseAskCardCall(params);
+      if (card) {
+        const heading = card.detail ? `${card.title}\n\n${card.detail}` : card.title;
+        if (card.card.kind === "approval") {
+          const confirmed = await ctx.ui.confirm?.(card.card.approveLabel ?? "Approve", heading);
+          if (confirmed === undefined) throw new Error(ASK_USER_NOT_ANSWERED);
+          if (!confirmed) throw new Error(`${card.card.declineLabel ?? "Decline"}: declined by the person. Stop this action.`);
+          return { content: [{ type: "text", text: `${card.card.approveLabel ?? "Approve"}: approved by the person.` }], details: {} };
+        }
+        const labels = card.card.options?.map((option) => option.label) ?? [];
+        let answer: string | undefined;
+        if (labels.length) {
+          const typed = card.card.allowText !== false ? "Type my own answer…" : undefined;
+          const described = card.card.options?.filter((option) => option.description) ?? [];
+          const shown = described.length
+            ? `${heading}\n\n${described.map((option) => `${option.label}: ${option.description}`).join("\n")}`
+            : heading;
+          const picked = await ctx.ui.select?.(shown, typed ? [...labels, typed] : labels, { signal });
+          if (!picked?.trim()) throw new Error(ASK_USER_NOT_ANSWERED);
+          answer = picked === typed ? await ctx.ui.input?.(card.title, undefined, { signal }) : picked;
+        } else {
+          answer = await ctx.ui.input?.(heading, undefined, { signal });
+        }
+        if (!answer?.trim()) throw new Error(ASK_USER_NOT_ANSWERED);
+        return { content: [{ type: "text", text: answer.trim() }], details: {} };
+      }
       const raw = (params as { questions?: unknown } | null)?.questions;
       if (Array.isArray(raw) && raw.some((entry) => (entry as { multiSelect?: unknown } | null)?.multiSelect === true)) {
         throw new Error("This engine takes one answer per question. Ask a single-choice question instead; the person can still name several things in their own words.");

@@ -121,7 +121,7 @@ export interface InstanceConfig {
 export type InstanceConfigMap = Record<InstanceId, InstanceConfig>;
 
 /** `allowed-once` grants only the asked-about action; `unavailable` is the fail-closed default: no answerer, no action. */
-export type RequestOutcome = "allowed-once" | "rejected" | "answered" | "unavailable";
+export type RequestOutcome = "allowed-once" | "rejected" | "answered" | "parked" | "unavailable";
 
 // Sessions start implicitly on the first turn; resumeCursor carries the provider-native continuation (e.g. a Claude session id).
 export interface SendTurnInput {
@@ -207,6 +207,8 @@ export interface SendTurnInput {
     agents?: { command: string; args: string[]; env: Record<string, string> };
     /** Physical Android phone tools over authorized USB debugging. */
     phone?: { command: string; args: string[]; env: Record<string, string> };
+    /** Small stdio MCP bridge exposing ask_card for Codex and ACP-family harnesses. */
+    askCards?: { command: string; args: string[]; env: Record<string, string> };
     /** The built-in browser's MCP proxy: one tab per bot, in its own persistent partition. */
     browser?: { command: string; args: string[]; env: Record<string, string> };
     /** The Data tools' MCP proxy: DuckDB on this bot's own database. */
@@ -329,7 +331,7 @@ export interface ProviderAdapter {
     threadId: ThreadId,
     requestId: string,
     decision: {
-      behavior: "allow" | "deny" | "answer";
+      behavior: "allow" | "deny" | "answer" | "later";
       message?: string;
       /** "Always allow this session": the provider's own remembered approval; the app keeps no grant of its own. */
       always?: boolean;

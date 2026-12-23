@@ -64,6 +64,7 @@ export function askToolName(bot: Pick<BotRecord, "modelSelection" | "toolScope">
 
 /** A question one line of words answers: one question, picked once. */
 export function answerableInWords(card: OptionCardData | undefined): card is OptionCardData & { requestId: string } {
+  if (card?.askCard) return card.askCard.kind === "question" && card.askCard.allowText !== false;
   if (liveCardKind(card) !== "question" || card!.fixedOptions) return false;
   const questions = card!.questionRequest?.questions;
   return !questions || (questions.length === 1 && !questions[0]!.multiSelect && questions[0]!.custom !== false);

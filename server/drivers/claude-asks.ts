@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { CanUseTool, McpSdkServerConfigWithInstance, PermissionResult, PermissionUpdate } from "@anthropic-ai/claude-agent-sdk";
 
 import { ASK_USER_QUESTION_TOOL, parseAskQuestions, questionAnswersByQuestion, type AskQuestion } from "../../shared/ask-question.ts";
+import { ASK_CARD_TOOL, parseAskCardCall } from "../../shared/ask-card.ts";
 import { allowsTool } from "../../shared/tool-scope.ts";
 import { REFUSED_NEXT_STEP } from "../reply-habits.ts";
 import type { ClaudeSdkModule } from "./claude-sdk.ts";
@@ -19,7 +20,9 @@ export interface Ask {
   at: number;
 }
 export type AskBehavior = "allow" | "deny" | "answer";
-export type AskResolutionSource = "user" | "timeout" | "system";
+export type AskResolutionSource = "user" | "timeout" | "system" | "later";
+const LATER_CARD_NOTE =
+  "The person chose Later. The card stays parked with them; when they answer, it arrives as a new user turn. Stop and wait for that turn instead of repeating the question.";
 interface AskAnswer { behavior: AskBehavior; message?: string; source: AskResolutionSource; always?: boolean }
 
 export const ASK_SERVER = "ogb";
@@ -39,30 +42,41 @@ const ASK_ID = /^[\w-]{1,128}$/;
 /** One process's open asks. `isActive` false (no turn running) answers a late ask at once, as the turn ended. */
 export function claudeAsks(opts: {
   onAsk: (ask: Ask) => void;
-  onResolve: (resolved: Ask & { behavior: AskBehavior; source: AskResolutionSource }) => void;
+  onResolve: (resolved: Ask & { behavior: AskBehavior; source: Exclude<AskResolutionSource, "later"> }) => void;
   isActive?: () => boolean;
   timeoutMs?: number;
 }) {
   const timeoutMs = opts.timeoutMs ?? 15 * 60_000;
-  const pending = new Map<string, { ask: Ask; finish: (answer: AskAnswer) => void }>();
+  const pending = new Map<string, { ask: Ask; finish: (answer: AskAnswer) => void; later: () => void }>();
+  const endListeners = (signal: AbortSignal | undefined, withdrawn: () => void, timer: ReturnType<typeof setTimeout> | undefined) => {
+    if (timer) clearTimeout(timer);
+    signal?.removeEventListener("abort", withdrawn);
+  };
   let closed = false;
   /** `id`: Claude's own id for the tool call, which the card then carries; a fresh one where it is missing, odd or taken. */
   const ask = (kind: Ask["kind"], tool: string, input: Record<string, unknown>, signal?: AbortSignal, id?: string): Promise<AskAnswer> => {
     if (closed || signal?.aborted || (opts.isActive && !opts.isActive())) return Promise.resolve({ ...systemEndedReply(kind), source: "system" });
     const entry: Ask = { id: id && ASK_ID.test(id) && !pending.has(id) ? id : randomUUID(), kind, tool, input, at: Date.now() };
     return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const finish = (answer: AskAnswer) => {
         if (!pending.delete(entry.id)) return;
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", withdrawn);
+        endListeners(signal, withdrawn, timer);
         resolve(answer);
-        opts.onResolve({ ...entry, behavior: answer.behavior, source: answer.source });
+        if (answer.source !== "later") opts.onResolve({ ...entry, behavior: answer.behavior, source: answer.source });
+      };
+      // Later ends the live wait as parked without emitting request.resolved, so
+      // the persisted card stays open for a late answer.
+      const later = () => {
+        if (!pending.delete(entry.id)) return;
+        endListeners(signal, withdrawn, timer);
+        resolve({ behavior: kind === "question" ? "answer" : "deny", message: LATER_CARD_NOTE, source: "later" });
       };
       const withdrawn = () => finish({ ...systemEndedReply(kind), source: "system" });
-      const timer = kind === "question" ? undefined : setTimeout(() => finish({ behavior: "deny", message: DENY_TIMEOUT_NOTE, source: "timeout" }), timeoutMs);
+      timer = kind === "question" ? undefined : setTimeout(() => finish({ behavior: "deny", message: DENY_TIMEOUT_NOTE, source: "timeout" }), timeoutMs);
       timer?.unref?.();
       signal?.addEventListener("abort", withdrawn, { once: true });
-      pending.set(entry.id, { ask: entry, finish });
+      pending.set(entry.id, { ask: entry, finish, later });
       opts.onAsk(entry);
     });
   };
@@ -71,9 +85,13 @@ export function claudeAsks(opts: {
   };
   return {
     ask,
-    answer(askId: string, behavior: AskBehavior, message?: string, always?: boolean): boolean {
+    answer(askId: string, behavior: AskBehavior | "later", message?: string, always?: boolean): boolean {
       const p = pending.get(askId);
       if (!p) return false;
+      if (behavior === "later") {
+        p.later();
+        return true;
+      }
       if (p.ask.kind === "question" ? behavior !== "answer" : behavior === "answer") return false;
       p.finish({ behavior, message, source: "user", ...(always && behavior === "allow" ? { always: true } : {}) });
       return true;
@@ -147,7 +165,15 @@ function askUserQuestions(args: { question?: string; choices?: unknown[]; multiS
  * excludes it. */
 export function claudeAskServer(sdk: Pick<ClaudeSdkModule, "createSdkMcpServer" | "tool">, asks: () => ClaudeAsks | undefined, toolScope: unknown): McpSdkServerConfigWithInstance {
   const allowed = allowsTool(toolScope, { kind: "mcp", server: ASK_SERVER, name: ASK_TOOL });
-  const askUser = sdk.tool(ASK_TOOL, ASK_USER_DESCRIPTION, {
+  const askUser = sdk.tool(ASK_TOOL, ASK_USER_DESCRIPTION + " For one shared card (single question or approval), pass kind and title with optional detail, options and allowLater instead of questions.", {
+    kind: z.enum(["question", "approval"]).optional().describe("question (default) or approval for a single shared card"),
+    title: z.string().optional().describe("The question, or the approval headline"),
+    detail: z.string().optional().describe("Optional supporting detail under the title"),
+    options: z.array(z.union([z.string(), z.object({ label: z.string(), description: z.string().optional() }).passthrough()])).optional().describe("One-tap choices for a single question card"),
+    allowText: z.boolean().optional().describe("Whether a question card takes typed words. Default true."),
+    allowLater: z.boolean().optional().describe("Whether the card offers Later. Default true."),
+    approveLabel: z.string().optional(),
+    declineLabel: z.string().optional(),
     question: z.string().optional().describe("The question, with enough context to answer at a glance"),
     // Some models send AskUserQuestion-shaped rows ({label, description}); the card flattens them.
     choices: z.array(z.union([z.string(), z.object({ label: z.string(), description: z.string().optional() }).passthrough()])).optional().describe("Optional 2-5 suggested answers, shown as one-tap buttons"),
@@ -158,10 +184,21 @@ export function claudeAskServer(sdk: Pick<ClaudeSdkModule, "createSdkMcpServer" 
     const reply = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], ...(isError ? { isError } : {}) });
     const open = asks();
     if (!open) return reply("OpenMausBot could not show this question to the person. Ask in your reply instead: end it with the exact question and stop there until they answer.", true);
+    const signal = asRecord(extra).signal instanceof AbortSignal ? asRecord(extra).signal as AbortSignal : undefined;
+    const card = parseAskCardCall(args);
+    if (card) {
+      const answer = await open.ask(card.card.kind === "approval" ? "permission" : "question", ASK_CARD_TOOL, { askCard: card.card, askTitle: card.title, ...(card.detail ? { askDetail: card.detail } : {}) }, signal);
+      if (answer.source === "later") return reply(LATER_CARD_NOTE);
+      if (card.card.kind === "approval") {
+        if (answer.source !== "user") return reply("The person did not answer this approval card. Do not assume approval; stop or ask again later.", true);
+        const allowed = answer.behavior === "allow";
+        return reply(`${allowed ? card.card.approveLabel ?? "Approve" : card.card.declineLabel ?? "Decline"}: ${allowed ? "approved" : "declined"} by the person.`, !allowed);
+      }
+      return reply(answer.source === "user" && answer.message ? answer.message : "The person did not answer this card. Do not guess; stop or ask again later.", answer.source !== "user");
+    }
     const picksSeveral = askUserQuestions(args);
     const question = args.question ?? picksSeveral?.[0]?.question;
-    if (!question) return reply("ask_user needs question, or questions with question text in each.", true);
-    const signal = asRecord(extra).signal instanceof AbortSignal ? asRecord(extra).signal as AbortSignal : undefined;
+    if (!question) return reply("ask_user needs question, or questions with question text in each, or kind and title for a card.", true);
     const answer = await open.ask("question", ASK_TOOL, { question, choices: args.choices, ...(picksSeveral ? { questions: picksSeveral } : {}) }, signal);
     let text = answer.message || "No answer was given — use your best judgment.";
     if (picksSeveral && answer.source === "user" && typeof answer.message === "string") {

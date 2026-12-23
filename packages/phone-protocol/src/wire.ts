@@ -678,6 +678,9 @@ export interface OptionCardData extends WaitCardField, ComputerAskField, AccessR
   skillBatch?: import("./skill-request.ts").SkillBatchCardData;
   /** A provider's structured question set. */
   questionRequest?: QuestionRequestCardData;
+  /** Knowaly shared ask/approval card metadata: one-tap question choices,
+   * typed-answer and Later flags, or the approval pair. */
+  askCard?: import("./ask-card.ts").AskCardRequest;
   /** The options are the whole answer: clients offer no free-text reply. */
   fixedOptions?: boolean;
   quotaSwitch?: QuotaSwitchCardData;

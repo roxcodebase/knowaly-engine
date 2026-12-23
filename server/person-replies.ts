@@ -118,8 +118,12 @@ export function createPersonReplies(deps: PersonReplyDeps) {
     via?: "call", callId?: string,
   ): Promise<{ queued: boolean }> {
     const latestCard = () => store.messagesFor(threadId).find((message) => message.id === cardMessage.id)?.card;
+    // A late answer to a shared card must not repeat side effects from the turn that asked.
+    const delivered = cardMessage.card?.askCard
+      ? `${answer}\n\n[Late answer to a parked card. Check the current state before acting; do not repeat actions or side effects that already ran.]`
+      : answer;
     const receipt = await deliver({
-      auth, threadId, owner, target: cardMessage, answer, via, callId, about: "question",
+      auth, threadId, owner, target: cardMessage, answer: delivered, via, callId, about: "question",
       sendId: `late-question-${createHash("sha256").update(`${threadId}:${requestId}`).digest("hex").slice(0, 32)}`,
       refusal: () => {
         const card = latestCard();

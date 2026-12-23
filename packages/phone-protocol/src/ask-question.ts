@@ -49,6 +49,7 @@ export interface QuestionRequestCardData {
 export function isPersistentQuestionCard(card?: {
   requestType?: "permission" | "question";
   questionRequest?: unknown;
+  askCard?: unknown;
   tool?: string;
   routineRequest?: unknown;
   skillRequest?: unknown;
@@ -58,7 +59,7 @@ export function isPersistentQuestionCard(card?: {
   teamSetupRequest?: unknown;
 } | null): boolean {
   return Boolean(card && (
-    card.requestType === "question" || card.questionRequest ||
+    card.askCard || card.requestType === "question" || card.questionRequest ||
     (!card.requestType && !card.tool && !card.routineRequest && !card.skillRequest && !card.skillBatch && !card.profileRequest &&
       !card.modelRequest && !card.teamSetupRequest)
   ));
@@ -190,10 +191,23 @@ export const ASK_USER_TOOL_DEFINITION = {
   function: {
     name: ASK_USER_TOOL,
     description:
-      "Ask the person questions when the decision is theirs. Offer concrete options where they exist; they can always answer in their own words. Ask up to six questions in one call rather than one at a time.",
+      "Ask the person a question or request approval when the decision is theirs. For a single question or approval, pass kind ('question' or 'approval'), title, and optional detail/options so it shows as one-tap card; options are concrete choices and a question also takes typed words. Or pass questions (up to six) for several questions at once.",
     parameters: {
       type: "object",
       properties: {
+        kind: { type: "string", enum: ["question", "approval"], description: "Use with title instead of questions for one card." },
+        title: { type: "string", description: "The question, or the approval headline." },
+        detail: { type: "string", description: "Optional supporting detail under the title." },
+        options: {
+          type: "array",
+          maxItems: MAX_OPTIONS,
+          description: "One-tap choices for a single question card.",
+          items: { type: "string" },
+        },
+        allowText: { type: "boolean", description: "Whether the question takes typed words. Default true." },
+        allowLater: { type: "boolean", description: "Whether the card offers Later. Default true." },
+        approveLabel: { type: "string" },
+        declineLabel: { type: "string" },
         questions: {
           type: "array",
           minItems: 1,
@@ -224,7 +238,6 @@ export const ASK_USER_TOOL_DEFINITION = {
           },
         },
       },
-      required: ["questions"],
       additionalProperties: false,
     },
   },
