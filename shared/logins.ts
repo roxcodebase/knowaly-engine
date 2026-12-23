@@ -6,6 +6,7 @@
  */
 import { getDomain } from "tldts";
 import { browserMatesOf } from "./browser-mates.ts";
+import type { VaultAccess } from "./vault-access.ts";
 
 export { browserMatesOf };
 
@@ -38,7 +39,13 @@ export interface LoginSummary extends LoginPlace {
   hasTotp: boolean;
   source: LoginSource;
   bots: LoginBots;
+  /** Vault item name, tags, note and who may use it. Absent on older rows. */
+  name?: string;
+  tags?: string[];
+  note?: string;
+  access?: VaultAccess;
   createdAt: number;
+  updatedAt?: number;
   lastUsedAt?: number;
   /** A 1Password login's item, and whether its bots are its own choice rather than its vault's. */
   onePassword?: OnePasswordItemRef;

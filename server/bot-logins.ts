@@ -115,6 +115,7 @@ export class BotLogins {
     return [
       ...this.store.usableFor(pageHost, bots).map((login): FillCandidate => ({
         id: login.id, site: login.site, hosts: login.hosts, exactHost: login.exactHost, username: login.username, source: login.source,
+        name: login.name ?? `${login.username || "login"} on ${login.site}`,
         bots: login.bots, botId,
         secrets: async () => ({ password: login.password, totp: login.totp ?? null }),
       })),

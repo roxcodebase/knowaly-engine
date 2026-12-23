@@ -2,6 +2,7 @@
 import { randomBytes } from "node:crypto";
 
 import { loginLabel, loginOriginCheck, loginPageCheck, loginPlace, loginSite, type LoginBots, type LoginPlace, type LoginSource } from "../shared/logins.ts";
+import { vaultNameKey } from "../shared/vault.ts";
 import { scrubHeldSecrets } from "../shared/redact.ts";
 import type { SecretHold } from "./browser-secret-hold.ts";
 import type { CodeMiss } from "./email-code.ts";
@@ -11,6 +12,8 @@ import { totpCode, type TotpKey } from "./totp.ts";
 export interface FillCandidate extends LoginPlace {
   id: string;
   username: string;
+  /** The Vault item name, when one was set; for selecting a named login. */
+  name?: string;
   source: LoginSource;
   /** Which bots may use this login; a value filled from it is masked only in their text. */
   bots?: LoginBots;
@@ -71,6 +74,8 @@ export type EmailCodeAnswer =
   | { kind: "skip" };
 
 export interface FillLoginInput {
+  /** A Vault item name: use only the login with this name. */
+  name?: string;
   username?: string;
   /** Sign in with only this address: for a site that sends a code instead of asking for a password. */
   email?: string;
@@ -463,6 +468,12 @@ export async function fillLogin(input: FillLoginInput, deps: FillLoginDeps): Pro
     return { ok: false, host: pageHost, text: `No saved login for ${pageHost}. A login fills on its own site and the sign-in hosts saved with it, never on another site. ${listed(await input.available())}${missing} Open that site's login page, or call request_sign_in so the person signs in.` };
   }
   let chosen = all;
+  const wantedName = input.name?.trim();
+  if (wantedName) {
+    const nameKey = vaultNameKey(wantedName);
+    chosen = chosen.filter((login) => vaultNameKey(login.name ?? `${login.username || "login"} on ${login.site}`) === nameKey);
+    if (!chosen.length) return { ok: false, host: pageHost, text: `No saved login you may use is named ${JSON.stringify(wantedName)} for ${pageHost}. Call vault_list to see the items you may use, or call fill_login without an item name.` };
+  }
   const wanted = input.username?.trim();
   if (wanted) {
     chosen = all.filter((login) => login.username.toLowerCase() === wanted.toLowerCase());

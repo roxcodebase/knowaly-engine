@@ -3,12 +3,14 @@ import { scrubHeldSecrets } from "../shared/redact.ts";
 import { DEFAULT_BROWSER_RESULT_BUDGET, describePageChange, OBSERVE_PAGE_SCRIPT, parsePageState, aroundBrowserRefusal, scrubBrowserResult, shapeBrowserToolResult, slimBrowserToolList, stripHarnessOwnedArguments, verifiedBrowserNavigation, type PageState } from "./browser-tool-shape.ts";
 import { BrowserLanes } from "./browser-lane.ts";
 import { PageSizes, type PageSize } from "./browser-page-size.ts";
-import { SECRET_ON_PAGE, SecretHolds, type SecretHold } from "./browser-secret-hold.ts";
+import { SECRET_ON_PAGE, SECRET_READ_BLOCKED, SecretHolds, type SecretHold } from "./browser-secret-hold.ts";
 import type { BrowserSteps, StepCall, StepContext } from "./browser-steps.ts";
 import type { RemoteOf } from "./browser-remote.ts";
 import { HARNESS_CALL_BUDGET_MS } from "./harness-budget.ts";
 import { launchSettingsKey } from "./browser-launch-key.ts";
 import { refusedSlot, SharedToolLists, slotRefusal, type BrowserRoom } from "./browser-room.ts";
+
+const READ_TOOLS_WHILE_SECRET_OPAQUE = new Set(["agent_browser_snapshot", "agent_browser_read", "agent_browser_read_text", "agent_browser_get_text", "agent_browser_screenshot", "agent_browser_eval", "agent_browser_status", "agent_browser_tabs"]);
 
 export interface BrowserSpawnSpec {
   command: string;
@@ -539,6 +541,7 @@ export class BrowserRuntime {
         const pageUrl = () => callTool("agent_browser_get_url", {}, Math.max(1, Math.min(followUpMs(), 5_000)))
           .then((result) => firstText(result).trim(), (error: unknown) => { if (error instanceof TransportError) throw error; return ""; });
         if (toolName === "agent_browser_eval" && await this.holds.refuses(session, pageUrl)) return { isError: true, content: [{ type: "text", text: SECRET_ON_PAGE }] };
+        if (toolName !== undefined && READ_TOOLS_WHILE_SECRET_OPAQUE.has(toolName) && await this.holds.refusesRead(session, pageUrl)) return { isError: true, content: [{ type: "text", text: SECRET_READ_BLOCKED }] };
         // Launch and session parameters OMB owns never reach the engine from a call.
         const request = method === "tools/call" ? this.pageSizes.callArguments(session, stripHarnessOwnedArguments(params)) : params;
         const args = (request as { arguments?: unknown } | null)?.arguments;

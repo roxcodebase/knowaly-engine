@@ -30,6 +30,7 @@ const OBSERVE_PAGE = `({ url: location.href, title: document.title, text: (docum
 const ELEMENT_TEXT = "function () { return String(this.innerText ?? this.textContent ?? this.value ?? ''); }";
 
 export const SECRET_ON_PAGE_EVAL = "A saved password was just filled on this page, so agent_browser_eval is refused here for now. Submit the form or open another page first; to read this page, use agent_browser_snapshot or agent_browser_read.";
+export const SECRET_READ_BLOCKED = "A filled card or contact detail is on this page, so reading the page (snapshot, read, screenshot or eval) is refused. Submit the form or open another page first, or wait for the fields to clear.";
 
 export interface BrowserStatus {
   tab: string | null;
@@ -58,6 +59,7 @@ export interface ToolContext {
   paused<T>(tab: Tab, work: () => Promise<T>): Promise<T>;
   health(tab: Tab): string | null;
   secretOnPage(tab: Tab): Promise<boolean>;
+  secretReadBlocked(tab: Tab | null): Promise<boolean>;
   saveScreenshot(data: Buffer, pageUrl: string): string;
   downloads(): Download[];
   /** Whether the person holds a tab of this browser in the app: the bot's tabs then stay behind theirs. */
@@ -225,6 +227,7 @@ export function pictureNote(shot: Pick<Screenshot, "width" | "height" | "scale" 
 }
 
 async function snapshotResult(context: ToolContext, tab: Tab, { includeImage = false, save = false }: { includeImage?: boolean; save?: boolean } = {}): Promise<ToolResult> {
+  if (await context.secretReadBlocked(tab)) return errorResult(SECRET_READ_BLOCKED);
   const snapshot = await tab.page.snapshot();
   await context.browser.refreshTargets().catch(() => undefined);
   const text = snapshotText({ ...describe(tab), tree: snapshot.tree, truncated: snapshot.truncated, frames: snapshot.frames, health: context.health(tab) });
@@ -265,6 +268,7 @@ export async function executeTool(context: ToolContext, call: ToolCall): Promise
   switch (call.name) {
     case "agent_browser_status": {
       const tab = call.input.tab ? tabOf(context, call.input.tab) : null;
+      if (await context.secretReadBlocked(tab ?? context.active())) return errorResult(SECRET_READ_BLOCKED);
       const read = heldRead(context, tab);
       return context.control.agent(tab, async () => {
         await context.browser.refreshTargets().catch(() => undefined);
@@ -315,6 +319,7 @@ export async function executeTool(context: ToolContext, call: ToolCall): Promise
     }
     case "agent_browser_read": {
       const tab = tabOf(context, call.input.tab);
+      if (await context.secretReadBlocked(tab)) return errorResult(SECRET_READ_BLOCKED);
       const read = readsDuringHold(call) && heldRead(context, tab);
       return act(context, tab, async () => {
         if (!read) await tab.page.bringToFront();
@@ -326,6 +331,7 @@ export async function executeTool(context: ToolContext, call: ToolCall): Promise
     }
     case "agent_browser_screenshot": {
       const tab = tabOf(context, call.input.tab);
+      if (await context.secretReadBlocked(tab)) return errorResult(SECRET_READ_BLOCKED);
       const target = call.input.ref !== undefined || call.input.selector !== undefined ? element(call.input, false) : undefined;
       const read = readsDuringHold(call) && heldRead(context, tab);
       return act(context, tab, async () => {
@@ -438,6 +444,7 @@ export async function executeTool(context: ToolContext, call: ToolCall): Promise
     case "agent_browser_eval": {
       const tab = tabOf(context, call.input.tab);
       return act(context, tab, async () => {
+        if (await context.secretReadBlocked(tab)) return errorResult(SECRET_READ_BLOCKED);
         if (await context.secretOnPage(tab)) return errorResult(SECRET_ON_PAGE_EVAL);
         const value = await tab.page.evaluate(call.input.expression, { world: call.input.world ?? "isolated", timeoutMs: remaining(context) });
         return textResult(value === undefined ? "undefined" : JSON.stringify(value));
@@ -452,6 +459,7 @@ export async function executeTool(context: ToolContext, call: ToolCall): Promise
     case "agent_browser_tabs": {
       const { action, url, tab: which } = call.input;
       if (action === "list") {
+        if (await context.secretReadBlocked(context.active())) return errorResult(SECRET_READ_BLOCKED);
         return context.control.agent(null, async () => {
           await context.browser.refreshTargets().catch(() => undefined);
           return textResult(JSON.stringify(statusOf(context).tabs));

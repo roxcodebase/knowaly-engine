@@ -1,7 +1,7 @@
 {
   "default": {
-    "bytes": 65250,
-    "sha256": "6dce04601e6ac4f5eaf6d92cdde83e32e6ae34ca4f86067cc050434efe4fe38b",
+    "bytes": 66696,
+    "sha256": "156cbb221ec7d1706806ae82e9392c51893dd320cc9c9fd097ae6b8b10594e68",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -40,6 +40,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -65,8 +69,8 @@
     ]
   },
   "voice": {
-    "bytes": 66478,
-    "sha256": "c9e76ef978142f5ffea329da34f356b94c007f7433c167d245c160bad88b7e8b",
+    "bytes": 67924,
+    "sha256": "cd290f2032f7404f1b160032357da0075006146585850e7970691f6551360acd",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -105,6 +109,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -132,8 +140,8 @@
     ]
   },
   "shared": {
-    "bytes": 67515,
-    "sha256": "d3b109d19110087b597f4ee8044b3e194845ee10e24f4fd5e4d0271ff437d963",
+    "bytes": 68961,
+    "sha256": "014b4cec027c9a69e4ccb7c0aaf44f263b7f7712ee2973cc8989a0edd0c3c040",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -174,6 +182,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -199,8 +211,8 @@
     ]
   },
   "shared+voice": {
-    "bytes": 68743,
-    "sha256": "dd20be5f73ea44153f8dfb534a80064abddc0f123c5dfed8d90c9637ed27e09f",
+    "bytes": 70189,
+    "sha256": "611cb6929050d4d603e5ca687256eb5dca9471b43739972cd24bec8f8ab05ced",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -241,6 +253,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -268,8 +284,8 @@
     ]
   },
   "skills": {
-    "bytes": 69877,
-    "sha256": "bff25c9c3e281b6bffdce0d26c49852bdbcf4c017517e2dc34f53399a6c940f6",
+    "bytes": 71323,
+    "sha256": "4af5b72eaddbd4d808803feef5e6c637f670b2250dedcd52488380b10de4846a",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -308,6 +324,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -335,8 +355,8 @@
     ]
   },
   "skills+voice": {
-    "bytes": 71105,
-    "sha256": "a1ebd4247634b2de786b815083e222fc8683e4f78566496c13073acfab084605",
+    "bytes": 72551,
+    "sha256": "65ce4236a7ffdb0de6915390dd9b1e0e22369a4bdcca45e9718891a56e49c795",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -375,6 +395,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -404,8 +428,8 @@
     ]
   },
   "skills+shared": {
-    "bytes": 72142,
-    "sha256": "db7d9df0aaa3b6e5b059ba951b4475383bc315ca610820514d971cd627b0551c",
+    "bytes": 73588,
+    "sha256": "2d4ea53bbd28f26d12f827e9567c0f7a252b70f868ba1e38e0498ad1889de293",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -446,6 +470,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -473,8 +501,8 @@
     ]
   },
   "skills+shared+voice": {
-    "bytes": 73370,
-    "sha256": "3181d581354d717d475684f2871b22ad4dfaa645179d3a759cf9fc7341529a0e",
+    "bytes": 74816,
+    "sha256": "fbc57f23458d0198440c91f19868a1798eded2d49c9ab2e37189ad3af661667e",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -515,6 +543,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -544,8 +576,8 @@
     ]
   },
   "non-chief": {
-    "bytes": 56716,
-    "sha256": "8ed77521ced24ccbb6863aef81d9c361034a12f48d354b657163c70b1e93bb74",
+    "bytes": 58162,
+    "sha256": "7aae5d274a8d8551c77f59b10d4043b0e6748cf163f733826eb208ae23116165",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -578,6 +610,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -602,8 +638,8 @@
     ]
   },
   "voice+non-chief": {
-    "bytes": 57944,
-    "sha256": "d888d366e041ad78cdd20f4b7b121e67e746b64fc1bc2e1deedc82fbc6c82c85",
+    "bytes": 59390,
+    "sha256": "5b7ca1201822f2cf5caf0f156a25af93853250ba39a399a693f35a3c88b5205f",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -636,6 +672,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -662,8 +702,8 @@
     ]
   },
   "shared+non-chief": {
-    "bytes": 58981,
-    "sha256": "fb436ed1180e1fcfbb96e1c2e7ab27812af5697e6c12f0a4f83db5820291671e",
+    "bytes": 60427,
+    "sha256": "b4a32d1dc0968271954c61c2fd854e1500f7b8f9a993ee4064ed5943227f02dc",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -698,6 +738,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -722,8 +766,8 @@
     ]
   },
   "shared+voice+non-chief": {
-    "bytes": 60209,
-    "sha256": "5b27d71e9fdaf722d3218b3916c0a45ada2466a0698d2cd7be45dcb25f955832",
+    "bytes": 61655,
+    "sha256": "e79f0873bd90e8f9ea2a795a871a4b8982d055c4589a96444ad05b58e4a6d167",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -758,6 +802,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -784,8 +832,8 @@
     ]
   },
   "skills+non-chief": {
-    "bytes": 60955,
-    "sha256": "6e9f33ea6c9f2a46850fbca9774915273017040be0d00ba31159c077d53920a9",
+    "bytes": 62401,
+    "sha256": "8964a435173f951264680be4d8f461959c3bf9cfd82c6309116848efabdf2657",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -818,6 +866,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -844,8 +896,8 @@
     ]
   },
   "skills+voice+non-chief": {
-    "bytes": 62183,
-    "sha256": "8390d5c3ca77b07b339190bb7c446e4e7e8ea458cecf7b883041e7ef5fb4c5ce",
+    "bytes": 63629,
+    "sha256": "f3d6cc9e990273381fc32cb123b56094c3f5f92f165af044c99e0b70f0798eb5",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -878,6 +930,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -906,8 +962,8 @@
     ]
   },
   "skills+shared+non-chief": {
-    "bytes": 63220,
-    "sha256": "324b2433a118990be3d963f122c6fa8b74c651f6fb7a552160f35863829d3752",
+    "bytes": 64666,
+    "sha256": "97ec635aae9bfc455d3fc3716625867ef533970f24c4757b30d26a02c1bf65a0",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -942,6 +998,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -968,8 +1028,8 @@
     ]
   },
   "skills+shared+voice+non-chief": {
-    "bytes": 64448,
-    "sha256": "9bd6c08df6f8332269bb4ca9f21a7631031ee70c59b7544ac8da408276d4ca72",
+    "bytes": 65894,
+    "sha256": "9722e87f4b3a7e0a4f063129c90f060b4853b6c29ca97b57adcff315e172f62b",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1004,6 +1064,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -1032,8 +1096,8 @@
     ]
   },
   "skills+shared+voice+cloud-home": {
-    "bytes": 73126,
-    "sha256": "acbcd22f4fe1b8e63154434224d034a13ed42fcf2466c92a8a8b56595215105b",
+    "bytes": 74572,
+    "sha256": "84c91fa6025411351ad8b8d1c577ecfeed17bf07168d8058562c43106acc4058",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1073,6 +1137,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -1103,8 +1171,8 @@
     ]
   },
   "skills+shared+voice+non-chief+cloud-home": {
-    "bytes": 64204,
-    "sha256": "0343997ee933ef089693e31f96e912c14d96b17edb34fb4112c1a76d1c9c1286",
+    "bytes": 65650,
+    "sha256": "4fe303fccbeda6663a7d0a05891c87b8846ea47da4f3cafc2b6ec88390edf7fc",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1138,6 +1206,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -1167,8 +1239,8 @@
     ]
   },
   "skills+shared+voice+x": {
-    "bytes": 77209,
-    "sha256": "a54249bd52cb180d41f374862b8ca09abcaa22d4cd80ac11bf6deb8de11ed7b4",
+    "bytes": 78655,
+    "sha256": "8d86aacf0c44cc730111f5223972d41e73f49fafd25ec002c21ef1c05841a242",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1209,6 +1281,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -1242,8 +1318,8 @@
     ]
   },
   "skills+shared+voice+x+team": {
-    "bytes": 77209,
-    "sha256": "a54249bd52cb180d41f374862b8ca09abcaa22d4cd80ac11bf6deb8de11ed7b4",
+    "bytes": 78655,
+    "sha256": "8d86aacf0c44cc730111f5223972d41e73f49fafd25ec002c21ef1c05841a242",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1284,6 +1360,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -1317,8 +1397,8 @@
     ]
   },
   "skills+shared+voice+x+team+images": {
-    "bytes": 79527,
-    "sha256": "d6cbc95e0dc509212832c174ea43dfb2c4e667ef2cbf5046755c4712a3b3cbbe",
+    "bytes": 80973,
+    "sha256": "5e671951db30e589c01ddd2c8072930a4bbad96c2a1d2ac3d3456f841b919542",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1359,6 +1439,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -1394,8 +1478,8 @@
     ]
   },
   "default+legacy-switches": {
-    "bytes": 65250,
-    "sha256": "6dce04601e6ac4f5eaf6d92cdde83e32e6ae34ca4f86067cc050434efe4fe38b",
+    "bytes": 66696,
+    "sha256": "156cbb221ec7d1706806ae82e9392c51893dd320cc9c9fd097ae6b8b10594e68",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1434,6 +1518,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1459,8 +1547,8 @@
     ]
   },
   "default+mausbot": {
-    "bytes": 65901,
-    "sha256": "289126da8e784eb57c74883e8ab550700c9fd67a2e6b84c0b68cfd98b49d573f",
+    "bytes": 67347,
+    "sha256": "e07b0db84daaafea33f517c4ede399391e0d60226f730d51d0b376c10d60ded4",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1499,6 +1587,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1526,8 +1618,8 @@
     ]
   },
   "skills+shared+voice+mausbot": {
-    "bytes": 74021,
-    "sha256": "9efbe842370ccd11a2f0f1560e7ac7f0b0fe28871a3f9797e425a5d84947b37d",
+    "bytes": 75467,
+    "sha256": "f6ee80541cd3b438ba53f70dc14f46ceaf5c449783240267959e0619cbcc90a4",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1568,6 +1660,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "decide",
       "extract",
@@ -1599,8 +1695,8 @@
     ]
   },
   "default+no-computer-pick": {
-    "bytes": 64038,
-    "sha256": "8cb364324fb3433d30660e326dc1e026f8428b20809c8cee60487db9f2ca5285",
+    "bytes": 65484,
+    "sha256": "81499ecf2fb1a36ce83a1584c3d387ed344ef34ae0c915963d2631bd218346c6",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1638,6 +1734,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1663,8 +1763,8 @@
     ]
   },
   "default+room": {
-    "bytes": 59431,
-    "sha256": "1c23e37da9a44649832bd22fc9ac3a8cd9e4af506316889f55b9b20430f85961",
+    "bytes": 60877,
+    "sha256": "501a63d931a04fda80baf39269f015c73900ec25873fc28b2369afbd8183f8d1",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1698,6 +1798,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1719,8 +1823,8 @@
     ]
   },
   "non-chief+room": {
-    "bytes": 50897,
-    "sha256": "c21e4e2eac4eed0a7c6c7e3dd4d883e19a6d150059547556fa51093d7e20ca82",
+    "bytes": 52343,
+    "sha256": "d0d50d3532a2713c38696c297b8fe4e271f07bb8397fa171f3cb69c7a12bdc6d",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1748,6 +1852,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1768,8 +1876,8 @@
     ]
   },
   "default+images": {
-    "bytes": 67568,
-    "sha256": "271325344281453ef0be492fcff26d117edacaf611963e3a42ae5b8ec0d137a2",
+    "bytes": 69014,
+    "sha256": "4aa1eb2e8b91c42500a3f5178a367ded2f1bbf7eb9bce39ef87b89c53dc5f5a1",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1808,6 +1916,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1835,8 +1947,8 @@
     ]
   },
   "skills+shared+voice+x+team+images+hosting": {
-    "bytes": 81451,
-    "sha256": "8f5df991975326060fc4b0110fb9f7ef3fefde68500443f2441003feb944b70a",
+    "bytes": 82897,
+    "sha256": "09abb9d8342aa5640794d67354571149927a0a41c8807b2711271669dfef2ecd",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -1877,6 +1989,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -1914,8 +2030,8 @@
     ]
   },
   "default+hosting": {
-    "bytes": 67174,
-    "sha256": "a4a75f953ba8a99e323cf03c8d95423460cc7ce1b3fa312e187f7608aeddf6ce",
+    "bytes": 68620,
+    "sha256": "9d2661e129b69adc6a1f3277a4db8cae5e019fcc9c78e120f30b288f2a28b441",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -1954,6 +2070,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -1981,8 +2101,8 @@
     ]
   },
   "skills+shared+voice+x+team+images+hosting+video": {
-    "bytes": 83376,
-    "sha256": "7e7181b20827a3b407d10c57e1747eb37a84a4e630c2f5f07a62401d65433235",
+    "bytes": 84822,
+    "sha256": "09f8a5d9bdc837d3916e0cdbd9d948b8a3eb4b1d354f7f81051de92ea1426b24",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -2023,6 +2143,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -2061,8 +2185,8 @@
     ]
   },
   "default+video": {
-    "bytes": 67175,
-    "sha256": "0ec5ab83d0e18ca5ee659ee1fca5b841a58c428d3ffb9c39f728760ae500d83f",
+    "bytes": 68621,
+    "sha256": "8757b9f00697f4744f9e18cddaffbe01a192f8b85a746fa687311dc5e0de0ad6",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2101,6 +2225,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -2127,8 +2255,8 @@
     ]
   },
   "skills+shared+voice+x+team+board": {
-    "bytes": 79298,
-    "sha256": "1ef4df784e7387551bab3fddfceb08378e4e24bfb944c5877edde3d0f7f049da",
+    "bytes": 80744,
+    "sha256": "da162f300a44dcf34d2df7c501ab402ab1ce02c93e076a65b7bdfad323b0ab55",
     "tools": [
       "tool_result_read",
       "list_shared_computers",
@@ -2169,6 +2297,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "send_voice_note",
       "x_search",
       "research_search",
@@ -2205,8 +2337,8 @@
     ]
   },
   "default+room+board": {
-    "bytes": 61520,
-    "sha256": "e837c1f3c126943ae71346e294b192c14f8c4debf1e01d8a9c3000ca6ebc4b2d",
+    "bytes": 62966,
+    "sha256": "34349b4273e29da5084b8ff691685671c9bb579ff91d3dc8d28a8c75a261f520",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2240,6 +2372,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -2264,8 +2400,8 @@
     ]
   },
   "default+tools-off": {
-    "bytes": 60346,
-    "sha256": "a167ce10a56d33f78a6432ab8ff4abefa8dca2490d2010ef71dc65601f263a9a",
+    "bytes": 61792,
+    "sha256": "e52de6df1c738653c8f69b808b9ec09b25b6c8e26dbd1f65852f3fdb966a234a",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2301,6 +2437,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",
@@ -2325,8 +2465,8 @@
     ]
   },
   "skills+teammates-off": {
-    "bytes": 69489,
-    "sha256": "1797b3d3ca672c5a230fc23ab650eb1815d4be8f328ea7c06596840719cbfdb1",
+    "bytes": 70935,
+    "sha256": "467340b420bb38a9390e09e4956b249abdd904048ad5a7a3f6e117d1d3e90b3c",
     "tools": [
       "tool_result_read",
       "list_room_targets",
@@ -2365,6 +2505,10 @@
       "request_credential",
       "request_sign_in",
       "fill_login",
+      "vault_list",
+      "vault_use",
+      "vault_fill_card",
+      "vault_fill_login",
       "decide",
       "extract",
       "what_changed",

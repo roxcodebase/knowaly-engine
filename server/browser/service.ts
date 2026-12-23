@@ -625,6 +625,7 @@ export class BrowserService {
       paused: (tab, work) => profile.hub.paused(tab, work),
       health: (tab) => this.#health(profile, tab, botId),
       secretOnPage: (tab) => this.#holds.refuses(profile.session, async () => tab.page.url(), tab.page.targetId),
+      secretReadBlocked: (tab) => tab ? this.#holds.refusesRead(profile.session, async () => tab.page.url(), tab.page.targetId) : Promise.resolve(false),
       saveScreenshot: (data, pageUrl) => this.#saveScreenshot(profile, data, pageUrl),
       downloads: () => run.browser.downloads?.list() ?? [],
       personHolds: () => run.opened.personControl?.holding() ?? false,

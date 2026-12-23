@@ -9,7 +9,8 @@ import { z } from "zod";
 
 import { HELD_SECRET_MASK } from "../shared/redact.ts";
 import { LOGIN_FIELD_MAX, LOGIN_HOSTS_MAX, loginMatchesHost, loginPlace, loginSite, loginUsableBy, type BitwardenCredentials, type BitwardenSecretsCredentials, type LoginBots, type LoginPlace, type LoginSummary } from "../shared/logins.ts";
-import { VAULT_SECRET_NAME_MAX, vaultNameKey, type VaultSecret } from "../shared/vault.ts";
+import { VAULT_ITEMS_MAX, VAULT_ITEM_FIELD_MAX_BYTES, VAULT_ITEM_NAME_MAX, VAULT_ITEM_NOTE_MAX, VAULT_ITEM_TAGS_MAX, VAULT_ITEM_TAG_MAX, VAULT_SECRET_NAME_MAX, vaultNameKey, type VaultItemRecord, type VaultItemSummary, type VaultSecret } from "../shared/vault.ts";
+import { accessAllows, type VaultAccess, type VaultPrincipal } from "../shared/vault-access.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { baseBotId } from "./audience.ts";
 import { decryptBrowserState, encryptBrowserState } from "./browser-sites.ts";
@@ -30,6 +31,37 @@ const totpSchema = z.object({
 });
 
 const botsSchema = z.union([z.literal("all"), z.array(z.string())]);
+const accessSchema: z.ZodType<VaultAccess> = z.union([
+  z.object({ everyone: z.literal(true) }),
+  z.object({ grants: z.array(z.union([
+    z.object({ kind: z.literal("bestie") }),
+    z.object({ kind: z.literal("agent"), id: z.string().min(1) }),
+    z.object({ kind: z.literal("worker"), id: z.string().min(1) }),
+  ])) }),
+]);
+const tagsSchema = z.array(z.string().min(1).max(VAULT_ITEM_TAG_MAX)).max(VAULT_ITEM_TAGS_MAX);
+const itemSchema = z.object({
+  id: z.string().min(1),
+  type: z.enum(["card", "contact", "api_key", "crypto"]),
+  name: z.string().min(1).max(VAULT_ITEM_NAME_MAX),
+  tags: tagsSchema,
+  note: z.string().max(VAULT_ITEM_NOTE_MAX),
+  access: accessSchema,
+  fields: z.record(z.string(), z.string().max(VAULT_ITEM_FIELD_MAX_BYTES)),
+  extra: z.array(z.object({ label: z.string().min(1).max(80), value: z.string().max(VAULT_ITEM_FIELD_MAX_BYTES) })).default([]),
+  source: z.enum(["settings", "import"]),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  lastUsedAt: z.number().optional(),
+  person: z.string().optional(),
+});
+const approvalSchema = z.object({ itemId: z.string().min(1), caller: z.string().min(1), updatedAt: z.number(), at: z.number() });
+
+/** Thrown whenever the Vault is locked; routes turn it into the fixed locked message. */
+export class VaultLockedError extends Error {
+  constructor() { super("The Vault is locked on this computer. Ask the person to unlock it in the Vault page."); this.name = "VaultLockedError"; }
+}
+const loginMetaSchema = z.object({ name: z.string().max(VAULT_ITEM_NAME_MAX).optional(), tags: tagsSchema.optional(), note: z.string().max(VAULT_ITEM_NOTE_MAX).optional(), access: accessSchema.optional() });
 
 function checkNewSecretValue(value: string): void {
   if (Buffer.byteLength(value) > VAULT_VALUE_MAX_BYTES) {
@@ -50,6 +82,10 @@ const diskLoginSchema = z.object({
   totp: totpSchema.optional(),
   source: z.enum(["card", "settings"]),
   bots: botsSchema,
+  name: loginMetaSchema.shape.name,
+  tags: loginMetaSchema.shape.tags,
+  note: loginMetaSchema.shape.note,
+  access: loginMetaSchema.shape.access,
   createdAt: z.number(),
   updatedAt: z.number(),
   lastUsedAt: z.number().optional(),
@@ -69,8 +105,11 @@ const diskSecretSchema = z.object({
 
 // The previous release parses this file with a non-strict object, so it reads its logins and skips `secrets`.
 const fileSchema = z.object({
-  version: z.literal(1),
+  // Version 1 is read and mapped in memory. The first save writes version 2; older builds refuse to open it.
+  version: z.union([z.literal(1), z.literal(2)]),
   logins: z.array(diskLoginSchema),
+  items: z.array(itemSchema).optional(),
+  approvals: z.array(approvalSchema).optional(),
   secrets: z.array(diskSecretSchema).optional(),
   onePassword: z.object({ token: z.string().min(1), connectedAt: z.number() }).optional(),
   /** Bitwarden's server address, API key and master password, read only by its command line tool's environment. */
@@ -99,7 +138,10 @@ type DiskFile = z.infer<typeof fileSchema>;
 
 /** One saved login with its secrets. Server-only: no route returns this. */
 export type StoredLogin = Omit<DiskLogin, "host" | "site" | "hosts" | "exactHost"> & LoginPlace;
-type StoreFile = Omit<DiskFile, "logins" | "secrets"> & { logins: StoredLogin[]; secrets?: StoredSecret[] };
+type StoreFile = Omit<DiskFile, "version" | "logins" | "secrets" | "items" | "approvals"> & {
+  version: 2; logins: StoredLogin[]; secrets?: StoredSecret[]; items?: VaultItemRecord[];
+  approvals?: Array<{ itemId: string; caller: string; updatedAt: number; at: number }>;
+};
 /** One saved secret with its value. Server-only: no route returns this. `person`: a Team Cloud member's own, typed
  * into a card in their private chat; absent: the team's (every secret off a Team Cloud). */
 export type StoredSecret = z.infer<typeof diskSecretSchema> & { person?: string };
@@ -139,6 +181,10 @@ export interface NewLogin extends LoginPlace {
   totp?: TotpKey | null;
   source: "card" | "settings";
   bots: LoginBots;
+  name?: string;
+  tags?: string[];
+  note?: string;
+  access?: VaultAccess;
 }
 
 export interface LoginPatch {
@@ -149,9 +195,13 @@ export interface LoginPatch {
   totp?: TotpKey | null;
   bots?: LoginBots;
   exactHost?: boolean;
+  name?: string;
+  tags?: string[];
+  note?: string;
+  access?: VaultAccess;
 }
 
-const EMPTY: StoreFile = { version: 1, logins: [] };
+const EMPTY: StoreFile = { version: 2, logins: [], items: [] };
 
 /** A record written before logins had a site: its one host becomes its sign-in host, and its site the host's. */
 function fromDisk({ host, site, hosts, exactHost, ...rest }: DiskLogin): StoredLogin {
@@ -165,13 +215,25 @@ function toDisk(login: StoredLogin): DiskLogin {
 export function summarizeLogin(login: StoredLogin): LoginSummary {
   return {
     id: login.id, site: login.site, hosts: [...login.hosts], exactHost: login.exactHost, username: login.username, hasTotp: Boolean(login.totp),
-    source: login.source, bots: login.bots, createdAt: login.createdAt,
+        source: login.source,
+    bots: login.bots,
+    ...(login.name === undefined ? {} : { name: login.name }),
+    ...(login.tags === undefined ? {} : { tags: login.tags }),
+    ...(login.note === undefined ? {} : { note: login.note }),
+    ...(login.access === undefined ? {} : { access: login.access }),
+    createdAt: login.createdAt,
+    ...(login.name !== undefined || login.tags !== undefined || login.note !== undefined || login.access !== undefined ? { updatedAt: login.updatedAt } : {}),
     ...(login.lastUsedAt === undefined ? {} : { lastUsedAt: login.lastUsedAt }),
   };
 }
 
 export function summarizeSecret({ value: _value, person: _person, ...secret }: StoredSecret): VaultSecret {
   return secret;
+}
+
+/** A list row for a new Vault item: no field or extra value. */
+export function summarizeItem({ fields: _fields, extra, person: _person, ...item }: VaultItemRecord): VaultItemSummary {
+  return { ...item, extraFields: extra.map((field) => field.label) };
 }
 
 function sameBots(a: LoginBots, b: LoginBots): boolean {
@@ -192,6 +254,7 @@ export class VaultStore {
   private readonly now: () => number;
   private readonly secretChanged: (id: string) => void;
   private cache: StoreFile | null = null;
+  private lockState = false;
   private unreadableWarned = false;
   /** The file that exists but could not be opened, so a save refuses rather than writing over it. */
   private unreadable: string | null = null;
@@ -219,7 +282,13 @@ export class VaultStore {
     return key;
   }
 
+  /** Lock clears the decrypted copy from memory; unlock lets the next read open the file again. */
+  lock(): void { this.lockState = true; this.cache = null; }
+  unlock(): void { this.lockState = false; this.cache = null; }
+  get locked(): boolean { return this.lockState; }
+
   private read(): StoreFile {
+    if (this.lockState) throw new VaultLockedError();
     if (this.cache) return this.cache;
     this.unreadable = null;
     let data: StoreFile = EMPTY;
@@ -228,7 +297,7 @@ export class VaultStore {
       try {
         if (!key) throw new Error("missing key");
         const disk = fileSchema.parse(JSON.parse(decryptBrowserState(readFileSync(this.file), key)));
-        data = { ...disk, logins: disk.logins.map(fromDisk) };
+        data = { ...disk, version: 2, logins: disk.logins.map(fromDisk), items: disk.items ?? [], approvals: disk.approvals ?? [] };
       } catch {
         // Never log an unreadable file's contents.
         this.unreadable = LOGINS_FILE;
@@ -261,6 +330,7 @@ export class VaultStore {
   }
 
   private write(data: StoreFile): void {
+    if (this.lockState) throw new VaultLockedError();
     // Security: read() answers EMPTY for a file it could not open, so saving over it would replace every login,
     // secret and 2FA key with whatever this one save holds. Refusing keeps the file for a person to repair.
     if (this.unreadable) {
@@ -268,13 +338,13 @@ export class VaultStore {
     }
     const members = (data.secrets ?? []).filter((secret) => secret.person);
     const team = data.secrets?.filter((secret) => !secret.person);
-    const parsed = fileSchema.parse({ ...data, logins: data.logins.map(toDisk), ...(team ? { secrets: team } : {}) });
+    const parsed = fileSchema.parse({ ...data, version: 2, logins: data.logins.map(toDisk), ...(team ? { secrets: team } : {}) });
     const ownParsed = memberSecretsSchema.parse({ version: 1, secrets: members });
     const key = this.key(true)!;
     mkdirSync(join(this.file, ".."), { recursive: true });
     writeFileAtomic(this.file, encryptBrowserState(JSON.stringify(parsed), key), { mode: 0o600 });
     if (members.length || existsSync(this.memberFile)) writeFileAtomic(this.memberFile, encryptBrowserState(JSON.stringify(ownParsed), key), { mode: 0o600 });
-    this.cache = { ...parsed, logins: parsed.logins.map(fromDisk), ...(ownParsed.secrets.length ? { secrets: [...parsed.secrets ?? [], ...ownParsed.secrets] } : {}) };
+    this.cache = { ...parsed, version: 2, logins: parsed.logins.map(fromDisk), ...(ownParsed.secrets.length ? { secrets: [...parsed.secrets ?? [], ...ownParsed.secrets] } : {}) };
     this.version++;
   }
 
@@ -305,7 +375,9 @@ export class VaultStore {
       const bots: LoginBots = same.bots === "all" || input.bots === "all" ? "all" : [...new Set([...same.bots, ...input.bots])];
       const updated: StoredLogin = { ...same, username: input.username, password: input.password, bots, updatedAt: at,
         hosts: [...new Set([...same.hosts, ...input.hosts])].slice(0, LOGIN_HOSTS_MAX), exactHost: same.exactHost || input.exactHost,
-        ...(input.totp ? { totp: input.totp } : {}) };
+        ...(input.totp ? { totp: input.totp } : {}),
+        ...(input.name === undefined ? {} : { name: input.name }), ...(input.tags === undefined ? {} : { tags: input.tags }),
+        ...(input.note === undefined ? {} : { note: input.note }), ...(input.access === undefined ? {} : { access: input.access }) };
       this.write({ ...data, logins: data.logins.map((login) => login.id === same.id ? updated : login) });
       return summarizeLogin(updated);
     }
@@ -314,6 +386,8 @@ export class VaultStore {
       username: input.username, password: input.password,
       ...(input.totp ? { totp: input.totp } : {}),
       source: input.source, bots: input.bots, createdAt: at, updatedAt: at,
+      ...(input.name === undefined ? {} : { name: input.name }), ...(input.tags === undefined ? {} : { tags: input.tags }),
+      ...(input.note === undefined ? {} : { note: input.note }), ...(input.access === undefined ? {} : { access: input.access }),
     };
     this.write({ ...data, logins: [...data.logins, login] });
     return summarizeLogin(login);
@@ -332,6 +406,10 @@ export class VaultStore {
       ...(patch.password === undefined ? {} : { password: patch.password }),
       ...(patch.bots === undefined ? {} : { bots: patch.bots }),
       ...(patch.exactHost === undefined ? {} : { exactHost: patch.exactHost }),
+      ...(patch.name === undefined ? {} : { name: patch.name }),
+      ...(patch.tags === undefined ? {} : { tags: patch.tags }),
+      ...(patch.note === undefined ? {} : { note: patch.note }),
+      ...(patch.access === undefined ? {} : { access: patch.access }),
       updatedAt: this.now(),
     };
     if (patch.totp === null) delete next.totp;
@@ -587,6 +665,84 @@ export class VaultStore {
     this.write(Object.keys(next).length ? { ...rest, github: next } : rest);
   }
 
+  /** New Vault items, without any field values. */
+  listItems(reader: VaultReader): VaultItemSummary[] {
+    return (this.read().items ?? []).filter((item) => secretReadable(item, reader)).map(summarizeItem)
+      .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
+  }
+
+  /** One new Vault item with its values. Server-only: only the native reveal route and the fill tools call this. */
+  item(id: string): VaultItemRecord | null {
+    return this.read().items?.find((item) => item.id === id) ?? null;
+  }
+
+  itemsFor(reader: VaultReader): VaultItemRecord[] {
+    return (this.read().items ?? []).filter((item) => secretReadable(item, reader));
+  }
+
+  saveItem(input: Omit<VaultItemRecord, "id" | "createdAt" | "updatedAt"> & { id?: string; createdAt?: number; updatedAt?: number }): VaultItemRecord {
+    const data = this.read();
+    const items = data.items ?? [];
+    if (items.length >= VAULT_ITEMS_MAX) throw new RangeError(`The Vault can hold at most ${VAULT_ITEMS_MAX} items.`);
+    const at = this.now();
+    const item: VaultItemRecord = {
+      id: input.id ?? randomUUID(), type: input.type, name: input.name, tags: input.tags, note: input.note,
+      access: input.access, fields: input.fields, extra: input.extra, source: input.source,
+      createdAt: input.createdAt ?? at, updatedAt: input.updatedAt ?? at,
+      ...(input.lastUsedAt === undefined ? {} : { lastUsedAt: input.lastUsedAt }), ...(input.person ? { person: input.person } : {}),
+    };
+    this.write({ ...data, items: [...items, item] });
+    return item;
+  }
+
+  updateItem(id: string, patch: Partial<Pick<VaultItemRecord, "name" | "tags" | "note" | "access" | "fields" | "extra">>): VaultItemRecord | null {
+    const data = this.read();
+    const current = data.items?.find((item) => item.id === id);
+    if (!current) return null;
+    const next: VaultItemRecord = { ...current, ...patch, updatedAt: this.now() };
+    this.write({ ...data, items: data.items!.map((item) => item.id === id ? next : item) });
+    return next;
+  }
+
+  removeItem(id: string): boolean {
+    const data = this.read();
+    if (!data.items?.some((item) => item.id === id)) return false;
+    this.write({ ...data, items: data.items.filter((item) => item.id !== id), approvals: (data.approvals ?? []).filter((one) => one.itemId !== id) });
+    return true;
+  }
+
+  touchItem(id: string): void {
+    const data = this.read();
+    if (this.unreadable) return;
+    if (data.items?.some((item) => item.id === id)) {
+      this.write({ ...data, items: data.items.map((item) => item.id === id ? { ...item, lastUsedAt: this.now() } : item) });
+    }
+  }
+
+  /** Whether this caller was already approved to use this card/crypto item at its current revision. */
+  hasApproval(itemId: string, caller: string, updatedAt: number): boolean {
+    return (this.read().approvals ?? []).some((one) => one.itemId === itemId && one.caller === caller && one.updatedAt === updatedAt);
+  }
+
+  recordApproval(itemId: string, caller: string, updatedAt: number): void {
+    const data = this.read();
+    const approvals = (data.approvals ?? []).filter((one) => !(one.itemId === itemId && one.caller === caller));
+    approvals.push({ itemId, caller, updatedAt, at: this.now() });
+    this.write({ ...data, approvals });
+  }
+
+  clearApprovalsFor(itemId: string): void {
+    const data = this.read();
+    if (!data.approvals?.some((one) => one.itemId === itemId)) return;
+    this.write({ ...data, approvals: data.approvals.filter((one) => one.itemId !== itemId) });
+  }
+
+  /** Whether a Worker or agent caller may use one item, by its access list or its old bots list. */
+  canUseItem(item: { access: VaultAccess; bots?: LoginBots; person?: string }, principal: VaultPrincipal, reader: VaultReader = TEAM_READER): boolean {
+    if (item.person && item.person !== reader.person) return false;
+    return accessAllows(item.access, principal);
+  }
+
   /** The values that may appear in `botId`'s text: its scoped logins and secrets, plus the account-wide provider
    * credentials. Without a bot id, every saved value. */
   secretValuesFor(botId?: string): string[] {
@@ -598,6 +754,8 @@ export class VaultStore {
       ...(data.bitwarden ? [data.bitwarden.clientSecret, data.bitwarden.password] : []),
       ...(data.bitwardenSecrets ? [data.bitwardenSecrets.accessToken] : []),
       ...(data.secrets ?? []).filter((secret) => visibleTo(secret.bots, botId)).map((secret) => secret.value),
+      ...(data.items ?? []).filter((item) => !botId || accessAllows(item.access, { kind: "worker", id: baseBotId(botId) }))
+        .flatMap((item) => [...Object.values(item.fields), ...item.extra.map((field) => field.value)]),
     ];
   }
 

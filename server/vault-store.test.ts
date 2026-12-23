@@ -93,7 +93,7 @@ describe("the saved logins store", () => {
     warn.mockRestore();
   });
 
-  it("gives a login saved for one host its site, so it fills on www and other subdomains, and keeps the file readable by the previous release", () => {
+  it("gives a login saved for one host its site, so it fills on www and other subdomains, and first save writes version 2 keeping every row", () => {
     writeFileSync(join(dir, LOGINS_KEY_FILE), `${KEY}\n`, { mode: 0o600 });
     writeFileSync(join(dir, LOGINS_FILE), encryptBrowserState(JSON.stringify({ version: 1, logins: [
       { id: "old-1", host: "example.com", username: "alice", password: PASSWORD, source: "card", bots: ["pepper"], createdAt: 5, updatedAt: 5 },
@@ -114,7 +114,9 @@ describe("the saved logins store", () => {
     store.markUsed("old-1");
     const written = JSON.parse(decryptBrowserState(readFileSync(join(dir, LOGINS_FILE)), KEY));
     expect(written.logins[0]).toMatchObject({ id: "old-1", host: "example.com", site: "example.com", hosts: ["example.com"], exactHost: false, lastUsedAt: 9 });
-    expect(previousRelease.parse(written).logins.map((login) => login.host)).toEqual(["example.com", "alice.github.io", "login.example.org"]);
+    expect(written.version).toBe(2);
+    expect(written.logins.map((login: { host: string }) => login.host)).toEqual(["example.com", "alice.github.io", "login.example.org"]);
+    expect(previousRelease.safeParse(written).success).toBe(false);
     expect(new VaultStore({ dataDir: dir }).onePasswordToken()).toBe("ops_fake-token");
   });
 
@@ -234,7 +236,7 @@ describe("the Vault's saved secrets", () => {
     expect(new VaultStore({ dataDir: dir }).secret(saved.id)?.value).toBe(value);
   });
 
-  it("live in the same sealed file beside the logins, still version 1, which the previous release reads without losing a login", () => {
+  it("live in the same sealed file beside the logins, version 2, keeping every login row", () => {
     const store = new VaultStore({ dataDir: dir, now: () => 5 });
     store.create({ ...at("example.com"), username: "alice", password: PASSWORD, source: "settings", bots: "all" });
     const saved = store.saveSecret({ name: "Stripe secret key", value: STRIPE, source: "card", bots: ["pepper"], refOnly: true });
@@ -246,8 +248,10 @@ describe("the Vault's saved secrets", () => {
     expect(JSON.stringify(reopened.listSecrets(TEAM_READER))).not.toContain(STRIPE);
     const key = readFileSync(join(dir, LOGINS_KEY_FILE), "utf8").trim();
     const written = JSON.parse(decryptBrowserState(readFileSync(join(dir, LOGINS_FILE)), key));
-    expect(written.version).toBe(1);
-    expect(previousRelease.parse(written).logins.map((login) => login.username)).toEqual(["alice"]);
+    expect(written.version).toBe(2);
+    expect(written.logins.map((login: { username: string }) => login.username)).toEqual(["alice"]);
+    expect(written.secrets.map((secret: { name: string }) => secret.name)).toEqual(["Stripe secret key"]);
+    expect(previousRelease.safeParse(written).success).toBe(false);
   });
 
   it("are always masked, not only while a card's copy lives", () => {
@@ -404,12 +408,13 @@ describe("what saved secrets go with", () => {
     expect(new VaultStore({ dataDir: dir }).mcpServerKeys("stripe")).toEqual([]);
   });
 
-  it("a file holding MCP keys still opens on the previous release, which skips what it does not know", () => {
+  it("writes version 2, which older builds refuse to open", () => {
     const store = new VaultStore({ dataDir: dir });
     store.create({ ...at("example.com"), username: "alice", password: PASSWORD, source: "settings", bots: "all" });
     store.grantMcpKeys("stripe", ["33333333-3333-4333-8333-333333333333"]);
     const plain = JSON.parse(decryptBrowserState(readFileSync(join(dir, LOGINS_FILE)), readFileSync(join(dir, LOGINS_KEY_FILE), "utf8").trim()));
-    expect(previousRelease.safeParse(plain).success).toBe(true);
+    expect(plain.version).toBe(2);
+    expect(previousRelease.safeParse(plain).success).toBe(false);
   });
 });
 

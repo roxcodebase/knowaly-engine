@@ -209,6 +209,12 @@ export async function callTool(called: string, input: Json, context: ToolCallCon
     if (!ok) return { text: String(body.error ?? "Could not attach that file."), isError: true };
     return { text: `Attached ${String(body.name ?? "the file")} (${Number(body.bytes ?? 0)} bytes). It now appears in the chat with a preview.` };
   }
+  const VAULT_PATHS: Record<string, string> = { vault_list: "/api/internal/vault-list", vault_use: "/api/internal/vault-use", vault_fill_card: "/api/internal/vault-fill-card", vault_fill_login: "/api/internal/vault-fill-login" };
+  if (Object.hasOwn(VAULT_PATHS, name)) {
+    const { ok, body } = await apiResponse(VAULT_PATHS[name]!, { method: "POST", body: JSON.stringify({ fromBotId: BOT_ID, fromThreadId: THREAD_ID, ...args }) });
+    if (!ok) return { text: String(body.error ?? "The Vault could not do that."), isError: true };
+    return { text: String(body.text ?? "The Vault did not answer."), ...(body.ok === false ? { isError: true } : {}) };
+  }
   if (CARD_TOOL_NAMES.has(name)) return callCardTool(name, args, context);
   if (RESEARCH_TOOL_NAMES.has(name)) return callResearchTool(name, args, context);
   if (HELPER_TOOL_NAMES.has(name)) return callHelperTool(name, args, context);

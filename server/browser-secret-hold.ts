@@ -8,11 +8,14 @@ export interface SecretHold {
   tab?: string;
   /** An embedded document can survive a change in the tab's displayed URL. */
   wholeTab?: boolean;
+  /** Card, contact and single-field fills: no page read (snapshot, read, screenshot, eval) while held. */
+  opaque?: boolean;
 }
 
-type Hold = { url: string; until: number; clears: boolean; tab: string | null; wholeTab?: boolean; timer?: NodeJS.Timeout };
+type Hold = { url: string; until: number; clears: boolean; tab: string | null; wholeTab?: boolean; opaque: boolean; timer?: NodeJS.Timeout };
 
 export const SECRET_ON_PAGE = "A saved password was just filled on this page, so agent_browser_eval is refused here for now. Submit the form or open another page first; to read this page, use agent_browser_snapshot or agent_browser_get_text.";
+export const SECRET_READ_BLOCKED = "A filled card or contact detail is on this page, so reading the page (snapshot, read, screenshot or eval) is refused. Submit the form or open another page first, or wait for the fields to clear.";
 const CLEAR_RETRY_MS = 1_000;
 /** About half a minute of retries for an embedded clear; then the hold goes by the tab's address, as a page's own does. */
 const CLEAR_RETRIES = 30;
@@ -29,7 +32,7 @@ export class SecretHolds {
 
   hold(session: string, held: SecretHold): void {
     this.drop(session);
-    const hold: Hold = { url: held.url, until: Date.now() + held.ms, clears: Boolean(held.clear), tab: held.tab ?? null, wholeTab: held.wholeTab };
+    const hold: Hold = { url: held.url, until: Date.now() + held.ms, clears: Boolean(held.clear), tab: held.tab ?? null, wholeTab: held.wholeTab, opaque: held.opaque === true };
     this.holds.set(session, hold);
     if (held.clear) this.scheduleClear(session, hold, held.clear, held.ms);
   }
@@ -55,6 +58,19 @@ export class SecretHolds {
   async refuses(session: string, pageUrl: () => Promise<string>, tab?: string): Promise<boolean> {
     const hold = this.holds.get(session);
     if (!hold) return false;
+    if (!hold.clears && Date.now() >= hold.until) { this.holds.delete(session); return false; }
+    if (hold.tab !== null && tab !== undefined && tab !== hold.tab) return false;
+    if (hold.wholeTab) return true;
+    const url = await pageUrl();
+    if (!url || url.split("#", 1)[0] === hold.url.split("#", 1)[0]) return true;
+    if (!hold.clears) this.holds.delete(session);
+    return false;
+  }
+
+  /** While an opaque (card, contact or single-field) fill is held, no page read is allowed on that page. */
+  async refusesRead(session: string, pageUrl: () => Promise<string>, tab?: string): Promise<boolean> {
+    const hold = this.holds.get(session);
+    if (!hold || !hold.opaque) return false;
     if (!hold.clears && Date.now() >= hold.until) { this.holds.delete(session); return false; }
     if (hold.tab !== null && tab !== undefined && tab !== hold.tab) return false;
     if (hold.wholeTab) return true;

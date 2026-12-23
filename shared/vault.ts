@@ -6,6 +6,95 @@
  */
 import { CUSTOM_SECRET_LABEL_MAX } from "./credential-request.ts";
 import type { LoginBots, OnePasswordItemRef } from "./logins.ts";
+import type { VaultAccess } from "./vault-access.ts";
+
+export type { VaultAccess, VaultGrant, VaultPrincipal } from "./vault-access.ts";
+
+/** The new Vault item types. Login items reuse the saved-login records. */
+export const VAULT_ITEM_TYPES = ["card", "contact", "api_key", "crypto"] as const;
+export type VaultItemType = (typeof VAULT_ITEM_TYPES)[number];
+export type VaultItemKind = VaultItemType | "login";
+
+/** Fields a person must unlock the device to see. */
+export const VAULT_SENSITIVE_FIELDS: Readonly<Record<VaultItemKind, readonly string[]>> = {
+  login: ["password", "totp"],
+  card: ["name", "number", "expiry", "cvc", "address"],
+  contact: ["name", "phone", "email", "address"],
+  api_key: ["key"],
+  crypto: ["secret"],
+};
+
+/** Label shown in the app for each type. */
+export const VAULT_TYPE_LABELS: Readonly<Record<VaultItemKind, string>> = {
+  login: "Login",
+  card: "Card",
+  contact: "Contact",
+  api_key: "API key",
+  crypto: "Crypto",
+};
+
+/** What a list row may carry: no field values. */
+export interface VaultItemSummary {
+  id: string;
+  type: VaultItemKind;
+  name: string;
+  tags: string[];
+  note: string;
+  access: VaultAccess;
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt?: number;
+  source?: "card" | "settings" | "import";
+  /** Login list hint: its site and username are already shown by the login list. */
+  site?: string;
+  username?: string;
+  hasTotp?: boolean;
+  hasPassword?: boolean;
+  /** Extra fields of an API key, by label. Values are never listed. */
+  extraFields?: string[];
+}
+
+/** The validated fields one item stores, per type. Every value is a string. */
+export interface VaultItemRecord {
+  id: string;
+  type: VaultItemType;
+  name: string;
+  tags: string[];
+  note: string;
+  access: VaultAccess;
+  fields: Record<string, string>;
+  extra: Array<{ label: string; value: string }>;
+  source: "settings" | "import";
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt?: number;
+  person?: string;
+}
+
+export const VAULT_ITEM_NAME_MAX = 120;
+export const VAULT_ITEM_TAGS_MAX = 20;
+export const VAULT_ITEM_TAG_MAX = 40;
+export const VAULT_ITEM_NOTE_MAX = 2_000;
+export const VAULT_ITEM_FIELD_MAX_BYTES = 4_096;
+export const VAULT_ITEMS_MAX = 2_000;
+export const VAULT_CSV_MAX_BYTES = 10 * 1024 * 1024;
+export const VAULT_CSV_MAX_ROWS = 5_000;
+
+/** The field keys each type accepts. */
+export const VAULT_TYPE_FIELDS: Readonly<Record<VaultItemType, readonly string[]>> = {
+  card: ["name", "number", "expiry", "cvc", "address"],
+  contact: ["name", "phone", "email", "address", "company"],
+  api_key: ["service", "key"],
+  crypto: ["address", "secret", "secretKind", "network"],
+};
+
+/** Fields that are secret for every type. Other fields (service, network, tags, note) are metadata. */
+export const VAULT_SENSITIVE_KEYS: ReadonlySet<string> = new Set([
+  "password", "totp", "name", "number", "expiry", "cvc", "address", "phone", "email", "key", "secret",
+]);
+
+export const VAULT_LOCKED_MESSAGE = "The Vault is locked on this computer. Ask the person to unlock it in the Vault page.";
+export const VAULT_ACCESS_REFUSAL = "You are not on the who-can-use list for this Vault item.";
 
 /** One saved secret as Settings shows it. There is no value field, and no
  * route ever returns one: a saved value is only ever replaced. */

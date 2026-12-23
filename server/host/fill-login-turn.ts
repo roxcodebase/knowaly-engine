@@ -5,6 +5,8 @@ import { productName } from "../brand.ts";
 import { BROWSER_CONTROL_REFUSAL } from "../browser-runtime.ts";
 import type { StepContext } from "../browser-steps.ts";
 import { CODE_FROM_INBOX, fillLogin, type FillLoginDeps, type FillLoginOutcome, type LoginBrowserInput } from "../login-fill.ts";
+import { VAULT_LOCKED_MESSAGE } from "../../shared/vault.ts";
+import { VaultLockedError } from "../vault-store.ts";
 import { redactSecretsInText } from "../redact.ts";
 import type { BotRecord } from "../store.ts";
 import { surfaceLabel } from "../surface.ts";
@@ -73,7 +75,7 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
     return { ok: outcome.ok, text: `${outcome.text} ${offer.line ?? CODE_FROM_INBOX}` };
   }
 
-  async function fillLoginForTurn(bot: BotRecord, capability: Turn, rawUsername: unknown, rawSubmit: unknown, rawEmail?: unknown): Promise<Answer> {
+  async function fillLoginForTurn(bot: BotRecord, capability: Turn, rawUsername: unknown, rawSubmit: unknown, rawEmail?: unknown, rawName?: unknown): Promise<Answer> {
     const threadId = capability.threadId;
     const place = deps.place(bot, threadId);
     const email = typeof rawEmail === "string" && rawEmail.trim() ? rawEmail.trim().slice(0, 320) : undefined;
@@ -89,8 +91,10 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
       return { ok: false, text: "Another conversation is using this browser. Wait until it finishes, then call fill_login again." };
     }
     const username = typeof rawUsername === "string" ? rawUsername.slice(0, 512) : undefined;
+    const name = typeof rawName === "string" && rawName.trim() ? rawName.trim().slice(0, 120) : undefined;
     try {
       const outcome = await deps.withSecretInput(session, spec, () => fillLogin({
+        ...(name ? { name } : {}),
         username,
         ...(email ? { email } : {}),
         submit: rawSubmit !== false,
@@ -108,6 +112,7 @@ export function createFillLoginTurn(deps: FillLoginTurnDeps) {
       if (outcome.wantsMailbox && deps.mailCodes) return await connectMailbox(current, capability, outcome);
       return { ok: outcome.ok, text: outcome.text };
     } catch (error) {
+      if (error instanceof VaultLockedError) return { ok: false, text: VAULT_LOCKED_MESSAGE };
       if (error instanceof Error && error.message === BROWSER_CONTROL_REFUSAL) {
         return { ok: false, text: "The person is using this browser right now. Wait for them to hand it back, then call fill_login again." };
       }
