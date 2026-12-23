@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 3;
+export const CRM_SCHEMA_VERSION = 4;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -30,6 +30,12 @@ export const CRM_MAX_DEAL_PRODUCTS = 50;
 export const CRM_MAX_ACTIVITY_PARTICIPANTS = 50;
 export const CRM_MAX_ACTIVITY_RELATIONS = 20;
 export const CRM_MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const CRM_MAX_QUOTE_ITEMS = 100;
+export const CRM_MAX_PRODUCT_STOCK_ROWS = 100;
+export const CRM_MAX_WAREHOUSE_LOCATIONS = 100;
+export const CRM_QUOTE_STATUSES = ["draft", "sent", "accepted", "rejected", "expired"] as const;
+export type CrmQuoteStatus = (typeof CRM_QUOTE_STATUSES)[number];
+export type CrmQuoteDiscountType = "amount" | "percent";
 export const CRM_ACTIVITY_KINDS = ["call", "meeting", "lunch", "note", "file"] as const;
 export type CrmActivityKind = (typeof CRM_ACTIVITY_KINDS)[number];
 export const CRM_LINK_TARGETS = ["contact", "company", "deal", "product", "warehouse"] as const;
@@ -373,6 +379,129 @@ export type CrmFile = {
   createdAt: number;
 };
 
+export type CrmProductStock = {
+  warehouseId: string;
+  warehouseName: string;
+  locationId: string;
+  locationName: string;
+  quantity: number;
+};
+
+export type CrmProduct = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  sku: string;
+  description: string;
+  price: number;
+  currency: string;
+  quantity: number;
+  active: boolean;
+  ownerId: string | null;
+  tags: string[];
+  stock: CrmProductStock[];
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  deletedAt: number | null;
+};
+
+export type CrmLocation = {
+  id: string;
+  workspaceId: string;
+  warehouseId: string;
+  name: string;
+  description: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+};
+
+export type CrmWarehouseStock = {
+  productId: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  locationId: string;
+  locationName: string;
+};
+
+export type CrmWarehouse = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  postcode: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone: string;
+  active: boolean;
+  locations: CrmLocation[];
+  stock: CrmWarehouseStock[];
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  deletedAt: number | null;
+};
+
+export type CrmQuoteItemComputed = {
+  productId: string | null;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  discountType: CrmQuoteDiscountType;
+  /** Minor units for an amount discount; percent (0-100) for a percent discount. */
+  discountValue: number;
+  discountAmount: number;
+  taxRate: number;
+  taxAmount: number;
+  lineTotal: number;
+};
+
+export type CrmQuoteItem = CrmQuoteItemComputed & {
+  id: string;
+};
+
+export type CrmQuote = {
+  id: string;
+  workspaceId: string;
+  number: string;
+  subject: string;
+  status: CrmQuoteStatus;
+  currency: string;
+  dealId: string | null;
+  contactId: string | null;
+  companyId: string | null;
+  leadTitle: string;
+  contactName: string;
+  ownerId: string | null;
+  billingAddress: string;
+  shippingAddress: string;
+  description: string;
+  notes: string;
+  validUntil: string | null;
+  items: CrmQuoteItem[];
+  subtotal: number;
+  discount: number;
+  tax: number;
+  adjustment: number;
+  grandTotal: number;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  revision: number;
+  deletedAt: number | null;
+};
+
 export type CrmActivity = {
   id: string;
   workspaceId: string;
@@ -695,6 +824,12 @@ export function parseMoneyInput(value: unknown): number | null {
 export function formatMinorInput(minor: number | null): string {
   if (minor === null) return "";
   return `${Math.floor(minor / 100)}.${String(minor % 100).padStart(2, "0")}`;
+}
+
+export function formatSignedMinorInput(minor: number): string {
+  const sign = minor < 0 ? "-" : "";
+  const abs = Math.abs(minor);
+  return `${sign}${Math.floor(abs / 100)}.${String(abs % 100).padStart(2, "0")}`;
 }
 
 export function formatMinor(minor: number | null, currency: string): string {
@@ -1133,6 +1268,414 @@ export function validateDealInput(
   };
 }
 
+function parsePercentValue(value: unknown): number | null {
+  if (value === undefined || value === null || value === "") return 0;
+  if (typeof value === "string") {
+    const text = value.trim().replace(/%$/, "").trim();
+    if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(text)) return null;
+    const n = Number(text);
+    return Number.isFinite(n) && n >= 0 && n <= 100
+      ? Math.round(n * 100) / 100
+      : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value >= 0 && value <= 100 ? Math.round(value * 100) / 100 : null;
+  }
+  return null;
+}
+
+function parseQuantityValue(value: unknown, allowZero: boolean): number | null {
+  let n: number;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string") {
+    const text = value.trim();
+    if (!/^\d{1,7}(?:\.\d{1,4})?$/.test(text)) return null;
+    n = Number(text);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(n) || n > 1_000_000 || (allowZero ? n < 0 : n <= 0)) return null;
+  return Math.round(n * 10000) / 10000;
+}
+
+/** Parses a signed money input into integer cents; negative values are allowed. */
+export function parseSignedMoneyInput(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return 0;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    const cents = Math.round(value * 100);
+    return Number.isSafeInteger(cents) ? cents : null;
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim().replace(/[,\s_]/g, "");
+  if (!/^-?\d{1,10}(?:\.\d{1,2})?$/.test(text)) return null;
+  const negative = text.startsWith("-");
+  const positive = parseMoneyInput(negative ? text.slice(1) : text);
+  if (positive === null) return null;
+  return negative ? -positive : positive;
+}
+
+export type CrmProductStockInput = {
+  warehouseId: string;
+  locationId: string;
+  quantity: number;
+};
+
+export function normalizeProductStock(
+  value: unknown,
+): { stock: CrmProductStockInput[]; error?: string } {
+  if (value === undefined) return { stock: [] };
+  if (!Array.isArray(value)) return { stock: [], error: "Send stock rows as a list." };
+  const combined = new Map<string, CrmProductStockInput>();
+  for (const raw of value) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { stock: [], error: "Each stock row must be an object." };
+    }
+    const item = raw as Record<string, unknown>;
+    if (!isCrmId(item.warehouseId)) return { stock: [], error: "Choose a warehouse for each stock row." };
+    let locationId = "";
+    if (item.locationId !== undefined && item.locationId !== null && item.locationId !== "") {
+      if (!isCrmId(item.locationId)) return { stock: [], error: "Choose a valid location for each stock row." };
+      locationId = item.locationId;
+    }
+    const quantity = parseQuantityValue(item.quantity, true);
+    if (quantity === null) return { stock: [], error: "Stock quantity must be between 0 and 1,000,000." };
+    const key = `${item.warehouseId}:${locationId}`;
+    const current = combined.get(key);
+    if (current) current.quantity = Math.round((current.quantity + quantity) * 10000) / 10000;
+    else combined.set(key, { warehouseId: item.warehouseId, locationId, quantity });
+    if (combined.size > CRM_MAX_PRODUCT_STOCK_ROWS) {
+      return { stock: [], error: `Use at most ${CRM_MAX_PRODUCT_STOCK_ROWS} stock rows.` };
+    }
+  }
+  return { stock: [...combined.values()] };
+}
+
+export type ProductInput = {
+  name: string;
+  sku: string;
+  description: string;
+  price: number;
+  currency: string;
+  active: boolean;
+  ownerId: string | null;
+  tags: string[];
+  stock: CrmProductStockInput[];
+};
+
+export function validateProductInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: ProductInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add a product name.";
+  if (name.length > CRM_MAX_NAME_CHARS) errors.name = `Name must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+  const sku = typeof raw.sku === "string" ? raw.sku.trim().slice(0, 60) : "";
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS) errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  let price: number | null;
+  if (raw.price === undefined || raw.price === null || raw.price === "") price = 0;
+  else price = parseMoneyInput(raw.price);
+  if (price === null) errors.price = "Enter a valid price.";
+  const currency = normalizeCurrency(raw.currency);
+  if (!currency) errors.currency = "Use a three-letter currency code, for example ZAR.";
+  const active = !(raw.active === false || raw.active === "false" || raw.active === 0 || raw.active === "0");
+  let ownerId: string | null = null;
+  if (raw.ownerId !== undefined && raw.ownerId !== null && raw.ownerId !== "") {
+    if (!isCrmId(raw.ownerId)) errors.ownerId = "Choose a valid owner.";
+    else ownerId = raw.ownerId;
+  }
+  const tags = normalizeTags(raw.tags);
+  if (tags.error) errors.tags = tags.error;
+  const stockCheck = normalizeProductStock(raw.stock);
+  if (stockCheck.error) errors.stock = stockCheck.error;
+  if (Object.keys(errors).length || price === null || !currency) return { ok: false, errors };
+  return {
+    ok: true,
+    value: { name, sku, description, price, currency, active, ownerId, tags: tags.tags, stock: stockCheck.stock },
+  };
+}
+
+export type WarehouseLocationInput = {
+  id: string | null;
+  name: string;
+  description: string;
+};
+
+export type WarehouseInput = {
+  name: string;
+  description: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  postcode: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone: string;
+  active: boolean;
+  locations: WarehouseLocationInput[];
+};
+
+export function validateWarehouseInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: WarehouseInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const name = typeof raw.name === "string" ? raw.name.replace(/\s+/g, " ").trim() : "";
+  if (!name) errors.name = "Add a warehouse name.";
+  if (name.length > CRM_MAX_NAME_CHARS) errors.name = `Name must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS) errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  const address = typeof raw.address === "string" ? raw.address.trim() : "";
+  if (address.length > CRM_MAX_TEXT_CHARS) errors.address = `Address must be at most ${CRM_MAX_TEXT_CHARS} characters.`;
+  const addressFields: Record<string, string> = {};
+  for (const key of ["city", "state", "country", "postcode"] as const) {
+    const text = typeof raw[key] === "string" ? raw[key].trim() : "";
+    if (text.length > 80) errors[key] = "Use at most 80 characters.";
+    addressFields[key] = text;
+  }
+  const contactName = typeof raw.contactName === "string" ? raw.contactName.trim().slice(0, CRM_MAX_NAME_CHARS) : "";
+  const contactEmail = normalizeEmail(raw.contactEmail);
+  if (contactEmail && !isValidEmail(contactEmail)) errors.contactEmail = "Enter a valid email address.";
+  const contactPhone = typeof raw.contactPhone === "string" ? raw.contactPhone.trim() : "";
+  if (contactPhone.length > CRM_MAX_PHONE_CHARS) errors.contactPhone = `Phone must be at most ${CRM_MAX_PHONE_CHARS} characters.`;
+  const active = !(raw.active === false || raw.active === "false" || raw.active === 0 || raw.active === "0");
+  const locations: WarehouseLocationInput[] = [];
+  const seenLocations = new Set<string>();
+  if (raw.locations !== undefined && !Array.isArray(raw.locations)) {
+    errors.locations = "Send locations as a list.";
+  } else if (Array.isArray(raw.locations)) {
+    if (raw.locations.length > CRM_MAX_WAREHOUSE_LOCATIONS) {
+      errors.locations = `Use at most ${CRM_MAX_WAREHOUSE_LOCATIONS} locations.`;
+    }
+    const seenIds = new Set<string>();
+    for (const entry of raw.locations) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        errors.locations = "Each location must be an object.";
+        break;
+      }
+      const item = entry as Record<string, unknown>;
+      let id: string | null = null;
+      if (item.id !== undefined && item.id !== null && item.id !== "") {
+        if (!isCrmId(item.id)) { errors.locations = "Choose a valid location."; break; }
+        id = item.id;
+        if (seenIds.has(id)) { errors.locations = "Each location can only appear once."; break; }
+        seenIds.add(id);
+      }
+      const locationName = typeof item.name === "string" ? item.name.replace(/\s+/g, " ").trim() : "";
+      if (!locationName) { errors.locations = "Add a name for each location."; break; }
+      if (locationName.length > CRM_MAX_NAME_CHARS) { errors.locations = `Location names must be at most ${CRM_MAX_NAME_CHARS} characters.`; break; }
+      const locationDescription = typeof item.description === "string" ? item.description.trim() : "";
+      if (locationDescription.length > CRM_MAX_TEXT_CHARS) { errors.locations = `Location descriptions must be at most ${CRM_MAX_TEXT_CHARS} characters.`; break; }
+      const key = locationName.toLowerCase();
+      if (seenLocations.has(key)) { errors.locations = "Location names must be unique in a warehouse."; break; }
+      seenLocations.add(key);
+      locations.push({ id, name: locationName, description: locationDescription });
+      if (locations.length > CRM_MAX_WAREHOUSE_LOCATIONS) break;
+    }
+  }
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      name, description, address,
+      city: addressFields.city ?? "",
+      state: addressFields.state ?? "",
+      country: addressFields.country ?? "",
+      postcode: addressFields.postcode ?? "",
+      contactName, contactEmail, contactPhone, active, locations,
+    },
+  };
+}
+
+export type CrmQuoteComputation = {
+  items: CrmQuoteItemComputed[];
+  subtotal: number;
+  discount: number;
+  tax: number;
+  adjustment: number;
+  grandTotal: number;
+};
+
+export function computeQuoteTotals(
+  input: { items?: unknown; adjustment?: unknown },
+): { ok: true; value: CrmQuoteComputation } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  if (!Array.isArray(input.items)) return { ok: false, errors: { items: "Add at least one line item." } };
+  if (input.items.length < 1) return { ok: false, errors: { items: "Add at least one line item." } };
+  if (input.items.length > CRM_MAX_QUOTE_ITEMS) {
+    return { ok: false, errors: { items: `Use at most ${CRM_MAX_QUOTE_ITEMS} line items.` } };
+  }
+  const items: CrmQuoteItemComputed[] = [];
+  for (let index = 0; index < input.items.length; index += 1) {
+    const raw = input.items[index];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      errors[`items.${index}`] = "Check this line item.";
+      continue;
+    }
+    const item = raw as Record<string, unknown>;
+    const name = typeof item.name === "string" ? item.name.replace(/\s+/g, " ").trim() : "";
+    if (!name) errors[`items.${index}.name`] = "Add a line item name.";
+    else if (name.length > CRM_MAX_NAME_CHARS) errors[`items.${index}.name`] = `Line names must be at most ${CRM_MAX_NAME_CHARS} characters.`;
+    let productId: string | null = null;
+    if (item.productId !== undefined && item.productId !== null && item.productId !== "") {
+      if (!isCrmId(item.productId)) errors[`items.${index}.productId`] = "Choose a valid product.";
+      else productId = item.productId;
+    }
+    const quantity = parseQuantityValue(item.quantity, false);
+    if (quantity === null) errors[`items.${index}.quantity`] = "Quantity must be more than 0 and at most 1,000,000.";
+    const unitPrice = parseMoneyInput(item.unitPrice);
+    if (unitPrice === null) errors[`items.${index}.unitPrice`] = "Enter a valid unit price.";
+    let discountType: CrmQuoteDiscountType = "amount";
+    if (item.discountType !== undefined && item.discountType !== null && item.discountType !== "") {
+      if (item.discountType === "amount" || item.discountType === "percent") discountType = item.discountType;
+      else errors[`items.${index}.discountType`] = "Choose an amount or percent discount.";
+    }
+    let discountValue: number | null;
+    if (discountType === "percent") discountValue = parsePercentValue(item.discountValue);
+    else discountValue = item.discountValue === undefined || item.discountValue === null || item.discountValue === "" ? 0 : parseMoneyInput(item.discountValue);
+    if (discountValue === null) {
+      errors[`items.${index}.discountValue`] = discountType === "percent" ? "Discount percent must be between 0 and 100." : "Enter a valid discount amount.";
+    }
+    const taxRate = parsePercentValue(item.taxRate);
+    if (taxRate === null) errors[`items.${index}.taxRate`] = "Tax rate must be between 0 and 100.";
+    if (quantity === null || unitPrice === null || discountValue === null || taxRate === null) continue;
+    const base = Math.round(quantity * unitPrice);
+    if (!Number.isSafeInteger(base)) {
+      errors[`items.${index}.unitPrice`] = "Line amount is too large.";
+      continue;
+    }
+    let discountAmount = discountType === "percent"
+      ? Math.round((base * Math.round(discountValue * 100)) / 10000)
+      : Math.min(base, discountValue);
+    discountAmount = Math.max(0, Math.min(base, discountAmount));
+    const taxable = base - discountAmount;
+    const taxAmount = Math.round((taxable * Math.round(taxRate * 100)) / 10000);
+    const lineTotal = taxable + taxAmount;
+    if (!Number.isSafeInteger(lineTotal)) {
+      errors[`items.${index}.unitPrice`] = "Line amount is too large.";
+      continue;
+    }
+    items.push({ productId, name, quantity, unitPrice, discountType, discountValue, discountAmount, taxRate, taxAmount, lineTotal });
+  }
+  const adjustment = input.adjustment === undefined || input.adjustment === null || input.adjustment === ""
+    ? 0
+    : parseSignedMoneyInput(input.adjustment);
+  if (adjustment === null) errors.adjustment = "Enter a valid adjustment.";
+  if (Object.keys(errors).length || adjustment === null) return { ok: false, errors };
+  let subtotal = 0;
+  let discount = 0;
+  let tax = 0;
+  for (const item of items) {
+    subtotal += Math.round(item.quantity * item.unitPrice);
+    discount += item.discountAmount;
+    tax += item.taxAmount;
+  }
+  const grandTotal = subtotal - discount + tax + adjustment;
+  if (![subtotal, discount, tax, grandTotal].every(Number.isSafeInteger) || grandTotal < 0) {
+    return { ok: false, errors: { grandTotal: "The grand total must be zero or more and not too large." } };
+  }
+  return { ok: true, value: { items, subtotal, discount, tax, adjustment, grandTotal } };
+}
+
+export type QuoteInput = {
+  number: string | null;
+  subject: string;
+  dealId: string | null;
+  contactId: string | null;
+  companyId: string | null;
+  ownerId: string | null;
+  billingAddress: string;
+  shippingAddress: string;
+  description: string;
+  notes: string;
+  validUntil: string | null;
+  currency: string;
+  items: CrmQuoteItemComputed[];
+  subtotal: number;
+  discount: number;
+  tax: number;
+  adjustment: number;
+  grandTotal: number;
+};
+
+export function validateQuoteInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: QuoteInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const subjectRaw = raw.subject !== undefined ? raw.subject : raw.title;
+  const subject = typeof subjectRaw === "string" ? subjectRaw.replace(/\s+/g, " ").trim() : "";
+  if (!subject) errors.subject = "Add a quote subject.";
+  if (subject.length > CRM_MAX_TITLE_CHARS) errors.subject = `Subject must be at most ${CRM_MAX_TITLE_CHARS} characters.`;
+  const numberRaw = raw.number !== undefined ? raw.number : raw.quoteNumber;
+  let number: string | null = null;
+  if (numberRaw !== undefined && numberRaw !== null && numberRaw !== "") {
+    if (typeof numberRaw !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/.test(numberRaw.trim())) {
+      errors.number = "Use up to 40 letters, numbers, dots, dashes, underscores or slashes.";
+    } else {
+      number = numberRaw.trim().toUpperCase();
+    }
+  }
+  const dealRaw = raw.dealId !== undefined ? raw.dealId : raw.leadId;
+  let dealId: string | null = null;
+  if (dealRaw !== undefined && dealRaw !== null && dealRaw !== "") {
+    if (!isCrmId(dealRaw)) errors.dealId = "Choose a valid lead.";
+    else dealId = dealRaw;
+  }
+  const contactRaw = raw.contactId !== undefined ? raw.contactId : raw.personId;
+  let contactId: string | null = null;
+  if (contactRaw !== undefined && contactRaw !== null && contactRaw !== "") {
+    if (!isCrmId(contactRaw)) errors.contactId = "Choose a valid person.";
+    else contactId = contactRaw;
+  }
+  if (!dealId && !contactId && !errors.dealId && !errors.contactId) {
+    errors.link = "Choose a lead or a person for this quote.";
+  }
+  let companyId: string | null = null;
+  if (raw.companyId !== undefined && raw.companyId !== null && raw.companyId !== "") {
+    if (!isCrmId(raw.companyId)) errors.companyId = "Choose a valid company.";
+    else companyId = raw.companyId;
+  }
+  let ownerId: string | null = null;
+  if (raw.ownerId !== undefined && raw.ownerId !== null && raw.ownerId !== "") {
+    if (!isCrmId(raw.ownerId)) errors.ownerId = "Choose a valid owner.";
+    else ownerId = raw.ownerId;
+  }
+  const billingAddress = typeof raw.billingAddress === "string" ? raw.billingAddress.trim() : "";
+  if (billingAddress.length > CRM_MAX_TEXT_CHARS) errors.billingAddress = `Billing address must be at most ${CRM_MAX_TEXT_CHARS} characters.`;
+  const shippingAddress = typeof raw.shippingAddress === "string" ? raw.shippingAddress.trim() : "";
+  if (shippingAddress.length > CRM_MAX_TEXT_CHARS) errors.shippingAddress = `Shipping address must be at most ${CRM_MAX_TEXT_CHARS} characters.`;
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
+  if (description.length > CRM_MAX_DESCRIPTION_CHARS) errors.description = `Description must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  const notes = typeof raw.notes === "string" ? raw.notes.trim() : "";
+  if (notes.length > CRM_MAX_DESCRIPTION_CHARS) errors.notes = `Notes must be at most ${CRM_MAX_DESCRIPTION_CHARS} characters.`;
+  let validUntil: string | null = null;
+  if (raw.validUntil !== undefined && raw.validUntil !== null && raw.validUntil !== "") {
+    const date = normalizeDate(raw.validUntil);
+    if (!date) errors.validUntil = "Enter a valid date, for example 2026-12-31.";
+    else validUntil = date;
+  }
+  const currency = normalizeCurrency(raw.currency);
+  if (!currency) errors.currency = "Use a three-letter currency code, for example ZAR.";
+  const totals = computeQuoteTotals({ items: raw.items, adjustment: raw.adjustment });
+  if (!totals.ok) Object.assign(errors, totals.errors);
+  if (Object.keys(errors).length || !currency || !totals.ok) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      number, subject, dealId, contactId, companyId, ownerId,
+      billingAddress, shippingAddress, description, notes, validUntil, currency,
+      items: totals.value.items,
+      subtotal: totals.value.subtotal,
+      discount: totals.value.discount,
+      tax: totals.value.tax,
+      adjustment: totals.value.adjustment,
+      grandTotal: totals.value.grandTotal,
+    },
+  };
+}
+
 export function validateNoteInput(
   raw: Record<string, unknown>,
 ):
@@ -1371,7 +1914,7 @@ export function csvColumn(
   return -1;
 }
 
-export const CRM_GRID_IDS = ["contacts", "companies", "deals"] as const;
+export const CRM_GRID_IDS = ["contacts", "companies", "deals", "products", "warehouses", "quotes"] as const;
 export type CrmGridId = (typeof CRM_GRID_IDS)[number];
 
 export type CrmGridSettings = {
@@ -1391,6 +1934,9 @@ export const CRM_GRID_COLUMNS: Record<CrmGridId, readonly string[]> = {
   contacts: ["name", "email", "phone", "title", "status", "tags", "scope", "updated"],
   companies: ["name", "domain", "website", "phone", "address", "tags", "scope", "updated"],
   deals: ["title", "amount", "stage", "owner", "source", "leadType", "tags", "contact", "company", "closeDate", "rotten", "updated"],
+  products: ["name", "sku", "price", "quantity", "stock", "active", "owner", "tags", "updated"],
+  warehouses: ["name", "active", "address", "contact", "locations", "stock", "updated"],
+  quotes: ["number", "subject", "status", "contactName", "leadTitle", "validUntil", "grandTotal", "updated"],
 };
 
 export const CRM_DEFAULT_PREFERENCES: CrmPreferences = {
@@ -1398,12 +1944,19 @@ export const CRM_DEFAULT_PREFERENCES: CrmPreferences = {
     contacts: { columns: [...CRM_GRID_COLUMNS.contacts], sort: "updated", dir: "desc", pageSize: 25 },
     companies: { columns: [...CRM_GRID_COLUMNS.companies], sort: "updated", dir: "desc", pageSize: 25 },
     deals: { columns: [...CRM_GRID_COLUMNS.deals], sort: "updated", dir: "desc", pageSize: 25 },
+    products: { columns: [...CRM_GRID_COLUMNS.products], sort: "updated", dir: "desc", pageSize: 25 },
+    warehouses: { columns: [...CRM_GRID_COLUMNS.warehouses], sort: "updated", dir: "desc", pageSize: 25 },
+    quotes: { columns: [...CRM_GRID_COLUMNS.quotes], sort: "updated", dir: "desc", pageSize: 25 },
   },
   cards: { deals: { fields: [...CRM_DEFAULT_LEAD_CARD_FIELDS] } },
 };
 
+function defaultGridSettings(id: CrmGridId): CrmGridSettings {
+  return CRM_DEFAULT_PREFERENCES.grids[id] ?? { columns: [...CRM_GRID_COLUMNS[id]], sort: "updated", dir: "desc", pageSize: 25 };
+}
+
 export function gridSettingsFor(preferences: CrmPreferences, id: CrmGridId): CrmGridSettings {
-  const defaults = CRM_DEFAULT_PREFERENCES.grids[id]!;
+  const defaults = defaultGridSettings(id);
   const saved = preferences.grids[id];
   return saved ? { ...saved, columns: [...saved.columns] } : { ...defaults, columns: [...defaults.columns] };
 }
@@ -1436,7 +1989,7 @@ export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
     const value = (gridsRaw as Record<string, unknown>)[id];
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const item = value as Record<string, unknown>;
-    const defaults = CRM_DEFAULT_PREFERENCES.grids[id]!;
+    const defaults = defaultGridSettings(id);
     const allowed = CRM_GRID_COLUMNS[id];
     const columns = Array.isArray(item.columns)
       ? [...new Set(item.columns.filter((c): c is string => typeof c === "string" && allowed.includes(c)))]

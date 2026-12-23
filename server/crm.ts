@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import { DATA_DIR } from "./config.ts";
+import { buildQuotePdf } from "./crm-pdf.ts";
 import {
   CRM_CSV_COLUMNS,
   CRM_DEFAULT_CURRENCY,
@@ -23,6 +24,7 @@ import {
   CRM_MAX_FILE_BYTES,
   CRM_ACTIVITY_KINDS,
   CRM_LINK_TARGETS,
+  CRM_QUOTE_STATUSES,
   CRM_PAGE_SIZE,
   CRM_SCHEMA_VERSION,
   stageIsWon,
@@ -31,6 +33,7 @@ import {
   csvColumn,
   crmPermissions,
   formatMinorInput,
+  formatSignedMinorInput,
   isCrmId,
   normalizeCsvHeader,
   normalizeCurrency,
@@ -46,7 +49,10 @@ import {
   validateMailLinkInput,
   validateNoteInput,
   validatePipelineName,
+  validateProductInput,
+  validateQuoteInput,
   validateStageName,
+  validateWarehouseInput,
   type CrmActor,
   type CrmActivity,
   type CrmActivityKind,
@@ -54,6 +60,14 @@ import {
   type CrmActivityParticipant,
   type CrmActivityRelation,
   type CrmAuditEntry,
+  type CrmLocation,
+  type CrmProduct,
+  type CrmProductStock,
+  type CrmQuote,
+  type CrmQuoteItem,
+  type CrmQuoteStatus,
+  type CrmWarehouse,
+  type CrmWarehouseStock,
   type CrmBoard,
   type CrmCompany,
   type CrmCompanyDetail,
@@ -147,6 +161,9 @@ export interface CrmListQuery {
   to?: string;
   creatorId?: string;
   completed?: string;
+  warehouseId?: string;
+  productId?: string;
+  dealId?: string;
 }
 
 export interface CrmStageInput {
@@ -217,6 +234,12 @@ function requirePerson(actor: CrmActor, action: string): void {
 
 function requireWritable(actor: CrmActor): void {
   requireActor(actor);
+}
+
+function quoteStatusOf(value: unknown): CrmQuoteStatus | null {
+  return (CRM_QUOTE_STATUSES as readonly string[]).includes(String(value))
+    ? (value as CrmQuoteStatus)
+    : null;
 }
 
 function sourceOf(actor: CrmActor, source?: string): string {
@@ -487,6 +510,124 @@ function rowToFile(row: Row): CrmFile {
     size: num(row.size),
     uploadedBy: str(row.uploaded_by),
     createdAt: num(row.created_at),
+  };
+}
+
+function rowToLocation(row: Row): CrmLocation {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    warehouseId: str(row.warehouse_id),
+    name: str(row.name),
+    description: str(row.description),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToProduct(row: Row, stock: CrmProductStock[]): CrmProduct {
+  const quantity = stock.reduce((sum, entry) => sum + entry.quantity, 0);
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    name: str(row.name),
+    sku: str(row.sku),
+    description: str(row.description),
+    price: num(row.price),
+    currency: str(row.currency, CRM_DEFAULT_CURRENCY),
+    quantity: Math.round(quantity * 10000) / 10000,
+    active: num(row.active, 1) === 1,
+    ownerId: nullableStr(row.owner_id),
+    tags: jsonArray(row.tags),
+    stock,
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToWarehouse(
+  row: Row,
+  locations: CrmLocation[],
+  stock: CrmWarehouseStock[],
+): CrmWarehouse {
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    name: str(row.name),
+    description: str(row.description),
+    address: str(row.address),
+    city: str(row.city),
+    state: str(row.state),
+    country: str(row.country),
+    postcode: str(row.postcode),
+    contactName: str(row.contact_name),
+    contactEmail: str(row.contact_email),
+    contactPhone: str(row.contact_phone),
+    active: num(row.active, 1) === 1,
+    locations,
+    stock,
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
+  };
+}
+
+function rowToQuoteItem(row: Row): CrmQuoteItem {
+  return {
+    id: str(row.id),
+    productId: nullableStr(row.product_id),
+    name: str(row.name) || str(row.description),
+    quantity: num(row.quantity, 1),
+    unitPrice: num(row.unit_price),
+    discountType: str(row.discount_type) === "percent" ? "percent" : "amount",
+    discountValue: num(row.discount_value),
+    discountAmount: num(row.discount_amount),
+    taxRate: num(row.tax_rate),
+    taxAmount: num(row.tax_amount),
+    lineTotal: num(row.line_total),
+  };
+}
+
+function rowToQuote(row: Row, items: CrmQuoteItem[], leadTitle: string, contactName: string): CrmQuote {
+  const status = quoteStatusOf(row.status) ?? "draft";
+  return {
+    id: str(row.id),
+    workspaceId: str(row.workspace_id),
+    number: str(row.number),
+    subject: str(row.subject) || str(row.title),
+    status,
+    currency: str(row.currency, CRM_DEFAULT_CURRENCY),
+    dealId: nullableStr(row.deal_id),
+    contactId: nullableStr(row.contact_id),
+    companyId: nullableStr(row.company_id),
+    leadTitle,
+    contactName,
+    ownerId: nullableStr(row.owner_id),
+    billingAddress: str(row.billing_address),
+    shippingAddress: str(row.shipping_address),
+    description: str(row.description),
+    notes: str(row.notes),
+    validUntil: nullableStr(row.valid_until),
+    items,
+    subtotal: num(row.subtotal),
+    discount: num(row.discount_total),
+    tax: num(row.tax_total),
+    adjustment: num(row.adjustment),
+    grandTotal: num(row.grand_total) || num(row.total),
+    createdBy: str(row.created_by),
+    updatedBy: str(row.updated_by),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    revision: num(row.revision, 1),
+    deletedAt: intOrNull(row.deleted_at),
   };
 }
 
@@ -1148,6 +1289,45 @@ export class CrmManager {
     ensureColumn("crm_activities", "reminded_at", "INTEGER");
     ensureColumn("crm_activity_participants", "participant_type", "TEXT NOT NULL DEFAULT 'user'");
     ensureColumn("crm_activity_participants", "name", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_products", "owner_id", "TEXT");
+    ensureColumn("crm_products", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_products", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("crm_products", "revision", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("crm_warehouses", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "address", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "city", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "state", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "country", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "postcode", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "contact_name", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "contact_email", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "contact_phone", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "created_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_warehouses", "revision", "INTEGER NOT NULL DEFAULT 1");
+    ensureColumn("crm_locations", "warehouse_id", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_locations", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quote_items", "name", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quote_items", "discount_type", "TEXT NOT NULL DEFAULT 'amount'");
+    ensureColumn("crm_quote_items", "discount_value", "REAL NOT NULL DEFAULT 0");
+    ensureColumn("crm_quote_items", "discount_amount", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quote_items", "tax_rate", "REAL NOT NULL DEFAULT 0");
+    ensureColumn("crm_quote_items", "tax_amount", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quote_items", "line_total", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "number", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "subject", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "owner_id", "TEXT");
+    ensureColumn("crm_quotes", "billing_address", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "shipping_address", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "description", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "notes", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "subtotal", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "discount_total", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "tax_total", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "adjustment", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "grand_total", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn("crm_quotes", "updated_by", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("crm_quotes", "revision", "INTEGER NOT NULL DEFAULT 1");
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS crm_relations_related_idx ON crm_relations(workspace_id, related_type, related_id);
       CREATE INDEX IF NOT EXISTS crm_activities_start_idx ON crm_activities(workspace_id, deleted_at, starts_at);
@@ -1155,6 +1335,13 @@ export class CrmManager {
       CREATE INDEX IF NOT EXISTS crm_activity_participants_activity_idx ON crm_activity_participants(activity_id);
       CREATE INDEX IF NOT EXISTS crm_activity_relations_activity_idx ON crm_activity_relations(activity_id);
       CREATE INDEX IF NOT EXISTS crm_files_record_idx ON crm_files(workspace_id, record_type, record_id);
+      CREATE INDEX IF NOT EXISTS crm_products_workspace_idx ON crm_products(workspace_id, deleted_at, updated_at);
+      CREATE INDEX IF NOT EXISTS crm_warehouses_workspace_idx ON crm_warehouses(workspace_id, deleted_at, updated_at);
+      CREATE INDEX IF NOT EXISTS crm_locations_warehouse_idx ON crm_locations(workspace_id, warehouse_id, deleted_at);
+      CREATE INDEX IF NOT EXISTS crm_inventory_product_idx ON crm_inventory(workspace_id, product_id);
+      CREATE INDEX IF NOT EXISTS crm_inventory_warehouse_idx ON crm_inventory(workspace_id, warehouse_id);
+      CREATE INDEX IF NOT EXISTS crm_quotes_workspace_idx ON crm_quotes(workspace_id, deleted_at, updated_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS crm_quotes_number_idx ON crm_quotes(workspace_id, number COLLATE NOCASE) WHERE number <> '';
     `);
     if (!version) {
       this.db.prepare("INSERT INTO crm_meta (key, value) VALUES ('schema_version', ?)").run(String(CRM_SCHEMA_VERSION));
@@ -2788,6 +2975,767 @@ export class CrmManager {
     this.run("UPDATE crm_deals SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
     this.audit(workspaceId, "delete", "deal", id, actor, `Deleted ${str(row.title)}`);
     return { ok: true };
+  }
+
+  private productRow(workspaceId: string, id: string): Row | null {
+    return this.get(
+      "SELECT * FROM crm_products WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+      id,
+      workspaceId,
+    ) ?? null;
+  }
+
+  private productStock(workspaceId: string, productId: string): CrmProductStock[] {
+    return this.all(
+      `SELECT i.warehouse_id, i.location_id, i.quantity, w.name AS warehouse_name, COALESCE(l.name, '') AS location_name
+       FROM crm_inventory i
+       JOIN crm_warehouses w ON w.id = i.warehouse_id AND w.workspace_id = i.workspace_id AND w.deleted_at IS NULL
+       LEFT JOIN crm_locations l ON l.id = i.location_id AND l.workspace_id = i.workspace_id
+       WHERE i.workspace_id = ? AND i.product_id = ? AND i.quantity > 0
+       ORDER BY w.name COLLATE NOCASE, l.name COLLATE NOCASE`,
+      workspaceId,
+      productId,
+    ).map((row) => ({
+      warehouseId: str(row.warehouse_id),
+      warehouseName: str(row.warehouse_name),
+      locationId: str(row.location_id),
+      locationName: str(row.location_name),
+      quantity: num(row.quantity),
+    }));
+  }
+
+  private decorateProduct(row: Row): CrmProduct {
+    return rowToProduct(row, this.productStock(str(row.workspace_id), str(row.id)));
+  }
+
+  listProducts(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): CrmList<CrmProduct> {
+    if (actor) requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["p.deleted_at IS NULL", "p.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    const status = String(query.status ?? "").toLowerCase();
+    if (status === "active" || status === "1" || status === "true") {
+      where.push("p.active = 1");
+    } else if (status === "inactive" || status === "archived" || status === "0" || status === "false") {
+      where.push("p.active = 0");
+    }
+    if (query.ownerId && isCrmId(query.ownerId)) {
+      where.push("p.owner_id = ?");
+      params.push(query.ownerId);
+    }
+    if (query.tags) {
+      for (const tag of query.tags.split(/[,;]/).map((item) => item.trim().toLowerCase()).filter(Boolean).slice(0, 10)) {
+        where.push("lower(p.tags) LIKE ? ESCAPE '\\'");
+        params.push(`%\"${escapeLike(tag)}\"%`);
+      }
+    }
+    for (const term of searchTerms(query.q)) {
+      const pattern = `%${escapeLike(term)}%`;
+      where.push("(lower(p.name) LIKE ? ESCAPE '\\' OR lower(p.sku) LIKE ? ESCAPE '\\' OR lower(p.description) LIKE ? ESCAPE '\\' OR lower(p.tags) LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern, pattern, pattern);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_products p WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(
+      query,
+      {
+        name: "p.name COLLATE NOCASE",
+        sku: "p.sku COLLATE NOCASE",
+        price: "p.price",
+        quantity: "COALESCE((SELECT SUM(i.quantity) FROM crm_inventory i WHERE i.workspace_id = p.workspace_id AND i.product_id = p.id), 0)",
+        active: "p.active",
+        updated: "p.updated_at",
+        created: "p.created_at",
+      },
+      "updated",
+    );
+    const rows = this.all(
+      `SELECT p.* FROM crm_products p WHERE ${clause} ORDER BY ${order}, p.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map((row) => this.decorateProduct(row)), total, page, limit, hasMore: page * limit < total };
+  }
+
+  getProduct(workspaceId: string, id: string, actor: CrmActor): CrmProduct {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.productRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Product not found in this workspace.");
+    return this.decorateProduct(row);
+  }
+
+  saveProduct(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): CrmProduct {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (actor.kind !== "person" && payload.ownerId !== undefined) {
+      throw new CrmError(403, "Agents and workers cannot change product owners.");
+    }
+    const existingRow = id ? this.productRow(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Product not found in this workspace.");
+    const existing = existingRow ? this.decorateProduct(existingRow) : null;
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existing?.name ?? "",
+      sku: payload.sku !== undefined ? payload.sku : existing?.sku ?? "",
+      description: payload.description !== undefined ? payload.description : existing?.description ?? "",
+      price: payload.price !== undefined ? payload.price : existing ? formatMinorInput(existing.price) : 0,
+      currency: payload.currency !== undefined ? payload.currency : existing?.currency ?? CRM_DEFAULT_CURRENCY,
+      active: payload.active !== undefined ? payload.active : existing?.active ?? true,
+      ownerId: payload.ownerId !== undefined ? payload.ownerId : existing?.ownerId ?? (actor.kind === "person" ? actor.id : null),
+      tags: payload.tags !== undefined ? payload.tags : existing?.tags ?? [],
+      stock: payload.stock !== undefined
+        ? payload.stock
+        : existing?.stock.map((entry) => ({ warehouseId: entry.warehouseId, locationId: entry.locationId, quantity: entry.quantity })) ?? [],
+    };
+    const checked = validateProductInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the product details.", checked.errors);
+    const value = checked.value;
+    for (const row of value.stock) {
+      const warehouse = this.get("SELECT id FROM crm_warehouses WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", row.warehouseId, workspaceId);
+      if (!warehouse) throw new CrmError(400, "Choose a warehouse in this workspace.", { stock: "Warehouse not found." });
+      if (row.locationId) {
+        const location = this.get(
+          "SELECT id FROM crm_locations WHERE id = ? AND workspace_id = ? AND warehouse_id = ? AND deleted_at IS NULL",
+          row.locationId,
+          workspaceId,
+          row.warehouseId,
+        );
+        if (!location) throw new CrmError(400, "Choose a location in that warehouse.", { stock: "Location not found." });
+      }
+    }
+    const at = this.now();
+    let productId: string;
+    if (existing) {
+      productId = existing.id;
+      this.run(
+        `UPDATE crm_products SET name = ?, sku = ?, description = ?, price = ?, currency = ?, active = ?, owner_id = ?, tags = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?`,
+        value.name,
+        value.sku,
+        value.description,
+        value.price,
+        value.currency,
+        value.active ? 1 : 0,
+        value.ownerId,
+        JSON.stringify(value.tags),
+        actor.id,
+        at,
+        productId,
+        workspaceId,
+      );
+      this.audit(workspaceId, "update", "product", productId, actor, `Updated ${value.name}`);
+    } else {
+      productId = randomUUID();
+      this.run(
+        `INSERT INTO crm_products (id, workspace_id, name, sku, description, price, currency, active, owner_id, tags, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        productId,
+        workspaceId,
+        value.name,
+        value.sku,
+        value.description,
+        value.price,
+        value.currency,
+        value.active ? 1 : 0,
+        value.ownerId,
+        JSON.stringify(value.tags),
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "product", productId, actor, `Added ${value.name}`);
+    }
+    this.run("DELETE FROM crm_inventory WHERE workspace_id = ? AND product_id = ?", workspaceId, productId);
+    for (const row of value.stock) {
+      if (row.quantity <= 0) continue;
+      this.run(
+        "INSERT INTO crm_inventory (id, workspace_id, warehouse_id, location_id, product_id, quantity, reserved, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+        randomUUID(),
+        workspaceId,
+        row.warehouseId,
+        row.locationId,
+        productId,
+        row.quantity,
+        at,
+      );
+    }
+    return this.decorateProduct(this.productRow(workspaceId, productId)!);
+  }
+
+  removeProduct(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "archive products");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.productRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Product not found in this workspace.");
+    const at = this.now();
+    this.run("UPDATE crm_products SET deleted_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?", at, actor.id, at, id, workspaceId);
+    this.audit(workspaceId, "archive", "product", id, actor, `Archived ${str(row.name)}`);
+    return { ok: true };
+  }
+
+  private warehouseRow(workspaceId: string, id: string): Row | null {
+    return this.get(
+      "SELECT * FROM crm_warehouses WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+      id,
+      workspaceId,
+    ) ?? null;
+  }
+
+  private warehouseStock(workspaceId: string, warehouseId: string): CrmWarehouseStock[] {
+    return this.all(
+      `SELECT i.product_id, i.location_id, i.quantity, p.name AS product_name, p.sku, COALESCE(l.name, '') AS location_name
+       FROM crm_inventory i
+       JOIN crm_products p ON p.id = i.product_id AND p.workspace_id = i.workspace_id AND p.deleted_at IS NULL
+       LEFT JOIN crm_locations l ON l.id = i.location_id AND l.workspace_id = i.workspace_id
+       WHERE i.workspace_id = ? AND i.warehouse_id = ? AND i.quantity > 0
+       ORDER BY p.name COLLATE NOCASE, l.name COLLATE NOCASE`,
+      workspaceId,
+      warehouseId,
+    ).map((row) => ({
+      productId: str(row.product_id),
+      productName: str(row.product_name),
+      sku: str(row.sku),
+      quantity: num(row.quantity),
+      locationId: str(row.location_id),
+      locationName: str(row.location_name),
+    }));
+  }
+
+  private decorateWarehouse(row: Row): CrmWarehouse {
+    const id = str(row.id);
+    const workspaceId = str(row.workspace_id);
+    const locations = this.all(
+      "SELECT * FROM crm_locations WHERE workspace_id = ? AND warehouse_id = ? AND deleted_at IS NULL ORDER BY name COLLATE NOCASE, created_at",
+      workspaceId,
+      id,
+    ).map(rowToLocation);
+    return rowToWarehouse(row, locations, this.warehouseStock(workspaceId, id));
+  }
+
+  listWarehouses(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): CrmList<CrmWarehouse> {
+    if (actor) requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["w.deleted_at IS NULL", "w.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    const status = String(query.status ?? "").toLowerCase();
+    if (status === "active" || status === "1" || status === "true") where.push("w.active = 1");
+    else if (status === "inactive" || status === "archived" || status === "0" || status === "false") where.push("w.active = 0");
+    for (const term of searchTerms(query.q)) {
+      const pattern = `%${escapeLike(term)}%`;
+      where.push("(lower(w.name) LIKE ? ESCAPE '\\' OR lower(w.description) LIKE ? ESCAPE '\\' OR lower(w.address) LIKE ? ESCAPE '\\' OR lower(w.contact_name) LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern, pattern, pattern);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_warehouses w WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(query, { name: "w.name COLLATE NOCASE", active: "w.active", updated: "w.updated_at", created: "w.created_at" }, "updated");
+    const rows = this.all(
+      `SELECT w.* FROM crm_warehouses w WHERE ${clause} ORDER BY ${order}, w.name COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map((row) => this.decorateWarehouse(row)), total, page, limit, hasMore: page * limit < total };
+  }
+
+  getWarehouse(workspaceId: string, id: string, actor: CrmActor): CrmWarehouse {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.warehouseRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Warehouse not found in this workspace.");
+    return this.decorateWarehouse(row);
+  }
+
+  saveWarehouse(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): CrmWarehouse {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const existingRow = id ? this.warehouseRow(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Warehouse not found in this workspace.");
+    const existing = existingRow ? this.decorateWarehouse(existingRow) : null;
+    const merged = {
+      name: payload.name !== undefined ? payload.name : existing?.name ?? "",
+      description: payload.description !== undefined ? payload.description : existing?.description ?? "",
+      address: payload.address !== undefined ? payload.address : existing?.address ?? "",
+      city: payload.city !== undefined ? payload.city : existing?.city ?? "",
+      state: payload.state !== undefined ? payload.state : existing?.state ?? "",
+      country: payload.country !== undefined ? payload.country : existing?.country ?? "",
+      postcode: payload.postcode !== undefined ? payload.postcode : existing?.postcode ?? "",
+      contactName: payload.contactName !== undefined ? payload.contactName : existing?.contactName ?? "",
+      contactEmail: payload.contactEmail !== undefined ? payload.contactEmail : existing?.contactEmail ?? "",
+      contactPhone: payload.contactPhone !== undefined ? payload.contactPhone : existing?.contactPhone ?? "",
+      active: payload.active !== undefined ? payload.active : existing?.active ?? true,
+      locations: payload.locations !== undefined
+        ? payload.locations
+        : existing?.locations.map((location) => ({ id: location.id, name: location.name, description: location.description })) ?? [],
+    };
+    const checked = validateWarehouseInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the warehouse details.", checked.errors);
+    const value = checked.value;
+    const existingLocations = new Map((existing?.locations ?? []).map((location) => [location.id, location]));
+    for (const location of value.locations) {
+      if (location.id && !existingLocations.has(location.id)) {
+        throw new CrmError(400, "Choose a location in this warehouse.", { locations: "Location not found in this warehouse." });
+      }
+    }
+    const keepIds = new Set(value.locations.map((location) => location.id).filter((locationId): locationId is string => !!locationId));
+    for (const location of existing?.locations ?? []) {
+      if (keepIds.has(location.id)) continue;
+      const stock = num(this.get(
+        "SELECT COALESCE(SUM(quantity), 0) AS n FROM crm_inventory WHERE workspace_id = ? AND location_id = ? AND quantity > 0",
+        workspaceId,
+        location.id,
+      )?.n);
+      if (stock > 0) {
+        throw new CrmError(409, "Move stock before removing this location.", { locations: "This location still has stock." });
+      }
+    }
+    const at = this.now();
+    let warehouseId: string;
+    if (existing) {
+      warehouseId = existing.id;
+      this.run(
+        `UPDATE crm_warehouses SET name = ?, description = ?, address = ?, city = ?, state = ?, country = ?, postcode = ?, contact_name = ?, contact_email = ?, contact_phone = ?, active = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?`,
+        value.name,
+        value.description,
+        value.address,
+        value.city,
+        value.state,
+        value.country,
+        value.postcode,
+        value.contactName,
+        value.contactEmail,
+        value.contactPhone,
+        value.active ? 1 : 0,
+        actor.id,
+        at,
+        warehouseId,
+        workspaceId,
+      );
+    } else {
+      warehouseId = randomUUID();
+      this.run(
+        `INSERT INTO crm_warehouses (id, workspace_id, name, description, address, city, state, country, postcode, contact_name, contact_email, contact_phone, active, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        warehouseId,
+        workspaceId,
+        value.name,
+        value.description,
+        value.address,
+        value.city,
+        value.state,
+        value.country,
+        value.postcode,
+        value.contactName,
+        value.contactEmail,
+        value.contactPhone,
+        value.active ? 1 : 0,
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "warehouse", warehouseId, actor, `Added ${value.name}`);
+    }
+    for (const location of existing?.locations ?? []) {
+      if (keepIds.has(location.id)) continue;
+      this.run("UPDATE crm_locations SET deleted_at = ?, updated_at = ? WHERE id = ? AND workspace_id = ?", at, at, location.id, workspaceId);
+    }
+    for (const location of value.locations) {
+      if (location.id) {
+        this.run(
+          "UPDATE crm_locations SET warehouse_id = ?, name = ?, description = ?, updated_at = ?, deleted_at = NULL WHERE id = ? AND workspace_id = ? AND warehouse_id = ?",
+          warehouseId,
+          location.name,
+          location.description,
+          at,
+          location.id,
+          workspaceId,
+          warehouseId,
+        );
+      } else {
+        this.run(
+          "INSERT INTO crm_locations (id, workspace_id, warehouse_id, name, description, address, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, '', ?, ?, NULL)",
+          randomUUID(),
+          workspaceId,
+          warehouseId,
+          location.name,
+          location.description,
+          at,
+          at,
+        );
+      }
+    }
+    if (existing) this.audit(workspaceId, "update", "warehouse", warehouseId, actor, `Updated ${value.name}`);
+    return this.decorateWarehouse(this.warehouseRow(workspaceId, warehouseId)!);
+  }
+
+  removeWarehouse(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "archive warehouses");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.warehouseRow(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Warehouse not found in this workspace.");
+    const stock = num(this.get(
+      "SELECT COALESCE(SUM(quantity), 0) AS n FROM crm_inventory WHERE workspace_id = ? AND warehouse_id = ? AND quantity > 0",
+      workspaceId,
+      id,
+    )?.n);
+    if (stock > 0) throw new CrmError(409, "Move stock before archiving this warehouse.");
+    const at = this.now();
+    this.run("UPDATE crm_warehouses SET deleted_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?", at, actor.id, at, id, workspaceId);
+    this.run("UPDATE crm_locations SET deleted_at = ?, updated_at = ? WHERE warehouse_id = ? AND workspace_id = ? AND deleted_at IS NULL", at, at, id, workspaceId);
+    this.audit(workspaceId, "archive", "warehouse", id, actor, `Archived ${str(row.name)}`);
+    return { ok: true };
+  }
+
+  private quoteRowHome(workspaceId: string, id: string): Row | null {
+    return this.get(
+      "SELECT * FROM crm_quotes WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL",
+      id,
+      workspaceId,
+    ) ?? null;
+  }
+
+  private quoteItems(workspaceId: string, quoteId: string): CrmQuoteItem[] {
+    return this.all(
+      "SELECT * FROM crm_quote_items WHERE workspace_id = ? AND quote_id = ? ORDER BY position, id",
+      workspaceId,
+      quoteId,
+    ).map(rowToQuoteItem);
+  }
+
+  private decorateQuote(row: Row): CrmQuote {
+    const workspaceId = str(row.workspace_id);
+    const contactId = nullableStr(row.contact_id);
+    const dealId = nullableStr(row.deal_id);
+    const contactRow = contactId ? this.contactRowVisible(workspaceId, contactId) ?? this.contactRowHome(workspaceId, contactId) : null;
+    const dealRow = dealId ? this.dealRowHome(workspaceId, dealId) : null;
+    return rowToQuote(
+      row,
+      this.quoteItems(workspaceId, str(row.id)),
+      dealRow ? str(dealRow.title) : "",
+      contactRow ? contactDisplayName(rowToContact(contactRow)) : "",
+    );
+  }
+
+  private syncExpiredQuotes(workspaceId: string, at: number): void {
+    const today = new Date(at).toISOString().slice(0, 10);
+    this.run(
+      "UPDATE crm_quotes SET status = 'expired', updated_at = ?, revision = revision + 1 WHERE workspace_id = ? AND deleted_at IS NULL AND status = 'sent' AND valid_until IS NOT NULL AND valid_until <> '' AND valid_until < ?",
+      at,
+      workspaceId,
+      today,
+    );
+  }
+
+  private nextQuoteNumber(workspaceId: string): string {
+    for (let n = 1; n < 100000; n += 1) {
+      const candidate = `Q-${String(n).padStart(4, "0")}`;
+      const existing = this.get(
+        "SELECT id FROM crm_quotes WHERE workspace_id = ? AND lower(number) = lower(?)",
+        workspaceId,
+        candidate,
+      );
+      if (!existing) return candidate;
+    }
+    return `Q-${Date.now().toString(36).toUpperCase()}`;
+  }
+
+  listQuotes(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): CrmList<CrmQuote> {
+    if (actor) requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.syncExpiredQuotes(workspaceId, this.now());
+    const page = normalizePage(query.page);
+    const limit = normalizeLimit(query.limit);
+    const where: string[] = ["q.deleted_at IS NULL", "q.workspace_id = ?"];
+    const params: SqlParam[] = [workspaceId];
+    const status = quoteStatusOf(query.status);
+    if (status) {
+      where.push("q.status = ?");
+      params.push(status);
+    }
+    if (query.contactId && isCrmId(query.contactId)) {
+      where.push("q.contact_id = ?");
+      params.push(query.contactId);
+    }
+    if (query.dealId && isCrmId(query.dealId)) {
+      where.push("q.deal_id = ?");
+      params.push(query.dealId);
+    }
+    if (query.ownerId && isCrmId(query.ownerId)) {
+      where.push("q.owner_id = ?");
+      params.push(query.ownerId);
+    }
+    for (const term of searchTerms(query.q)) {
+      const pattern = `%${escapeLike(term)}%`;
+      where.push("(lower(q.number) LIKE ? ESCAPE '\\' OR lower(q.subject) LIKE ? ESCAPE '\\' OR lower(q.description) LIKE ? ESCAPE '\\' OR lower(q.notes) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM crm_contacts c WHERE c.id = q.contact_id AND lower(c.name) LIKE ? ESCAPE '\\') OR EXISTS (SELECT 1 FROM crm_deals d WHERE d.id = q.deal_id AND lower(d.title) LIKE ? ESCAPE '\\'))");
+      params.push(pattern, pattern, pattern, pattern, pattern, pattern);
+    }
+    const clause = where.join(" AND ");
+    const total = num(this.get(`SELECT COUNT(*) AS n FROM crm_quotes q WHERE ${clause}`, ...params)?.n);
+    const order = listOrder(
+      query,
+      {
+        number: "q.number COLLATE NOCASE",
+        subject: "q.subject COLLATE NOCASE",
+        status: "q.status",
+        validUntil: "COALESCE(q.valid_until, '')",
+        grandTotal: "q.grand_total",
+        updated: "q.updated_at",
+        created: "q.created_at",
+      },
+      "updated",
+    );
+    const rows = this.all(
+      `SELECT q.* FROM crm_quotes q WHERE ${clause} ORDER BY ${order}, q.created_at DESC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      (page - 1) * limit,
+    );
+    return { items: rows.map((row) => this.decorateQuote(row)), total, page, limit, hasMore: page * limit < total };
+  }
+
+  getQuote(workspaceId: string, id: string, actor: CrmActor): CrmQuote {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Quote not found in this workspace.");
+    this.syncExpiredQuotes(workspaceId, this.now());
+    return this.decorateQuote(this.quoteRowHome(workspaceId, id)!);
+  }
+
+  saveQuote(workspaceId: string, id: string | null, payload: Record<string, unknown>, actor: CrmActor): CrmQuote {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    if (actor.kind !== "person" && payload.ownerId !== undefined) {
+      throw new CrmError(403, "Agents and workers cannot change quote owners.");
+    }
+    const existingRow = id ? this.quoteRowHome(workspaceId, id) : null;
+    if (id && !existingRow) throw new CrmError(404, "Quote not found in this workspace.");
+    const existing = existingRow ? this.decorateQuote(existingRow) : null;
+    const existingItems = existing?.items.map((item) => ({
+      productId: item.productId,
+      name: item.name,
+      quantity: item.quantity,
+      unitPrice: formatMinorInput(item.unitPrice),
+      discountType: item.discountType,
+      discountValue: item.discountType === "percent" ? String(item.discountValue) : formatMinorInput(item.discountValue),
+      taxRate: String(item.taxRate),
+    })) ?? [];
+    const merged = {
+      number: payload.number !== undefined ? payload.number : payload.quoteNumber !== undefined ? payload.quoteNumber : existing?.number ?? null,
+      subject: payload.subject !== undefined ? payload.subject : payload.title !== undefined ? payload.title : existing?.subject ?? "",
+      dealId: payload.dealId !== undefined ? payload.dealId : payload.leadId !== undefined ? payload.leadId : existing?.dealId ?? null,
+      contactId: payload.contactId !== undefined ? payload.contactId : payload.personId !== undefined ? payload.personId : existing?.contactId ?? null,
+      companyId: payload.companyId !== undefined ? payload.companyId : existing?.companyId ?? null,
+      ownerId: payload.ownerId !== undefined ? payload.ownerId : existing?.ownerId ?? (actor.kind === "person" ? actor.id : null),
+      billingAddress: payload.billingAddress !== undefined ? payload.billingAddress : existing?.billingAddress ?? "",
+      shippingAddress: payload.shippingAddress !== undefined ? payload.shippingAddress : existing?.shippingAddress ?? "",
+      description: payload.description !== undefined ? payload.description : existing?.description ?? "",
+      notes: payload.notes !== undefined ? payload.notes : existing?.notes ?? "",
+      validUntil: payload.validUntil !== undefined ? payload.validUntil : existing?.validUntil ?? null,
+      currency: payload.currency !== undefined ? payload.currency : existing?.currency ?? CRM_DEFAULT_CURRENCY,
+      items: payload.items !== undefined ? payload.items : existingItems,
+      adjustment: payload.adjustment !== undefined ? payload.adjustment : existing ? formatSignedMinorInput(existing.adjustment) : "0",
+    };
+    const checked = validateQuoteInput(merged);
+    if (!checked.ok) throw new CrmError(400, Object.values(checked.errors)[0] ?? "Check the quote details.", checked.errors);
+    const value = checked.value;
+    if (value.dealId && !this.dealRowHome(workspaceId, value.dealId)) {
+      throw new CrmError(400, "Choose a lead in this workspace.", { dealId: "Lead not found." });
+    }
+    if (value.contactId && !this.contactRowVisible(workspaceId, value.contactId)) {
+      throw new CrmError(400, "Choose a person in this workspace.", { contactId: "Person not found." });
+    }
+    if (value.companyId && !this.companyRowVisible(workspaceId, value.companyId)) {
+      throw new CrmError(400, "Choose a company in this workspace.", { companyId: "Company not found." });
+    }
+    for (const item of value.items) {
+      if (item.productId && !this.productRow(workspaceId, item.productId)) {
+        throw new CrmError(400, "Choose a product in this workspace.", { items: "A line item product was not found." });
+      }
+    }
+    let number = value.number;
+    if (number) {
+      const duplicate = this.get(
+        "SELECT id FROM crm_quotes WHERE workspace_id = ? AND lower(number) = lower(?) AND id <> ?",
+        workspaceId,
+        number,
+        id ?? "",
+      );
+      if (duplicate) throw new CrmError(409, "A quote with this number already exists.", { number: "This quote number is already in use." });
+    } else if (existing?.number) {
+      number = existing.number;
+    } else {
+      number = this.nextQuoteNumber(workspaceId);
+    }
+    const movedBack = existing !== null && existing.status !== "draft";
+    const status: CrmQuoteStatus = "draft";
+    const at = this.now();
+    let quoteId: string;
+    if (existing) {
+      quoteId = existing.id;
+      this.run(
+        `UPDATE crm_quotes SET number = ?, subject = ?, title = ?, deal_id = ?, contact_id = ?, company_id = ?, owner_id = ?, status = ?, currency = ?, billing_address = ?, shipping_address = ?, description = ?, notes = ?, valid_until = ?, subtotal = ?, discount_total = ?, tax_total = ?, adjustment = ?, grand_total = ?, total = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?`,
+        number,
+        value.subject,
+        value.subject,
+        value.dealId,
+        value.contactId,
+        value.companyId,
+        value.ownerId,
+        status,
+        value.currency,
+        value.billingAddress,
+        value.shippingAddress,
+        value.description,
+        value.notes,
+        value.validUntil,
+        value.subtotal,
+        value.discount,
+        value.tax,
+        value.adjustment,
+        value.grandTotal,
+        value.grandTotal,
+        actor.id,
+        at,
+        quoteId,
+        workspaceId,
+      );
+      this.audit(workspaceId, movedBack ? "quote_revision" : "update", "quote", quoteId, actor, movedBack ? `Edited ${value.subject} and moved it back to draft from ${existing.status}` : `Updated ${value.subject}`);
+    } else {
+      quoteId = randomUUID();
+      this.run(
+        `INSERT INTO crm_quotes (id, workspace_id, number, subject, title, deal_id, contact_id, company_id, owner_id, status, currency, billing_address, shipping_address, description, notes, valid_until, subtotal, discount_total, tax_total, adjustment, grand_total, total, created_by, updated_by, created_at, updated_at, revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        quoteId,
+        workspaceId,
+        number,
+        value.subject,
+        value.subject,
+        value.dealId,
+        value.contactId,
+        value.companyId,
+        value.ownerId,
+        status,
+        value.currency,
+        value.billingAddress,
+        value.shippingAddress,
+        value.description,
+        value.notes,
+        value.validUntil,
+        value.subtotal,
+        value.discount,
+        value.tax,
+        value.adjustment,
+        value.grandTotal,
+        value.grandTotal,
+        actor.id,
+        actor.id,
+        at,
+        at,
+      );
+      this.audit(workspaceId, "create", "quote", quoteId, actor, `Added ${value.subject}`);
+    }
+    this.run("DELETE FROM crm_quote_items WHERE workspace_id = ? AND quote_id = ?", workspaceId, quoteId);
+    value.items.forEach((item, position) => {
+      this.run(
+        "INSERT INTO crm_quote_items (id, workspace_id, quote_id, product_id, description, name, quantity, unit_price, total, position, discount_type, discount_value, discount_amount, tax_rate, tax_amount, line_total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        randomUUID(),
+        workspaceId,
+        quoteId,
+        item.productId,
+        item.name,
+        item.name,
+        item.quantity,
+        item.unitPrice,
+        item.lineTotal,
+        position,
+        item.discountType,
+        item.discountValue,
+        item.discountAmount,
+        item.taxRate,
+        item.taxAmount,
+        item.lineTotal,
+      );
+    });
+    return this.decorateQuote(this.quoteRowHome(workspaceId, quoteId)!);
+  }
+
+  setQuoteStatus(workspaceId: string, id: string, statusRaw: unknown, actor: CrmActor): CrmQuote {
+    requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Quote not found in this workspace.");
+    const status = quoteStatusOf(statusRaw);
+    if (!status) throw new CrmError(400, "Choose a valid quote status.", { status: "Choose draft, sent, accepted, rejected or expired." });
+    const existing = this.decorateQuote(row);
+    if (existing.status === status) return existing;
+    const at = this.now();
+    this.run(
+      "UPDATE crm_quotes SET status = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?",
+      status,
+      actor.id,
+      at,
+      id,
+      workspaceId,
+    );
+    this.audit(workspaceId, "status", "quote", id, actor, `${existing.status} → ${status}`);
+    return this.decorateQuote(this.quoteRowHome(workspaceId, id)!);
+  }
+
+  removeQuote(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
+    requireActor(actor);
+    requireAdmin(actor, "delete quotes");
+    this.ensureWorkspace(workspaceId, actor);
+    const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Quote not found in this workspace.");
+    const at = this.now();
+    this.run(
+      "UPDATE crm_quotes SET deleted_at = ?, updated_by = ?, updated_at = ?, revision = revision + 1 WHERE id = ? AND workspace_id = ?",
+      at,
+      actor.id,
+      at,
+      id,
+      workspaceId,
+    );
+    this.audit(workspaceId, "archive", "quote", id, actor, `Archived ${str(row.number) || str(row.subject)}`);
+    return { ok: true };
+  }
+
+  quotePdf(workspaceId: string, id: string, actor: CrmActor, workspaceName?: string): { filename: string; mime: string; bytes: Uint8Array } {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    this.syncExpiredQuotes(workspaceId, this.now());
+    const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
+    if (!row) throw new CrmError(404, "Quote not found in this workspace.");
+    const quote = this.decorateQuote(row);
+    const contactRow = quote.contactId
+      ? this.contactRowVisible(workspaceId, quote.contactId) ?? this.contactRowHome(workspaceId, quote.contactId)
+      : null;
+    let contact = null;
+    if (contactRow) {
+      const detail = this.decorateContact(rowToContact(contactRow));
+      contact = {
+        name: contactDisplayName(detail),
+        email: detail.email,
+        phone: detail.phones[0] ?? "",
+        address: [detail.address, detail.city, detail.state, detail.postcode, detail.country].filter(Boolean).join(", "),
+      };
+    }
+    const bytes = buildQuotePdf({
+      workspaceName: (workspaceName ?? "").trim() || workspaceId,
+      quote,
+      contact,
+      generatedAt: this.now(),
+    });
+    const safeNumber = (quote.number || quote.id).replace(/[^A-Za-z0-9._-]+/g, "-");
+    return { filename: `quote-${safeNumber}.pdf`, mime: "application/pdf", bytes };
   }
 
   listPipelines(workspaceId: string): CrmPipeline[] {

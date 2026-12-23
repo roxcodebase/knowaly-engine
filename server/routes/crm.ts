@@ -89,6 +89,9 @@ function listQuery(ctx: RouteContext): CrmListQuery {
     to: read("to"),
     creatorId: read("creatorId"),
     completed: read("completed"),
+    warehouseId: read("warehouseId"),
+    productId: read("productId"),
+    dealId: read("dealId"),
   };
 }
 
@@ -571,6 +574,151 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           return;
         }
         ctx.json(res, 200, manager.removeFile(workspaceFrom(ctx), id, actor));
+        return;
+      }
+
+      // Products
+      if (path === "/api/crm/products") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listProducts(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const product = manager.saveProduct(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, product });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/products/")) {
+        const id = itemId(path, "/api/crm/products");
+        if (!id) throw new CrmError(404, "Product not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { product: manager.getProduct(workspaceId, id, actor) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const product = manager.saveProduct(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, product });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeProduct(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Warehouses
+      if (path === "/api/crm/warehouses") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listWarehouses(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const warehouse = manager.saveWarehouse(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, warehouse });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/warehouses/")) {
+        const id = itemId(path, "/api/crm/warehouses");
+        if (!id) throw new CrmError(404, "Warehouse not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { warehouse: manager.getWarehouse(workspaceId, id, actor) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx);
+          const warehouse = manager.saveWarehouse(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, warehouse });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeWarehouse(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+
+      // Quotes
+      if (path === "/api/crm/quotes") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { list: manager.listQuotes(workspaceId, listQuery(ctx), actor) });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx, 256 * 1024);
+          const quote = manager.saveQuote(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, quote });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/quotes/")) {
+        const rest = path.slice("/api/crm/quotes/".length);
+        if (rest.endsWith("/status")) {
+          const id = rest.slice(0, -"/status".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Quote not found.");
+          if (method !== "POST") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const payload = await body(ctx);
+          const quote = manager.setQuoteStatus(workspaceFrom(ctx), id, payload.status, actor);
+          ctx.json(res, 200, { ok: true, quote });
+          return;
+        }
+        if (rest.endsWith("/pdf")) {
+          const id = rest.slice(0, -"/pdf".length);
+          if (!isCrmId(id) || id.includes("/")) throw new CrmError(404, "Quote not found.");
+          if (method !== "GET") {
+            ctx.json(res, 405, { error: "Method not allowed." });
+            return;
+          }
+          const workspaceId = workspaceFrom(ctx);
+          const workspaceName = ctx.url.searchParams.get("workspaceName") ?? undefined;
+          const pdf = manager.quotePdf(workspaceId, id, actor, workspaceName);
+          ctx.json(res, 200, {
+            ok: true,
+            filename: pdf.filename,
+            mime: pdf.mime,
+            dataBase64: Buffer.from(pdf.bytes).toString("base64"),
+          });
+          return;
+        }
+        const id = itemId(path, "/api/crm/quotes");
+        if (!id) throw new CrmError(404, "Quote not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { quote: manager.getQuote(workspaceId, id, actor) });
+          return;
+        }
+        if (method === "PATCH") {
+          const payload = await body(ctx, 256 * 1024);
+          const quote = manager.saveQuote(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, quote });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeQuote(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
         return;
       }
 
