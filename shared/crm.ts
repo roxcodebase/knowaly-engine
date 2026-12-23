@@ -3,7 +3,7 @@
 
 export const CRM_DEFAULT_WORKSPACE = "default";
 export const CRM_EXPORT_FORMAT = "knowaly-crm";
-export const CRM_SCHEMA_VERSION = 5;
+export const CRM_SCHEMA_VERSION = 6;
 export const CRM_DEFAULT_CURRENCY = "ZAR";
 export const CRM_PAGE_SIZE = 50;
 export const CRM_MAX_PAGE_SIZE = 100;
@@ -128,6 +128,7 @@ export type CrmContactMethod = {
 };
 
 export type CrmContact = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   scope: CrmScope;
@@ -157,6 +158,7 @@ export type CrmContact = {
 };
 
 export type CrmCompany = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   scope: CrmScope;
@@ -205,6 +207,7 @@ export type CrmPipeline = {
 };
 
 export type CrmDeal = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   title: string;
@@ -451,6 +454,7 @@ export type CrmMailAccountStatus = {
   connected: boolean;
   accounts: string[];
   error?: string;
+  syncIntervalMinutes?: number;
 };
 
 export type CrmCampaignRecipient = {
@@ -595,6 +599,7 @@ export type CrmProductStock = {
 };
 
 export type CrmProduct = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   name: string;
@@ -678,6 +683,7 @@ export type CrmQuoteItem = CrmQuoteItemComputed & {
 };
 
 export type CrmQuote = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   number: string;
@@ -710,6 +716,7 @@ export type CrmQuote = {
 };
 
 export type CrmActivity = {
+  attributes?: Record<string, string>;
   id: string;
   workspaceId: string;
   kind: CrmActivityKind;
@@ -2519,4 +2526,359 @@ export type CrmSearchResult = {
   targetType?: "contact" | "company" | "deal";
   title: string;
   subtitle: string;
+};
+
+
+// ---- A8: custom attributes, permission grid, roles, groups and settings ----
+
+export const CRM_ATTRIBUTE_ENTITIES = [
+  "lead",
+  "person",
+  "organisation",
+  "product",
+  "quote",
+  "activity",
+] as const;
+export type CrmAttributeEntity = (typeof CRM_ATTRIBUTE_ENTITIES)[number];
+export const CRM_ATTRIBUTE_TYPES = [
+  "text",
+  "longtext",
+  "email",
+  "phone",
+  "number",
+  "price",
+  "date",
+  "datetime",
+  "time",
+  "boolean",
+  "select",
+  "multiselect",
+  "checklist",
+  "lookup",
+  "file",
+] as const;
+export type CrmAttributeType = (typeof CRM_ATTRIBUTE_TYPES)[number];
+export type CrmAttribute = {
+  id: string;
+  workspaceId: string;
+  entity: CrmAttributeEntity;
+  label: string;
+  key: string;
+  type: CrmAttributeType;
+  options: string[];
+  lookupEntity: CrmAttributeEntity | null;
+  required: boolean;
+  defaultValue: string;
+  position: number;
+  showInTable: boolean;
+  createdBy: string;
+  updatedBy: string;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt: number | null;
+};
+export type CrmAttributeInput = {
+  entity: CrmAttributeEntity;
+  label: string;
+  key: string;
+  type: CrmAttributeType;
+  options: string[];
+  lookupEntity: CrmAttributeEntity | null;
+  required: boolean;
+  defaultValue: string;
+  position: number;
+  showInTable: boolean;
+};
+
+export function crmAttributeRecordType(entity: CrmAttributeEntity): string {
+  return entity === "lead"
+    ? "deal"
+    : entity === "person"
+      ? "contact"
+      : entity === "organisation"
+        ? "company"
+        : entity;
+}
+
+export function crmEntityForRecordType(recordType: string): CrmAttributeEntity | null {
+  return recordType === "deal"
+    ? "lead"
+    : recordType === "contact"
+      ? "person"
+      : recordType === "company"
+        ? "organisation"
+        : (CRM_ATTRIBUTE_ENTITIES as readonly string[]).includes(recordType)
+          ? (recordType as CrmAttributeEntity)
+          : null;
+}
+
+export function crmAttributeTypeNeedsOptions(type: CrmAttributeType): boolean {
+  return type === "select" || type === "multiselect" || type === "checklist";
+}
+
+export function crmAttributeOptionList(value: unknown): string[] {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(/[\n,;]/)
+      : [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const text = entry.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out.slice(0, 100);
+}
+
+export function crmAttributeValueIsEmpty(value: string | null | undefined): boolean {
+  if (value === null || value === undefined) return true;
+  const text = String(value).trim();
+  return !text || text === "[]" || text === "null";
+}
+
+export function validateCrmAttributeValue(
+  type: CrmAttributeType,
+  raw: unknown,
+  options: readonly string[] = [],
+): { ok: true; value: string } | { ok: false; error: string } {
+  const empty = raw === null || raw === undefined || raw === "";
+  if (empty) return { ok: true, value: "" };
+  const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
+  const text = (limit: number, label: string) => {
+    if (typeof raw !== "string" && typeof raw !== "number") return fail(`${label} must be text.`);
+    const value = String(raw).trim();
+    if (value.length > limit) return fail(`${label} is too long.`);
+    return { ok: true as const, value };
+  };
+  if (type === "text" || type === "longtext") {
+    if (typeof raw !== "string" && typeof raw !== "number") return fail("Enter text.");
+    const value = type === "text" ? String(raw).replace(/\s+/g, " ").trim() : String(raw).trim();
+    const max = type === "text" ? CRM_MAX_TEXT_CHARS : 20000;
+    if (value.length > max) return fail(`Value must be at most ${max} characters.`);
+    return { ok: true, value };
+  }
+  if (type === "email") {
+    if (typeof raw !== "string") return fail("Enter a valid email address.");
+    const email = normalizeEmail(raw);
+    if (!isValidEmail(email)) return fail("Enter a valid email address.");
+    return { ok: true, value: email };
+  }
+  if (type === "phone") {
+    const checked = text(CRM_MAX_PHONE_CHARS, "Phone");
+    if (!checked.ok) return checked;
+    if (!/[0-9]/u.test(checked.value) || !/^[0-9+()\-.\s]+$/u.test(checked.value)) return fail("Enter a valid phone number.");
+    return checked;
+  }
+  if (type === "number") {
+    if (typeof raw === "boolean") return fail("Enter a number.");
+    const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+    if (!Number.isFinite(n)) return fail("Enter a number.");
+    if (Math.abs(n) > 1e15) return fail("That number is too large.");
+    return { ok: true, value: String(n) };
+  }
+  if (type === "price") {
+    if (typeof raw === "boolean") return fail("Enter a price.");
+    const n = typeof raw === "number" ? raw : Number(String(raw).replace(/,/g, "").trim());
+    if (!Number.isFinite(n) || n < 0) return fail("Enter a price of zero or more.");
+    return { ok: true, value: String(Math.round(n * 100) / 100) };
+  }
+  if (type === "date") {
+    const date = normalizeDate(raw);
+    if (!date) return fail("Enter a valid date, for example 2026-12-31.");
+    return { ok: true, value: date };
+  }
+  if (type === "datetime") {
+    const ms = typeof raw === "number" ? raw : Date.parse(String(raw));
+    if (!Number.isFinite(ms)) return fail("Enter a valid date and time.");
+    return { ok: true, value: new Date(ms).toISOString() };
+  }
+  if (type === "time") {
+    if (typeof raw !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/u.test(raw.trim())) return fail("Enter a time as HH:MM.");
+    return { ok: true, value: raw.trim() };
+  }
+  if (type === "boolean") {
+    if (raw === true || raw === "true" || raw === 1 || raw === "1") return { ok: true, value: "true" };
+    if (raw === false || raw === "false" || raw === 0 || raw === "0") return { ok: true, value: "false" };
+    return fail("Choose true or false.");
+  }
+  if (type === "select") {
+    if (typeof raw !== "string") return fail("Choose one of the options.");
+    const value = raw.trim();
+    if (!options.includes(value)) return fail("Choose one of the options.");
+    return { ok: true, value };
+  }
+  if (type === "multiselect" || type === "checklist") {
+    let items: unknown[];
+    if (Array.isArray(raw)) items = raw;
+    else if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) return { ok: true, value: "" };
+      if (trimmed.startsWith("[")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          items = Array.isArray(parsed) ? parsed : [trimmed];
+        } catch {
+          return fail("Choose valid options.");
+        }
+      } else items = trimmed.split(/[,;\n]/);
+    } else return fail("Choose options from the list.");
+    const picked: string[] = [];
+    for (const item of items) {
+      if (typeof item !== "string") return fail("Choose options from the list.");
+      const value = item.trim();
+      if (!value) continue;
+      if (!options.includes(value)) return fail("Choose options from the list.");
+      if (!picked.includes(value)) picked.push(value);
+    }
+    return { ok: true, value: picked.length ? JSON.stringify(picked) : "" };
+  }
+  if (type === "lookup") {
+    if (typeof raw !== "string" || !isCrmId(raw.trim())) return fail("Choose a linked record.");
+    return { ok: true, value: raw.trim() };
+  }
+  if (type === "file") {
+    const checked = text(500, "File");
+    if (!checked.ok) return checked;
+    if (/[\u0000-\u001f]/u.test(checked.value)) return fail("That file reference is not valid.");
+    return checked;
+  }
+  return fail("Choose a valid attribute type.");
+}
+
+export function validateCrmAttributeInput(
+  raw: Record<string, unknown>,
+): { ok: true; value: CrmAttributeInput } | { ok: false; errors: Record<string, string> } {
+  const errors: Record<string, string> = {};
+  const entity = (CRM_ATTRIBUTE_ENTITIES as readonly string[]).includes(String(raw.entity))
+    ? (raw.entity as CrmAttributeEntity)
+    : null;
+  if (!entity) errors.entity = "Choose a CRM record type.";
+  const labelRaw = raw.label !== undefined ? raw.label : raw.name;
+  const label = typeof labelRaw === "string" ? labelRaw.replace(/\s+/g, " ").trim() : "";
+  if (!label) errors.label = "Add an attribute label.";
+  if (label.length > CRM_MAX_NAME_CHARS) errors.label = "The label is too long.";
+  const keyRaw = raw.key !== undefined ? raw.key : raw.code;
+  const key = typeof keyRaw === "string" ? keyRaw.trim().toLowerCase() : "";
+  if (!/^[a-z][a-z0-9_]{0,40}$/u.test(key)) errors.key = "Use a lowercase key such as lead_score, starting with a letter.";
+  const type = (CRM_ATTRIBUTE_TYPES as readonly string[]).includes(String(raw.type))
+    ? (raw.type as CrmAttributeType)
+    : null;
+  if (!type) errors.type = "Choose an attribute type.";
+  const options = type && crmAttributeTypeNeedsOptions(type) ? crmAttributeOptionList(raw.options) : [];
+  if (type && crmAttributeTypeNeedsOptions(type) && options.length === 0) errors.options = "Add at least one option.";
+  let lookupEntity: CrmAttributeEntity | null = null;
+  if (type === "lookup") {
+    if ((CRM_ATTRIBUTE_ENTITIES as readonly string[]).includes(String(raw.lookupEntity))) lookupEntity = raw.lookupEntity as CrmAttributeEntity;
+    else errors.lookupEntity = "Choose the record type this attribute looks up.";
+  }
+  const required = raw.required === true || raw.required === "true" || raw.required === 1 || raw.required === "1";
+  const showInTable = raw.showInTable === true || raw.showInTable === "true" || raw.showInTable === 1 || raw.showInTable === "1";
+  const positionRaw = raw.position === undefined || raw.position === null || raw.position === "" ? 0 : Number(raw.position);
+  const position = Number.isFinite(positionRaw) ? Math.trunc(positionRaw) : NaN;
+  if (!Number.isInteger(position) || position < 0 || position > 10000) errors.position = "Order must be a whole number from 0 to 10000.";
+  let defaultValue = "";
+  if (type && raw.defaultValue !== undefined && raw.defaultValue !== null && raw.defaultValue !== "") {
+    const checkedDefault = validateCrmAttributeValue(type, raw.defaultValue, options);
+    if (!checkedDefault.ok) errors.defaultValue = `Default value: ${checkedDefault.error}`;
+    else defaultValue = checkedDefault.value;
+  }
+  if (Object.keys(errors).length || !entity || !type) return { ok: false, errors };
+  return { ok: true, value: { entity, label, key, type, options, lookupEntity, required, defaultValue, position, showInTable } };
+}
+
+export const CRM_PERMISSION_ENTITIES = [
+  { key: "leads", label: "Leads" },
+  { key: "persons", label: "Persons" },
+  { key: "organisations", label: "Organisations" },
+  { key: "activities", label: "Activities" },
+  { key: "products", label: "Products" },
+  { key: "warehouses", label: "Warehouses" },
+  { key: "quotes", label: "Quotes" },
+  { key: "mail", label: "Mail" },
+  { key: "templates", label: "Templates" },
+  { key: "campaigns", label: "Campaigns" },
+  { key: "settings", label: "Settings" },
+] as const;
+export type CrmPermissionEntity = (typeof CRM_PERMISSION_ENTITIES)[number]["key"];
+export const CRM_PERMISSION_ACTIONS = ["view", "create", "edit", "delete", "export"] as const;
+export type CrmPermissionAction = (typeof CRM_PERMISSION_ACTIONS)[number];
+export const CRM_PERMISSION_EXTRAS = [
+  { key: "campaigns.send", label: "Send campaigns" },
+  { key: "settings.change", label: "Change settings" },
+] as const;
+export const CRM_ALL_PERMISSION_KEYS: readonly string[] = [
+  ...CRM_PERMISSION_ENTITIES.flatMap((entity) => CRM_PERMISSION_ACTIONS.map((action) => `${entity.key}.${action}`)),
+  ...CRM_PERMISSION_EXTRAS.map((extra) => extra.key),
+];
+export function normalizeCrmPermissionKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && CRM_ALL_PERMISSION_KEYS.includes(item) && !out.includes(item)) out.push(item);
+  }
+  return out;
+}
+export function fullCrmPermissionKeys(): string[] {
+  return [...CRM_ALL_PERMISSION_KEYS];
+}
+export function legacyMemberPermissionKeys(): string[] {
+  return [
+    "leads.view", "leads.create", "leads.edit",
+    "persons.view", "persons.create", "persons.edit",
+    "organisations.view", "organisations.create", "organisations.edit",
+    "activities.view", "activities.create", "activities.edit", "activities.delete",
+    "products.view", "products.create", "products.edit",
+    "warehouses.view", "warehouses.create", "warehouses.edit",
+    "quotes.view", "quotes.create", "quotes.edit",
+    "mail.view", "mail.create", "mail.edit",
+    "templates.view", "templates.create", "templates.edit", "templates.delete",
+    "campaigns.view", "campaigns.create", "campaigns.edit", "campaigns.delete", "campaigns.send",
+    "settings.view",
+  ];
+}
+export function crmHasPermission(keys: readonly string[], key: string): boolean {
+  return keys.includes(key);
+}
+
+export type CrmRole = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  memberIds: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+export type CrmGroup = {
+  id: string;
+  workspaceId: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  memberIds: string[];
+  createdAt: number;
+  updatedAt: number;
+};
+export type CrmEffectivePermissions = {
+  userId: string;
+  baseRole: string;
+  full: boolean;
+  source: "owner" | "admin" | "role-group" | "legacy";
+  role: { id: string; name: string; permissions: string[] } | null;
+  groups: Array<{ id: string; name: string; permissions: string[] }>;
+  permissions: string[];
+};
+export type CrmSettings = {
+  workspaceId: string;
+  defaultPipelineId: string;
+  defaultRottenDays: number;
+  defaultQuoteTaxRate: number;
+  quotePrefix: string;
+  quoteNextNumber: number;
+  defaultTemplateId: string;
+  campaignDailyCap: number;
+  mailSyncIntervalMinutes: number;
+  updatedAt: number;
 };

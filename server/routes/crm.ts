@@ -176,6 +176,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
 
     const actor = deps.actorFor ? deps.actorFor(auth) : actorFor(auth);
     try {
+      manager.checkRoutePermission(workspaceFrom(ctx), method, path, actor, ctx.url.searchParams);
       if (path === "/api/crm" || path === "/api/crm/") {
         if (method === "GET") {
           const workspaceId = workspaceFrom(ctx);
@@ -228,6 +229,102 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         const workspaceId = workspaceFrom(ctx);
         const payload = await body(ctx);
         ctx.json(res, 200, manager.markNotificationsRead(workspaceId, actor, payload.ids));
+        return;
+      }
+
+      // A8: custom attributes, roles, groups and general settings
+      if (path === "/api/crm/settings") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          ctx.json(res, 200, { settings: manager.getSettings(workspaceId, actor) });
+          return;
+        }
+        if (method === "PUT" || method === "PATCH") {
+          const payload = await body(ctx);
+          const settings = manager.saveSettings(workspaceId, payload, actor);
+          ctx.json(res, 200, { ok: true, settings });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/permissions") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const result = manager.listEffectivePermissions(workspaceId, actor, ctx.url.searchParams.get("userId") ?? undefined);
+        ctx.json(res, 200, { permissions: result.items, total: result.total });
+        return;
+      }
+      if (path === "/api/crm/attributes") {
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "GET") {
+          const entity = ctx.url.searchParams.get("entity") ?? undefined;
+          const result = manager.listAttributes(workspaceId, { entity }, actor);
+          ctx.json(res, 200, { attributes: result.items, total: result.total });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const attribute = manager.saveAttribute(workspaceId, null, payload, actor);
+          ctx.json(res, 201, { ok: true, attribute });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/attributes/")) {
+        const id = itemId(path, "/api/crm/attributes");
+        if (!id) throw new CrmError(404, "Attribute not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "PATCH" || method === "PUT") {
+          const payload = await body(ctx);
+          const attribute = manager.saveAttribute(workspaceId, id, payload, actor);
+          ctx.json(res, 200, { ok: true, attribute });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, manager.removeAttribute(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path === "/api/crm/roles" || path === "/api/crm/groups") {
+        const workspaceId = workspaceFrom(ctx);
+        const isRole = path.endsWith("/roles");
+        if (method === "GET") {
+          const result = isRole ? manager.listRoles(workspaceId, actor) : manager.listGroups(workspaceId, actor);
+          ctx.json(res, 200, isRole ? { roles: result.items, total: result.total } : { groups: result.items, total: result.total });
+          return;
+        }
+        if (method === "POST") {
+          const payload = await body(ctx);
+          const saved = isRole ? manager.saveRole(workspaceId, null, payload, actor) : manager.saveGroup(workspaceId, null, payload, actor);
+          ctx.json(res, 201, isRole ? { ok: true, role: saved } : { ok: true, group: saved });
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
+        return;
+      }
+      if (path.startsWith("/api/crm/roles/") || path.startsWith("/api/crm/groups/")) {
+        const isRole = path.startsWith("/api/crm/roles/");
+        const id = itemId(path, isRole ? "/api/crm/roles" : "/api/crm/groups");
+        if (!id) throw new CrmError(404, isRole ? "Role not found." : "Group not found.");
+        const workspaceId = workspaceFrom(ctx);
+        if (method === "PATCH" || method === "PUT") {
+          const payload = await body(ctx);
+          const saved = isRole ? manager.saveRole(workspaceId, id, payload, actor) : manager.saveGroup(workspaceId, id, payload, actor);
+          ctx.json(res, 200, isRole ? { ok: true, role: saved } : { ok: true, group: saved });
+          return;
+        }
+        if (method === "DELETE") {
+          ctx.json(res, 200, isRole ? manager.removeRole(workspaceId, id, actor) : manager.removeGroup(workspaceId, id, actor));
+          return;
+        }
+        ctx.json(res, 405, { error: "Method not allowed." });
         return;
       }
 
