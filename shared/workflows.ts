@@ -385,6 +385,8 @@ export type WorkflowInput = Readonly<{
   nodes?: unknown;
   edges?: unknown;
   viewport?: unknown;
+  /** Workspace that owns this Flow; omitted means the legacy local workspace. */
+  workspaceId?: unknown;
 }>;
 
 export type WorkflowRunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";

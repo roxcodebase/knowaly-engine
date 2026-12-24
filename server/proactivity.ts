@@ -85,6 +85,8 @@ export interface ProactivityCrmDeps {
   targets(userId: string): ProactivityCrmTarget[];
   /** Delivers plain text into that chat only. Returns false when it could not be sent. */
   deliver(target: ProactivityCrmTarget, text: string, candidate: ProactivityCrmNudge): boolean;
+  /** Plain-text delivery for workspace summaries that use the same caps and quiet hours. */
+  deliverText?(target: ProactivityCrmTarget, text: string): boolean;
 }
 
 export interface ProactivityCrmDelivery {
@@ -534,6 +536,128 @@ export class ProactivityManager {
       }
     }
     return deliveries;
+  }
+
+  /**
+   * Delivers one workspace summary through the same quiet hours, daily caps,
+   * global pause and proactivity ledger as CRM news. The workspace's CRM
+   * proactivity settings and the Worker's own policy must both allow it.
+   */
+  deliverWorkspaceSummary(
+    workspaceId: string,
+    userId: string,
+    key: string,
+    text: string,
+    now = this.now(),
+  ): { delivered: boolean; reason?: string; botId?: string; threadId?: string; action?: ProactivityAction } {
+    const deps = this.options.crm;
+    if (!deps) return { delivered: false, reason: "proactivity-unavailable" };
+    let enabled = false;
+    try {
+      enabled = deps.enabled();
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) return { delivered: false, reason: "gate-off" };
+    const settings = this.crmStore.get(workspaceId);
+    if (!settings.enabled) return { delivered: false, reason: "off" };
+    const timeZone = this.timeZone();
+    const day = localDayKey(now, timeZone);
+    let ledger = this.ledger;
+    if (crmNudgeAlreadySent(ledger, day, key)) return { delivered: false, reason: "already-sent" };
+    const targets = deps.targets(userId);
+    if (!targets.length) return { delivered: false, reason: "no-target" };
+    let reason = "quiet-hours-or-cap";
+    for (const target of targets) {
+      const policy = this.policyOf(target.botId);
+      if (!policy.enabled) {
+        reason = "off";
+        continue;
+      }
+      const usage = usageForDay(this.botLedgerFor(ledger, target.botId), day);
+      const componentGate = proactivityGate(policy, {
+        now,
+        timeZone,
+        usage,
+        paused: ledger.paused === true,
+      });
+      if (!componentGate.allowed) {
+        reason = componentGate.reason ?? "quiet-hours-or-cap";
+        continue;
+      }
+      const workspacePolicy: ProactivityPolicy = {
+        enabled: true,
+        actions: { ideas: true, askingForIdeas: false, questions: false, nextSteps: true },
+        quietHours: settings.quietHours,
+        maxMessagesPerDay: settings.maxMessagesPerDay,
+        maxQuestionsPerDay: settings.maxQuestionsPerDay,
+        cadenceMinutes: policy.cadenceMinutes,
+        topics: [],
+      };
+      const workspaceGate = proactivityGate(workspacePolicy, {
+        now,
+        timeZone,
+        usage,
+        paused: ledger.paused === true,
+      });
+      if (!workspaceGate.allowed) {
+        reason = workspaceGate.reason ?? "quiet-hours-or-cap";
+        continue;
+      }
+      const action = componentGate.allowedActions.find(
+        (candidateAction) =>
+          candidateAction !== "questions" && workspaceGate.allowedActions.includes(candidateAction),
+      );
+      if (!action) {
+        reason = "message-cap";
+        continue;
+      }
+      const clean = text.trim();
+      if (!clean) return { delivered: false, reason: "nothing-new" };
+      let delivered = false;
+      try {
+        if (deps.deliverText) delivered = deps.deliverText(target, clean);
+        else {
+          delivered = deps.deliver(target, clean, {
+            workspaceId,
+            userId,
+            signal: "followUpDue",
+            leadId: null,
+            recordType: "deal",
+            recordId: "",
+            text: clean,
+            action: { label: "", pluginId: "buzz.crm", pageId: "crm", params: {}, href: "" },
+            occurredAt: now,
+            key,
+          });
+        }
+      } catch {
+        delivered = false;
+      }
+      if (!delivered) {
+        reason = "delivery-failed";
+        continue;
+      }
+      let after = recordProactivityUsage(ledger, target.botId, now, timeZone, action);
+      const botLedger = after.bots[target.botId]!;
+      const nextSlotAt = nextProactivitySlot(policy, now, timeZone, now);
+      after = {
+        ...after,
+        bots: {
+          ...after.bots,
+          [target.botId]: { ...botLedger, lastSlotAt: now, nextSlotAt },
+        },
+      };
+      ledger = recordCrmNudgeSent(after, day, key);
+      this.ledger = ledger;
+      try {
+        this.save();
+      } catch (error) {
+        console.error("proactivity: the usage ledger was not saved", error);
+      }
+      return { delivered: true, botId: target.botId, threadId: target.threadId, action };
+    }
+    return { delivered: false, reason };
   }
 
   private botLedgerFor(ledger: ProactivityLedger, botId: string): ProactivityBotLedger {

@@ -391,10 +391,10 @@ export class WorkflowManager {
 
   // ---------------------------------------------------------------- workflow writes
 
-  private nameTaken(name: string, exceptId?: string): boolean {
+  private nameTaken(name: string, exceptId?: string, workspaceId = "local"): boolean {
     const lower = name.toLowerCase();
     for (const workflow of this.workflows.values()) {
-      if (workflow.id !== exceptId && workflow.name.toLowerCase() === lower) return true;
+      if (workflow.id !== exceptId && workflow.workspaceId === workspaceId && workflow.name.toLowerCase() === lower) return true;
     }
     return false;
   }
@@ -404,13 +404,14 @@ export class WorkflowManager {
     if (!name) throw new WorkflowError(400, typeof input.name === "string" && input.name.trim() ? `Workflow names can be at most ${WORKFLOW_LIMITS.nameChars} characters and cannot hold control characters.` : "Name this workflow.");
     const description = cleanDescription(input.description);
     if (description === undefined && input.description !== undefined) throw new WorkflowError(400, `Descriptions can be at most ${WORKFLOW_LIMITS.descriptionChars} characters.`);
-    if (this.nameTaken(name)) throw new WorkflowError(409, `A workflow named "${name}" already exists. Rename it or edit that workflow instead.`);
+    const workspaceId = typeof input.workspaceId === "string" && input.workspaceId.trim() ? input.workspaceId.trim().slice(0, 128) : "local";
+    if (this.nameTaken(name, undefined, workspaceId)) throw new WorkflowError(409, `A workflow named "${name}" already exists in this workspace. Rename it or edit that workflow instead.`);
     const { graph, problems } = cleanGraph({ nodes: input.nodes, edges: input.edges });
     if (!graph || problems.length) throw new WorkflowError(400, "Fix the workflow graph before saving.", problems);
     const at = this.now();
     const workflow: Workflow = {
       id: `wf_${randomUUID()}`,
-      workspaceId: "local",
+      workspaceId,
       name,
       ...(description ? { description } : {}),
       version: 1,
@@ -441,7 +442,7 @@ export class WorkflowManager {
     if (patch.name !== undefined) {
       const name = cleanName(patch.name);
       if (!name) throw new WorkflowError(400, `Workflow names need 1 to ${WORKFLOW_LIMITS.nameChars} characters and cannot hold control characters.`);
-      if (this.nameTaken(name, id)) throw new WorkflowError(409, `A workflow named "${name}" already exists. Choose another name.`);
+      if (this.nameTaken(name, id, existing.workspaceId)) throw new WorkflowError(409, `A workflow named "${name}" already exists in this workspace. Choose another name.`);
       next.name = name;
     }
     if (patch.description !== undefined) {
