@@ -5588,6 +5588,7 @@ function ensureCrm(): CrmManager | null {
   if (!crm) crm = new CrmManager({
     file: join(DATA_DIR, "crm.db"),
     mail: createCrmMailTransport(emailService),
+    onTrigger: (event) => { workflows?.triggerEvent(event); },
     documentExtractor: async ({ entity, fileName, mime, dataBase64 }) => {
       const bot = store.bots[0];
       if (!bot) return null;
@@ -8832,6 +8833,8 @@ proactivity = new ProactivityManager({ store, routines: () => routines, file: jo
 learning = new LearningManager({ file: join(DATA_DIR, "learning.json"), oldFacts: () => listLearnedFacts() });
 workflows = new WorkflowManager({
   dataDir: DATA_DIR,
+  triggerEnabled: (type) => (type.startsWith("crm.") ? readCrmGate(crmGateOptions()).active : true),
+  triggerSweep: () => (readCrmGate(crmGateOptions()).active ? ensureCrm()?.sweepWorkflowTriggers() ?? [] : []),
   worker: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; },
   createThread: (workerId, title) => store.createTask(workerId, title, false)?.threadId ?? null,
   startTurn: async ({ botId, threadId, prompt, runId }) => { await startTurn(botId, prompt, { threadId, automationSource: "manual", automationRunId: runId }); },

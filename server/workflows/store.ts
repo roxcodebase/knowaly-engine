@@ -21,14 +21,18 @@ export class WorkflowStore {
   readonly dataDir: string;
   readonly workflowsPath: string;
   readonly runsDir: string;
+  readonly triggerEventsPath: string;
   private readonly workflowsFile: OwnedFile;
+  private readonly triggerEventsFile: OwnedFile;
   private readonly runFiles = new Map<string, OwnedFile>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.workflowsPath = join(dataDir, "workflows.json");
     this.runsDir = join(dataDir, "workflow-runs");
+    this.triggerEventsPath = join(dataDir, "workflow-trigger-events.json");
     this.workflowsFile = new OwnedFile(this.workflowsPath, { mode: FILE_MODE });
+    this.triggerEventsFile = new OwnedFile(this.triggerEventsPath, { mode: FILE_MODE });
     mkdirSync(this.runsDir, { recursive: true });
   }
 
@@ -79,6 +83,33 @@ export class WorkflowStore {
 
   saveWorkflows(workflows: Iterable<Workflow>): void {
     this.workflowsFile.write(JSON.stringify({ version: 1, workflows: [...workflows] }));
+  }
+
+  /** Durable trigger receipt map: `${eventId}\u0000${workflowId}` -> run id. */
+  loadTriggerEvents(): Record<string, string> {
+    let text: string;
+    try {
+      text = readFileSync(this.triggerEventsPath, "utf8");
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+      return {};
+    }
+    this.triggerEventsFile.loaded(text);
+    try {
+      const raw = JSON.parse(text) as { runs?: unknown };
+      if (!raw || typeof raw !== "object" || !raw.runs || typeof raw.runs !== "object" || Array.isArray(raw.runs)) return {};
+      const out: Record<string, string> = {};
+      for (const [key, value] of Object.entries(raw.runs as Record<string, unknown>)) {
+        if (typeof value === "string") out[key] = value;
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  saveTriggerEvents(runs: ReadonlyMap<string, string>): void {
+    this.triggerEventsFile.write(JSON.stringify({ version: 1, runs: Object.fromEntries(runs) }));
   }
 
   readRuns(): LoadedRunFile[] {

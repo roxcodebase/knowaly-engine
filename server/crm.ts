@@ -201,6 +201,10 @@ import {
   type CrmWorkspaceExport,
   normalizeCrmPreferences,
 } from "../shared/crm.ts";
+import type { WorkflowTriggerName } from "../shared/workflows.ts";
+import type { WorkflowTriggerEvent } from "./workflows/triggers.ts";
+
+const CRM_TRIGGER_DAY_MS = 86_400_000;
 
 export class CrmError extends Error {
   readonly status: number;
@@ -244,6 +248,8 @@ export interface CrmManagerOptions {
   webformRateLimit?: Partial<{ tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number }>;
   /** Existing engine AI provider for document capture. Absent means manual entry only. */
   documentExtractor?: CrmDocumentExtractor | null;
+  /** Flows trigger sink. Called after CRM writes commit. */
+  onTrigger?: (event: WorkflowTriggerEvent) => void;
 }
 
 type Row = Record<string, unknown>;
@@ -948,6 +954,7 @@ export class CrmManager {
   private readonly webhookSender: CrmWebhookSender;
   private readonly webhookSchedule: (task: () => void, delayMs: number) => void;
   private readonly webformRate: { tokenLimit: number; addressLimit: number; windowMs: number; minFillMs: number };
+  private readonly onTrigger: ((event: WorkflowTriggerEvent) => void) | null;
   private readonly webformAttempts = new Map<string, number[]>();
   private closed = false;
 
@@ -957,6 +964,7 @@ export class CrmManager {
     this.now = options.now ?? Date.now;
     this.mail = options.mail ?? null;
     this.documentExtractor = options.documentExtractor ?? null;
+    this.onTrigger = options.onTrigger ?? null;
     this.webhookSender = options.webhookSender ?? defaultWebhookSender;
     this.webhookSchedule = options.webhookSchedule ?? ((task, delayMs) => {
       const timer = setTimeout(task, delayMs);
@@ -3467,12 +3475,29 @@ export class CrmManager {
     const record = this.dealWebhookRecord(workspaceId, savedDeal);
     if (!existing) {
       this.emitWebhookEvent(workspaceId, "lead.created", record);
+      this.emitCrmTrigger(workspaceId, "crm.lead.created", `lead.created:${savedDeal.id}`, this.dealTriggerPayload(savedDeal, {
+        source: savedDeal.source,
+        amount: savedDeal.amount,
+        currency: savedDeal.currency,
+        createdAt: savedDeal.createdAt,
+      }));
+      if (savedDeal.outcome === "won" || savedDeal.outcome === "lost") {
+        this.emitDealOutcomeTrigger(workspaceId, savedDeal);
+      }
     } else {
       this.emitWebhookEvent(workspaceId, "lead.updated", record);
-      if (existing.stageId !== savedDeal.stageId || existing.pipelineId !== savedDeal.pipelineId) this.emitWebhookEvent(workspaceId, "lead.stage_moved", record);
+      if (existing.stageId !== savedDeal.stageId || existing.pipelineId !== savedDeal.pipelineId) {
+        this.emitWebhookEvent(workspaceId, "lead.stage_moved", record);
+        this.emitCrmTrigger(workspaceId, "crm.lead.stage_moved", `lead.stage_moved:${savedDeal.id}:${savedDeal.revision}`, this.stageMovedPayload(savedDeal, {
+          pipelineId: existing.pipelineId,
+          stageId: existing.stageId,
+          stageName: this.stageName(existing.stageId),
+        }, this.stageName(savedDeal.stageId)));
+      }
       if ((existing.outcome || "") !== savedDeal.outcome) {
         if (savedDeal.outcome === "won") this.emitWebhookEvent(workspaceId, "lead.won", record);
         if (savedDeal.outcome === "lost") this.emitWebhookEvent(workspaceId, "lead.lost", record);
+        if (savedDeal.outcome === "won" || savedDeal.outcome === "lost") this.emitDealOutcomeTrigger(workspaceId, savedDeal);
       }
     }
     return savedDeal;
@@ -3529,9 +3554,15 @@ export class CrmManager {
     const movedDeal = this.decorateDeal(rowToDeal(this.dealRowHome(workspaceId, existing.id)!));
     const movedRecord = this.dealWebhookRecord(workspaceId, movedDeal);
     this.emitWebhookEvent(workspaceId, "lead.stage_moved", movedRecord);
+    this.emitCrmTrigger(workspaceId, "crm.lead.stage_moved", `lead.stage_moved:${movedDeal.id}:${movedDeal.revision}`, this.stageMovedPayload(movedDeal, {
+      pipelineId: existing.pipelineId,
+      stageId: existing.stageId,
+      stageName: this.stageName(existing.stageId),
+    }, stage.name));
     if ((existing.outcome || "") !== movedDeal.outcome) {
       if (movedDeal.outcome === "won") this.emitWebhookEvent(workspaceId, "lead.won", movedRecord);
       if (movedDeal.outcome === "lost") this.emitWebhookEvent(workspaceId, "lead.lost", movedRecord);
+      if (movedDeal.outcome === "won" || movedDeal.outcome === "lost") this.emitDealOutcomeTrigger(workspaceId, movedDeal);
     }
     return movedDeal;
   }
@@ -8064,6 +8095,15 @@ export class CrmManager {
         const emails = new Set<string>([sender, ...event.toAddresses.map((item) => normalizeEmail(item)), ...this.linkedRecipientEmails(workspaceId, links)].filter(Boolean));
         for (const email of emails) this.stopCampaignsForEmail(workspaceId, email, at, event.campaignRecipientId ?? "");
         this.applyReplyToRecords(workspaceId, actor, links, { contactId: event.contactId, dealId: event.dealId, email: sender, subject: event.subject || summary.subject });
+        this.emitCrmTrigger(workspaceId, "crm.mail.reply_received", `mail.reply_received:${event.id}`, this.replyTriggerPayload(workspaceId, event, {
+          replyAt: at,
+          links,
+          mailbox: account,
+          threadKey: event.threadKey || key,
+          messageId: summary.messageId?.trim() || event.messageId,
+          senderEmail: sender,
+          subject: summary.subject || event.subject,
+        }));
       }
       if (matchedEvent) continue;
       const links = this.threadLinksFor(workspaceId, account, key);
@@ -8086,14 +8126,23 @@ export class CrmManager {
         pick("contact"), pick("company"), pick("deal"), pick("quote"), actor.id, at, at,
       );
       const row = this.get("SELECT * FROM crm_email_events WHERE id = ?", eventId);
-      if (row) {
-        const event = rowToMailEvent(row);
-        this.emitWebhookEvent(workspaceId, "mail.reply_received", this.mailWebhookRecord(event));
-      }
+      const inboundEvent = row ? rowToMailEvent(row) : null;
+      if (inboundEvent) this.emitWebhookEvent(workspaceId, "mail.reply_received", this.mailWebhookRecord(inboundEvent));
       replies += 1;
       const emails = new Set<string>([sender, ...linkedEmails].map((item) => normalizeEmail(item)).filter(Boolean));
       for (const email of emails) this.stopCampaignsForEmail(workspaceId, email, at);
       this.applyReplyToRecords(workspaceId, actor, links, { contactId: pick("contact"), dealId: pick("deal"), email: sender, subject: summary.subject });
+      if (inboundEvent) {
+        this.emitCrmTrigger(workspaceId, "crm.mail.reply_received", `mail.reply_received:${inboundEvent.id}`, this.replyTriggerPayload(workspaceId, inboundEvent, {
+          replyAt: at,
+          links,
+          mailbox: account,
+          threadKey: key,
+          messageId,
+          senderEmail: sender,
+          subject: summary.subject,
+        }));
+      }
     }
     return { replies, failures };
   }
@@ -10291,6 +10340,189 @@ export class CrmManager {
       updatedAt: event.updatedAt,
       linkCount: links,
     };
+  }
+
+  private emitDealOutcomeTrigger(workspaceId: string, deal: CrmDeal): void {
+    const extra = {
+      amount: deal.amount,
+      currency: deal.currency,
+      closedAt: deal.closedAt,
+    };
+    if (deal.outcome === "won") {
+      this.emitCrmTrigger(workspaceId, "crm.lead.won", `lead.won:${deal.id}:${deal.revision}`, this.dealTriggerPayload(deal, { wonReason: deal.wonLostReason, ...extra }));
+    } else if (deal.outcome === "lost") {
+      this.emitCrmTrigger(workspaceId, "crm.lead.lost", `lead.lost:${deal.id}:${deal.revision}`, this.dealTriggerPayload(deal, { lostReason: deal.wonLostReason, ...extra }));
+    }
+  }
+
+  private emitCrmTrigger(workspaceId: string, type: WorkflowTriggerName, id: string, payload: Record<string, unknown>): void {
+    try {
+      this.onTrigger?.({ id, type, workspaceId, payload, occurredAt: this.now() });
+    } catch {
+      // Trigger delivery must never fail or slow a CRM write.
+    }
+  }
+
+  private dealTriggerPayload(deal: CrmDeal, extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      leadId: deal.id,
+      title: deal.title,
+      pipelineId: deal.pipelineId,
+      stageId: deal.stageId,
+      ownerId: deal.ownerId,
+      contactId: deal.contactId,
+      companyId: deal.companyId,
+      ...extra,
+    };
+  }
+
+  private stageMovedPayload(deal: CrmDeal, from: { pipelineId: string; stageId: string; stageName: string }, toStageName: string): Record<string, unknown> {
+    return this.dealTriggerPayload(deal, {
+      fromPipelineId: from.pipelineId,
+      fromStageId: from.stageId,
+      fromStageName: from.stageName,
+      toStageId: deal.stageId,
+      toStageName,
+    });
+  }
+
+  private replyTriggerPayload(
+    workspaceId: string,
+    event: CrmMailEvent,
+    context: { replyAt: number; links?: readonly CrmMailThreadLink[]; mailbox?: string; threadKey?: string; messageId?: string; senderEmail?: string; subject?: string },
+  ): Record<string, unknown> {
+    const links = context.links ?? this.linksFromEvent(workspaceId, event);
+    const pick = (recordType: CrmMailRecordType) => links.find((link) => link.recordType === recordType)?.recordId ?? null;
+    return {
+      eventId: event.id,
+      leadId: event.dealId ?? pick("deal"),
+      contactId: event.contactId ?? pick("contact"),
+      companyId: event.companyId ?? pick("company"),
+      quoteId: event.quoteId ?? pick("quote"),
+      campaignId: event.campaignId ?? "",
+      mailbox: context.mailbox ?? event.mailbox,
+      threadKey: context.threadKey ?? event.threadKey,
+      messageId: context.messageId ?? event.messageId,
+      subject: context.subject ?? event.subject,
+      senderEmail: context.senderEmail ?? "",
+      replyAt: context.replyAt,
+    };
+  }
+
+  /**
+   * Time-based CRM trigger events for the Flows scheduler tick. Each event id is
+   * stable for the same lead mail timestamp, activity due time or rotten window,
+   * and the Flows receipt store stops a second run for the same Flow.
+   */
+  sweepWorkflowTriggers(): WorkflowTriggerEvent[] {
+    const now = this.now();
+    const events: WorkflowTriggerEvent[] = [];
+
+    const noReplyRows = this.all(
+      `SELECT d.*, d.reply_at AS reply_at,
+        (SELECT MAX(e.created_at) FROM crm_email_events e
+          WHERE e.workspace_id = d.workspace_id AND e.deleted_at IS NULL AND e.direction = 'outbound' AND e.status = 'sent'
+            AND (e.deal_id = d.id OR EXISTS (SELECT 1 FROM crm_mail_thread_links l WHERE l.workspace_id = e.workspace_id AND l.mailbox = e.mailbox AND l.thread_key = e.thread_key AND l.record_type = 'deal' AND l.record_id = d.id AND l.deleted_at IS NULL))
+        ) AS last_outbound_at,
+        (SELECT MAX(e.created_at) FROM crm_email_events e
+          WHERE e.workspace_id = d.workspace_id AND e.deleted_at IS NULL AND e.direction = 'inbound'
+            AND (e.deal_id = d.id OR EXISTS (SELECT 1 FROM crm_mail_thread_links l WHERE l.workspace_id = e.workspace_id AND l.mailbox = e.mailbox AND l.thread_key = e.thread_key AND l.record_type = 'deal' AND l.record_id = d.id AND l.deleted_at IS NULL))
+        ) AS last_inbound_at
+        FROM crm_deals d WHERE d.deleted_at IS NULL AND COALESCE(d.outcome, '') = '' LIMIT 500`,
+    );
+    for (const row of noReplyRows) {
+      const outboundAt = intOrNull(row.last_outbound_at);
+      if (!outboundAt) continue;
+      const replyAt = Math.max(intOrNull(row.reply_at) ?? 0, intOrNull(row.last_inbound_at) ?? 0);
+      if (replyAt >= outboundAt) continue;
+      const days = Math.floor((now - outboundAt) / CRM_TRIGGER_DAY_MS);
+      if (days < 1) continue;
+      const deal = rowToDeal(row);
+      events.push({
+        id: `lead.no_reply_after:${deal.id}:${outboundAt}`,
+        type: "crm.lead.no_reply_after",
+        workspaceId: deal.workspaceId,
+        occurredAt: outboundAt,
+        payload: this.dealTriggerPayload(deal, {
+          lastOutboundAt: outboundAt,
+          lastReplyAt: replyAt > 0 ? replyAt : null,
+          daysWithoutReply: days,
+        }),
+      });
+    }
+
+    const rottenRows = this.all(
+      `SELECT d.*, p.rotten_days AS effective_rotten_days,
+        COALESCE(d.last_activity_at, d.stage_entered_at, d.updated_at, d.created_at) AS last_touch_at
+        FROM crm_deals d JOIN crm_pipelines p ON p.id = d.pipeline_id AND p.deleted_at IS NULL
+        WHERE d.deleted_at IS NULL AND COALESCE(d.outcome, '') = '' AND p.rotten_days > 0
+          AND (? - COALESCE(d.last_activity_at, d.stage_entered_at, d.updated_at, d.created_at)) > p.rotten_days * 86400000
+        ORDER BY d.updated_at LIMIT 200`,
+      now,
+    );
+    for (const row of rottenRows) {
+      const deal = rowToDeal(row);
+      const rottenDays = num(row.effective_rotten_days);
+      const lastTouch = num(row.last_touch_at, deal.updatedAt);
+      events.push({
+        id: `lead.rotten:${deal.id}:${rottenDays}:${lastTouch}`,
+        type: "crm.lead.rotten",
+        workspaceId: deal.workspaceId,
+        occurredAt: now,
+        payload: this.dealTriggerPayload(deal, {
+          rottenDays,
+          lastActivityAt: lastTouch,
+          daysSinceActivity: Math.floor((now - lastTouch) / CRM_TRIGGER_DAY_MS),
+        }),
+      });
+    }
+
+    const dueActivities = this.all(
+      `SELECT * FROM crm_activities WHERE deleted_at IS NULL AND completed_at IS NULL AND starts_at IS NOT NULL AND starts_at <= ? ORDER BY starts_at LIMIT 200`,
+      now,
+    );
+    const relationsByActivity = new Map<string, Row[]>();
+    if (dueActivities.length) {
+      const ids = dueActivities.map((row) => str(row.id));
+      const relationRows = this.all(
+        `SELECT * FROM crm_activity_relations WHERE activity_id IN (${ids.map(() => "?").join(",")}) ORDER BY rowid`,
+        ...ids,
+      );
+      for (const row of relationRows) {
+        const activityId = str(row.activity_id);
+        const list = relationsByActivity.get(activityId) ?? [];
+        list.push(row);
+        relationsByActivity.set(activityId, list);
+      }
+    }
+    for (const row of dueActivities) {
+      const id = str(row.id);
+      const workspaceId = str(row.workspace_id);
+      const dueAt = num(row.starts_at);
+      const relations = relationsByActivity.get(id) ?? [];
+      const primaryType = str(row.record_type);
+      const primaryId = str(row.record_id);
+      const linked = (type: string) => relations.find((item) => str(item.record_type) === type)?.record_id;
+      const relatedId = (type: string) => (primaryType === type && primaryId ? primaryId : nullableStr(linked(type)) ?? null);
+      events.push({
+        id: `activity.due:${id}:${dueAt}`,
+        type: "crm.activity.due",
+        workspaceId,
+        occurredAt: dueAt,
+        payload: {
+          activityId: id,
+          kind: str(row.kind),
+          title: str(row.title),
+          dueAt,
+          ownerId: nullableStr(row.owner_id),
+          recordType: primaryType,
+          recordId: primaryId,
+          leadId: relatedId("deal"),
+          contactId: relatedId("contact"),
+        },
+      });
+    }
+    return events;
   }
 
   private emitWebhookEvent(workspaceId: string, event: CrmWebhookEvent, record: CrmWebhookRecord): void {

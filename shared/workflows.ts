@@ -51,6 +51,262 @@ export const CONDITION_OPS = [
 ] as const;
 export type ConditionOp = (typeof CONDITION_OPS)[number];
 
+// ---------------------------------------------------------------- triggers
+
+export const WORKFLOW_TRIGGER_NAMES = [
+  "crm.lead.created",
+  "crm.lead.stage_moved",
+  "crm.mail.reply_received",
+  "crm.lead.no_reply_after",
+  "crm.lead.won",
+  "crm.lead.lost",
+  "crm.lead.rotten",
+  "crm.activity.due",
+] as const;
+export type WorkflowTriggerName = (typeof WORKFLOW_TRIGGER_NAMES)[number];
+
+export const WORKFLOW_TRIGGER_FIELD_TYPES = ["string", "number", "boolean"] as const;
+export type WorkflowTriggerFieldType = (typeof WORKFLOW_TRIGGER_FIELD_TYPES)[number];
+
+export type WorkflowTriggerField = Readonly<{
+  key: string;
+  label: string;
+  type: WorkflowTriggerFieldType;
+  description?: string;
+  nullable?: boolean;
+}>;
+
+export type WorkflowTriggerSetting = Readonly<{
+  key: "days";
+  label: string;
+  description: string;
+  type: "number";
+  min: number;
+  max: number;
+  defaultValue: number;
+}>;
+
+export type WorkflowTriggerDefinition = Readonly<{
+  id: WorkflowTriggerName;
+  label: string;
+  description: string;
+  category: "crm";
+  payload: readonly WorkflowTriggerField[];
+  settings?: readonly WorkflowTriggerSetting[];
+}>;
+
+const stringField = (key: string, label: string, description?: string, nullable = false): WorkflowTriggerField => ({
+  key, label, type: "string", ...(description ? { description } : {}), ...(nullable ? { nullable: true } : {}),
+});
+const numberField = (key: string, label: string, description?: string, nullable = false): WorkflowTriggerField => ({
+  key, label, type: "number", ...(description ? { description } : {}), ...(nullable ? { nullable: true } : {}),
+});
+
+const LEAD_FIELDS: readonly WorkflowTriggerField[] = [
+  stringField("leadId", "Lead id"),
+  stringField("title", "Lead title"),
+  stringField("pipelineId", "Pipeline id"),
+  stringField("stageId", "Stage id"),
+  stringField("ownerId", "Owner id", undefined, true),
+  stringField("contactId", "Contact id", undefined, true),
+  stringField("companyId", "Company id", undefined, true),
+];
+
+export const WORKFLOW_TRIGGERS: readonly WorkflowTriggerDefinition[] = [
+  {
+    id: "crm.lead.created",
+    label: "Lead created",
+    description: "Starts when a CRM lead is created.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      stringField("source", "Source"),
+      numberField("amount", "Amount (minor units)", undefined, true),
+      stringField("currency", "Currency"),
+      numberField("createdAt", "Created at (Unix ms)"),
+    ],
+  },
+  {
+    id: "crm.lead.stage_moved",
+    label: "Lead stage moved",
+    description: "Starts when a CRM lead moves from one stage to another.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      stringField("fromPipelineId", "From pipeline id"),
+      stringField("fromStageId", "From stage id"),
+      stringField("fromStageName", "From stage name"),
+      stringField("toStageId", "To stage id"),
+      stringField("toStageName", "To stage name"),
+    ],
+  },
+  {
+    id: "crm.mail.reply_received",
+    label: "Mail reply received",
+    description: "Starts when a linked CRM email thread gets a reply.",
+    category: "crm",
+    payload: [
+      stringField("eventId", "Mail event id"),
+      stringField("leadId", "Lead id", undefined, true),
+      stringField("contactId", "Contact id", undefined, true),
+      stringField("companyId", "Company id", undefined, true),
+      stringField("quoteId", "Quote id", undefined, true),
+      stringField("campaignId", "Campaign id", undefined, true),
+      stringField("mailbox", "Mailbox"),
+      stringField("threadKey", "Thread key"),
+      stringField("messageId", "Message id"),
+      stringField("subject", "Subject"),
+      stringField("senderEmail", "Sender email"),
+      numberField("replyAt", "Reply at (Unix ms)"),
+    ],
+  },
+  {
+    id: "crm.lead.no_reply_after",
+    label: "Lead has no reply after days",
+    description: "Starts when a lead has no reply after the set days from the last outbound mail.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      numberField("lastOutboundAt", "Last outbound at (Unix ms)"),
+      numberField("lastReplyAt", "Last reply at (Unix ms)", undefined, true),
+      numberField("daysWithoutReply", "Days without reply"),
+    ],
+    settings: [
+      {
+        key: "days",
+        label: "Days without reply",
+        description: "Days after the last outbound mail with no reply before the trigger starts.",
+        type: "number",
+        min: 1,
+        max: 365,
+        defaultValue: 3,
+      },
+    ],
+  },
+  {
+    id: "crm.lead.won",
+    label: "Lead won",
+    description: "Starts when a CRM lead is marked won.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      stringField("wonReason", "Won reason"),
+      numberField("amount", "Amount (minor units)", undefined, true),
+      stringField("currency", "Currency"),
+      numberField("closedAt", "Closed at (Unix ms)", undefined, true),
+    ],
+  },
+  {
+    id: "crm.lead.lost",
+    label: "Lead lost",
+    description: "Starts when a CRM lead is marked lost.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      stringField("lostReason", "Lost reason"),
+      numberField("amount", "Amount (minor units)", undefined, true),
+      stringField("currency", "Currency"),
+      numberField("closedAt", "Closed at (Unix ms)", undefined, true),
+    ],
+  },
+  {
+    id: "crm.lead.rotten",
+    label: "Lead rotten",
+    description: "Starts when an open lead passes its pipeline's rotten days.",
+    category: "crm",
+    payload: [
+      ...LEAD_FIELDS,
+      numberField("rottenDays", "Rotten days"),
+      numberField("lastActivityAt", "Last activity at (Unix ms)"),
+      numberField("daysSinceActivity", "Days since last activity"),
+    ],
+  },
+  {
+    id: "crm.activity.due",
+    label: "Activity due",
+    description: "Starts when a CRM activity reaches its due time.",
+    category: "crm",
+    payload: [
+      stringField("activityId", "Activity id"),
+      stringField("kind", "Activity kind"),
+      stringField("title", "Activity title"),
+      numberField("dueAt", "Due at (Unix ms)"),
+      stringField("ownerId", "Owner id", undefined, true),
+      stringField("recordType", "Primary record type"),
+      stringField("recordId", "Primary record id"),
+      stringField("leadId", "Lead id", undefined, true),
+      stringField("contactId", "Contact id", undefined, true),
+    ],
+  },
+];
+
+export const WORKFLOW_TRIGGER_CONDITION_LIMIT = 10;
+
+export function isWorkflowTriggerName(value: unknown): value is WorkflowTriggerName {
+  return typeof value === "string" && (WORKFLOW_TRIGGER_NAMES as readonly string[]).includes(value);
+}
+
+export function workflowTriggerDefinition(id: unknown): WorkflowTriggerDefinition | undefined {
+  return WORKFLOW_TRIGGERS.find((item) => item.id === id);
+}
+
+export type WorkflowTriggerCondition = Readonly<{
+  field: string;
+  op: ConditionOp;
+  value?: string | number | boolean | null;
+}>;
+
+export type WorkflowTriggerConfig = Readonly<{
+  on: WorkflowTriggerName;
+  conditions?: readonly WorkflowTriggerCondition[];
+  days?: number;
+}>;
+
+/** Null when the start trigger config is valid. Empty config means manual start only. */
+export function workflowTriggerConfigProblem(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (!isRecord(raw)) return "Start trigger settings must be an object.";
+  if (!isWorkflowTriggerName(raw.on)) return "Choose a valid start trigger.";
+  const definition = workflowTriggerDefinition(raw.on);
+  if (!definition) return "Choose a valid start trigger.";
+  if (raw.days !== undefined) {
+    if (raw.on !== "crm.lead.no_reply_after") return "Only the no-reply trigger uses a days threshold.";
+    if (typeof raw.days !== "number" || !Number.isInteger(raw.days) || raw.days < 1 || raw.days > 365) {
+      return "The no-reply threshold must be a whole number from 1 to 365 days.";
+    }
+  }
+  if (raw.conditions !== undefined) {
+    if (!Array.isArray(raw.conditions)) return "Trigger conditions must be a list.";
+    if (raw.conditions.length > WORKFLOW_TRIGGER_CONDITION_LIMIT) {
+      return `A trigger can have at most ${WORKFLOW_TRIGGER_CONDITION_LIMIT} conditions.`;
+    }
+    for (const entry of raw.conditions) {
+      if (!isRecord(entry)) return "Every trigger condition must be an object.";
+      const field = definition.payload.find((item) => item.key === entry.field);
+      if (!field) return `Trigger condition uses an unknown payload field: ${String(entry.field ?? "")}.`;
+      if (typeof entry.op !== "string" || !(CONDITION_OPS as readonly string[]).includes(entry.op)) {
+        return "Trigger condition has an unknown operator.";
+      }
+      if (entry.op !== "exists" && entry.op !== "is_empty") {
+        if (entry.value === undefined || entry.value === null) return `Trigger condition on ${field.key} needs a value.`;
+        if (!["string", "number", "boolean"].includes(typeof entry.value)) {
+          return `Trigger condition on ${field.key} needs a text, number or true/false value.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Reads a start node's trigger config; null when the Flow only starts by hand or the config is invalid. */
+export function workflowStartTrigger(node: WorkflowNode): WorkflowTriggerConfig | null {
+  if (node.type !== "start") return null;
+  const raw = node.config.trigger;
+  if (raw === undefined || raw === null) return null;
+  if (workflowTriggerConfigProblem(raw) !== null) return null;
+  return raw as unknown as WorkflowTriggerConfig;
+}
+
 export type WorkflowPosition = Readonly<{ x: number; y: number }>;
 export type WorkflowViewport = Readonly<{ x: number; y: number; zoom: number }>;
 export type WorkflowRef = Readonly<{ from: string; path?: string }>;
@@ -60,7 +316,7 @@ export type Ref = WorkflowRef;
 export type TextPart = WorkflowTextPart;
 export type TextValue = WorkflowTextValue;
 
-export type WorkflowStartConfig = Readonly<Record<string, never>>;
+export type WorkflowStartConfig = Readonly<{ trigger?: WorkflowTriggerConfig }>;
 export type WorkflowAskBestieConfig = Readonly<{ prompt: WorkflowTextValue }>;
 export type WorkflowRunWorkerConfig = Readonly<{ workerId: string; prompt: WorkflowTextValue }>;
 export type WorkflowApprovalConfig = Readonly<{ title: string; detail?: WorkflowTextValue }>;
@@ -178,9 +434,11 @@ export type WorkflowExecution = {
 };
 
 export type WorkflowRunSource = Readonly<{
-  kind: "canvas" | "agent";
+  kind: "canvas" | "agent" | "trigger";
   name?: string;
   agentPubkey?: string;
+  trigger?: WorkflowTriggerName;
+  eventId?: string;
 }>;
 
 export type WorkflowRun = Readonly<{
@@ -397,8 +655,11 @@ function nodeConfigProblems(node: WorkflowNode, problems: string[]): void {
   const config = node.config;
   const label = `Step "${node.name}"`;
   switch (node.type) {
-    case "start":
+    case "start": {
+      const problem = workflowTriggerConfigProblem(config.trigger);
+      if (problem) problems.push(`${label} ${problem}`);
       return;
+    }
     case "ask_bestie":
       if (textLength(config.prompt) === 0) problems.push(`${label} needs a question for Bestie.`);
       return;

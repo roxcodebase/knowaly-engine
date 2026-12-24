@@ -8,6 +8,7 @@ import {
   WORKFLOW_LIMIT_MESSAGES,
   WORKFLOW_NODE_TYPES,
   WORKFLOW_TOOL_NAMES,
+  workflowTriggerConfigProblem,
   type WorkflowEdge,
   type WorkflowGraph,
   type WorkflowNode,
@@ -43,8 +44,11 @@ function configProblems(node: WorkflowNode): WorkflowProblem[] {
   const config = node.config;
   const add = (message: string) => problems.push({ nodeId: node.id, message: `${label(node)} ${message}` });
   switch (node.type) {
-    case "start":
+    case "start": {
+      const problem = workflowTriggerConfigProblem(config.trigger);
+      if (problem) add(problem);
       break;
+    }
     case "ask_bestie":
       if (textLength(config.prompt) === 0) add("needs a question for Bestie.");
       break;

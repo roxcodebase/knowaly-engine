@@ -73,6 +73,10 @@ export function createWorkflowRoutes(deps: WorkflowRoutesDeps): RouteHandler {
         if (method !== "GET") return PASS;
         return void ctx.json(res, 200, { waits: manager.agentWaits() });
       }
+      if (path === "/api/workflows/triggers") {
+        if (method !== "GET") return PASS;
+        return void ctx.json(res, 200, { triggers: manager.listTriggers() });
+      }
       if (path === "/api/workflows/runs") {
         if (method !== "GET") return PASS;
         const workflowId = url.searchParams.get("workflowId") ?? undefined;

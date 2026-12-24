@@ -14,6 +14,7 @@ import {
   cleanViewport,
   DEFAULT_WORKFLOW_VIEWPORT,
   isWorkflowRef,
+  isWorkflowTriggerName,
   WORKFLOW_LIMIT_MESSAGES,
   WORKFLOW_LIMITS,
   type Workflow,
@@ -31,11 +32,16 @@ import {
   type WorkflowStepStatus,
   type WorkflowSummary,
   type WorkflowTextValue,
+  type WorkflowTriggerDefinition,
+  type WorkflowTriggerName,
   type WorkflowViewport,
   type WorkflowWait,
 } from "../../shared/workflows.ts";
+import { WorkflowTriggerRegistry, type WorkflowTriggerEvent } from "./triggers.ts";
 
 const DAY_MS = 86_400_000;
+const TRIGGER_SWEEP_MS = 30_000;
+const TRIGGER_RECEIPT_LIMIT = 5_000;
 
 export class WorkflowError extends Error {
   status: number;
@@ -84,6 +90,10 @@ export interface WorkflowManagerOptions {
   }): Promise<WorkflowMailResult>;
   /** Why a mail.send for these recipients needs a person's approval ("outbound" or "recipients"), or null when the Worker's rules allow it. */
   mailApproval?(workerId: string, recipients: readonly string[]): "outbound" | "recipients" | null;
+  /** Whether a trigger type may fire; used to hide and stop triggers whose feature is gated off. */
+  triggerEnabled?(type: WorkflowTriggerName): boolean;
+  /** Time-based trigger events, checked by the manager's existing scheduled tick. */
+  triggerSweep?(): readonly WorkflowTriggerEvent[];
   onChanged?(): void;
   log?: (line: string) => void;
 }
@@ -156,6 +166,9 @@ export class WorkflowManager {
   private readonly options: WorkflowManagerOptions;
   private readonly workflows = new Map<string, Workflow>();
   private readonly runs = new Map<string, MutableRun>();
+  private readonly triggers: WorkflowTriggerRegistry;
+  private readonly triggerRuns = new Map<string, string>();
+  private lastTriggerSweep = 0;
   private readonly waiters = new Map<string, (result: WaitResult) => void>();
   private readonly pendingWorkers = new Map<string, PendingWorker>();
   private readonly driving = new Map<string, { threadId?: string; workerId?: string; requestId?: string }>();
@@ -165,6 +178,11 @@ export class WorkflowManager {
   constructor(options: WorkflowManagerOptions) {
     this.options = options;
     this.store = new WorkflowStore(options.dataDir);
+    this.triggers = new WorkflowTriggerRegistry({
+      ...(options.triggerEnabled ? { gate: options.triggerEnabled } : {}),
+      ...(options.triggerSweep ? { sweep: options.triggerSweep } : {}),
+    });
+    for (const [key, runId] of Object.entries(this.store.loadTriggerEvents())) this.triggerRuns.set(key, runId);
     this.now = options.now ?? Date.now;
     this.runLimitMs = Math.max(1, options.runLimitMinutes ?? WORKFLOW_LIMITS.runMinutes) * 60_000;
     this.load();
@@ -260,6 +278,56 @@ export class WorkflowManager {
   private pruneRuns(): void {
     const removed = this.store.pruneRuns([...this.runs.values()], this.now(), (run) => !runIsTerminal(run));
     for (const id of removed) this.runs.delete(id);
+  }
+
+  // ---------------------------------------------------------------- triggers
+
+  listTriggers(): readonly WorkflowTriggerDefinition[] {
+    return this.triggers.definitions();
+  }
+
+  private saveTriggerRuns(): void {
+    while (this.triggerRuns.size > TRIGGER_RECEIPT_LIMIT) {
+      const oldest = this.triggerRuns.keys().next().value;
+      if (oldest === undefined) break;
+      this.triggerRuns.delete(oldest);
+    }
+    try {
+      this.store.saveTriggerEvents(this.triggerRuns);
+    } catch (error) {
+      this.options.log?.(`[workflows] could not save trigger receipts: ${(error as Error).message}`);
+    }
+  }
+
+  /** Fires one post-commit event at matching Flows, once per Flow. */
+  triggerEvent(event: WorkflowTriggerEvent): WorkflowRun[] {
+    if (this.stopped || !event.id || !isWorkflowTriggerName(event.type)) return [];
+    if (!this.triggers.enabled(event.type)) return [];
+    const started: WorkflowRun[] = [];
+    for (const workflow of this.workflows.values()) {
+      if (!this.triggers.matches(workflow, event)) continue;
+      const receipt = `${event.type}\u0000${event.id}\u0000${workflow.id}`;
+      if (this.triggerRuns.has(receipt)) continue;
+      try {
+        const run = this.run(workflow.id, {
+          input: { ...event.payload },
+          source: { kind: "trigger", trigger: event.type, eventId: event.id },
+        });
+        this.triggerRuns.set(receipt, run.id);
+        this.saveTriggerRuns();
+        started.push(run);
+      } catch (error) {
+        this.options.log?.(`[workflows] trigger ${event.type} skipped ${workflow.name}: ${(error as Error).message}`);
+      }
+    }
+    return started;
+  }
+
+  /** Runs the registered time-based trigger providers once. Called by the manager's scheduled tick. */
+  checkTriggers(): WorkflowRun[] {
+    const started: WorkflowRun[] = [];
+    for (const event of this.triggers.sweep()) started.push(...this.triggerEvent(event));
+    return started;
   }
 
   // ---------------------------------------------------------------- reads
@@ -452,7 +520,9 @@ export class WorkflowManager {
     const input = options.input && typeof options.input === "object" && !Array.isArray(options.input) ? options.input : undefined;
     const source: WorkflowRunSource = options.source?.kind === "agent"
       ? { kind: "agent", ...(options.source.name ? { name: String(options.source.name).slice(0, 80) } : {}), ...(options.source.agentPubkey ? { agentPubkey: String(options.source.agentPubkey).slice(0, 128) } : {}) }
-      : { kind: "canvas" };
+      : options.source?.kind === "trigger" && isWorkflowTriggerName(options.source.trigger)
+        ? { kind: "trigger", trigger: options.source.trigger, ...(options.source.eventId ? { eventId: String(options.source.eventId).slice(0, 200) } : {}) }
+        : { kind: "canvas" };
     const nodeStates: Record<string, { status: WorkflowStepStatus }> = {};
     for (const node of workflow.nodes) nodeStates[node.id] = { status: "pending" };
     const run: MutableRun = {
@@ -1239,6 +1309,14 @@ export class WorkflowManager {
           this.pendingWorkers.delete(drive.threadId);
           void this.options.interruptTurn(drive.workerId ?? "", drive.threadId).catch(() => {});
         }
+      }
+    }
+    if (now - this.lastTriggerSweep >= TRIGGER_SWEEP_MS) {
+      this.lastTriggerSweep = now;
+      try {
+        this.checkTriggers();
+      } catch (error) {
+        this.options.log?.(`[workflows] trigger sweep failed: ${(error as Error).message}`);
       }
     }
   }
