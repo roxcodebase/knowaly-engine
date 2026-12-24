@@ -105,6 +105,8 @@ export interface ConfigStatus {
   threads?: { maxConcurrentPerBot: number; eventLogMaxBytes?: number; eventLogRetentionDays?: number };
   threadTitles?: { model: Pick<ModelSelection, "instanceId" | "model"> | null; followUp: boolean; instances: string[] };
   automaticRecovery?: { enabled: boolean; backup?: ModelSelection };
+  /** Free automatic providers: on unless enabled is false. */
+  freeRoutes?: { enabled?: boolean };
   /** Prompt-cache keep-warm for idle Claude threads. Absent from older servers. */
   cacheKeepWarm?: { enabled: boolean; windowMinutes: number };
   /** config.json teammateSkills: what a lead bot's change to its teammates' skills does. Absent from older servers. */

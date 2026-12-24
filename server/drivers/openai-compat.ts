@@ -12,8 +12,8 @@ import { isOllamaServer, OLLAMA_PLACEHOLDER_KEY, ollamaOrigin, ollamaUnavailable
 import { createOpenAIChatRuntime } from "./openai-chat.ts";
 import { decodeCustomHeaders, type OpenAICompatCustomHeadersConfig } from "./openai-compat-headers.ts";
 import { decodeReasoningEfforts, reasoningBody, reasoningCatalog, reasoningChoices, rememberReasoning, waitForCatalog, type ReasoningChoices } from "./compat-reasoning.ts";
-import {
-  freeDefault, freeFallbackCatalog, freeLabel, freeToolModels, freeToolsFirst, isOpenRouterOrigin, openRouterFreeTier,
+import { isFreeRouteSelection } from "../../shared/free-routes.ts";
+import { freeDefault, freeFallbackCatalog, freeLabel, freeToolModels, freeToolsFirst, isOpenRouterOrigin, openRouterFreeTier,
   textOnlyModels, withOpenRouterTurns, type OpenRouterModelRow,
 } from "./openrouter-free.ts";
 
@@ -486,7 +486,11 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       reasoning: true,
       billing: "metered",
       includeUsageInCompleted: true,
-      retryScale: Number(process.env.FAKE_OPENAI_COMPAT_RETRY_SCALE ?? "1"),
+      retryScale: (() => {
+        const scale = Number(process.env.FAKE_OPENAI_COMPAT_RETRY_SCALE ?? "1");
+        // Free automatic routes do their own single server retry in the free-route wrapper: no adapter retry loops.
+        return openRouter ? (model: string) => isFreeRouteSelection("openrouter", model) ? undefined : scale : scale;
+      })(),
       nativeLog: {
         source: "openai-compat.chat.completions",
         outgoing: (_turn, messages, model, tools) => ({

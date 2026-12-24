@@ -292,6 +292,10 @@ import { createCreditMoves } from "./cloud-credit-moves.ts"; import { createRout
 import { TRIAL_CREDIT_OWN_AI, TRIAL_KEY_HELD } from "./trial-credit.ts"; import { createHeldKeys } from "./cloud-held-keys.ts";
 import type { ProviderInstance } from "./contracts.ts";
 import { readyToRun, selectDefaultModelSelection, withInstanceConfig, withNewBotEffort, type SelectableInstance } from "./default-model-selection.ts"; import { configIdentity, createTestedAi } from "./tested-ai.ts"; import { instanceLook } from "./provider-icon.ts";
+import { freeRouteForInstance, type FreeRouteId } from "../shared/free-routes.ts";
+import { freeRouteHasKey, freeRoutesEnabled, FreeRouteUsage, FreeRoutesUsedUpError, pickFreeOrderDefault, providerEntryIsLocal, type FreeRouteAttemptMeta } from "./free-routes.ts";
+import { createFreeRouteRouter } from "./free-route-adapter.ts";
+import { createFreeRouteRoutes } from "./routes/free-routes.ts";
 import { threadModelFallback, type ThreadEngine } from "./thread-model.ts";
 import { computerEngineMoveText, removedComputerInstanceIds, writeComputerEngineMoveLines } from "./computer-engine-removal.ts";
 import { peerDeliveryReceipt, refusalsOnlyInstructions, type PeerDeliveryReceipt } from "./peer-delivery.ts";
@@ -1406,8 +1410,46 @@ function resyncOpenCodeProviderKeys(): void {
       .then(() => broadcast({ kind: "config", ...configStatus() }), () => {});
   }
 }
+const rawFreeRouteInstances = new Map<FreeRouteId, ProviderInstance>();
+const freeRouteUsage = new FreeRouteUsage({ dataDir: DATA_DIR });
+const freeRouteRouter = createFreeRouteRouter({
+  enabled: () => freeRoutesEnabled(cfg),
+  hasKey: (route) => freeRouteHasKey(cfg, route),
+  routeInstance: (id) => rawFreeRouteInstances.get(id),
+  usage: freeRouteUsage,
+  notice: freeRouteNotice,
+  meta: freeRouteMeta,
+  stopped: (threadId) => directRequestOwners.get(threadId)?.stopped === true,
+});
+function freeRouteMeta(threadId?: string): FreeRouteAttemptMeta {
+  const bot = threadId ? store.botByThread(threadId) : null;
+  const trigger = threadId ? turnTriggers.get(threadId) : undefined;
+  return {
+    ...(threadId ? { threadId } : {}),
+    ...(bot ? { botId: bot.id, botName: bot.name } : {}),
+    ...(trigger ? { trigger } : {}),
+  };
+}
+function freeRouteNotice(threadId: string | undefined, text: string, kind: "switch" | "all_used") {
+  if (!threadId) return;
+  // The all-used-up words reach chat as the failed turn row (runtime.error or the thrown error), so only switches add
+  // a plain notice line here; this avoids two copies of the same message.
+  if (kind !== "switch") return;
+  try {
+    store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: `notice: ${text}`, ok: true } });
+  } catch (error) {
+    console.warn(`free routes: notice for ${threadId} was not saved: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+function decorateProvider(instance: ProviderInstance): ProviderInstance {
+  const hosted = decorateHostedProvider ? decorateHostedProvider(instance) : instance;
+  const route = freeRouteForInstance(instance.instanceId);
+  if (!route) return hosted;
+  rawFreeRouteInstances.set(route.id, hosted);
+  return freeRouteRouter.wrap(hosted);
+}
 const firstEngineRead = holdUntilFirstEngineRead();
-await registry.load(providerConfigs(), decorateHostedProvider);
+await registry.load(providerConfigs(), decorateProvider);
 const bundledSkills = loadBundledSkills();
 const availableSkills = () => mergeSkills(bundledSkills, loadUserSkills(join(DATA_DIR, "skills")));
 const HAS_USB_PORT = !CLOUD_HOME && !HOSTED_WORKSPACE, usbPhoneTakeoverOn = () => HAS_USB_PORT && usbPhoneTakeoverEnabled(cfg); // A Cloud home or a hosted workspace has no USB port.
@@ -2513,7 +2555,20 @@ function selectableInstances<T extends SelectableInstance>(instances: readonly T
 
 async function defaultSelection(saved: ModelSelection | null = cfg.defaultModelSelection ?? null, instances?: readonly SelectableInstance[]) {
   if (hostedModels) return hostedModels.select(saved ?? undefined);
-  return selectDefaultModelSelection(selectableInstances<SelectableInstance>(instances ?? await registry.describe()), saved ?? undefined, selectionContext);
+  const selectable = selectableInstances<SelectableInstance>(instances ?? await registry.describe());
+  // Worker order: a local model first when one is set up, then the ordered free routes, then a paid provider only when
+  // the person saved/chose one (or has one after free routes are unavailable). An explicit saved default stays untouched.
+  if (!(saved && (saved.instanceId || saved.model)) && freeRoutesEnabled(cfg)) {
+    const picked = await pickFreeOrderDefault(selectable, {
+      cfg,
+      usage: freeRouteUsage,
+      local: (instanceId) => providerEntryIsLocal(providerConfigs()[instanceId]),
+      ready: (instance) => readyToRun(instance, selectionContext),
+      chooseLocal: (locals) => selectDefaultModelSelection(locals, undefined, selectionContext),
+    });
+    if (picked) return picked;
+  }
+  return selectDefaultModelSelection(selectable, saved ?? undefined, selectionContext);
 }
 const selectionContext = {
   company: (instanceId: string) => managedDesktop.owns(instanceId) || cloudCredit?.owns(instanceId) === true,
@@ -8505,6 +8560,9 @@ async function beginTurn(
         return;
       }
       if (e instanceof PlaceUnavailableError) clearFailedAutoPin(bot.id, threadId, e.place);
+      // Free routes never fall through into a paid one: an all-free-routes-used failure must not start a backup or
+      // automatic-recovery model, even when the person saved one.
+      const freeRoutesUsedUp = e instanceof FreeRoutesUsedUpError;
       let message = e instanceof Error ? e.message : String(e);
       const current = store.projectBotForTask(bot.id, threadId), takeoverScope = e instanceof TurnUsageLimitRefusedError ? e.scope : e instanceof TurnAuthenticationRefusedError ? "signed-out" as const : undefined;
       const weighed = takeoverScope && current && quotaSwitchEnabled() ? limitTakeover.weighBackups(bot.id, current.modelSelection, takeoverScope, approvalModeFor(current)) : null; if (weighed && takeoverScope && current) limitTakeover.passedOver(current, current.modelSelection, takeoverScope, weighed.skipped);
@@ -8513,7 +8571,7 @@ async function beginTurn(
         registry.get(candidate.instanceId)?.enabled && (e instanceof TurnUsageLimitRefusedError ? (candidate.instanceId === instanceId ? e.scope !== "engine" : limitBackupAllowed(instance, registry.get(candidate.instanceId)!, instanceConfigs(cfg)[candidate.instanceId], instanceConfigs(cfg)[instanceId]))
           : !(e instanceof TurnAuthenticationRefusedError) || candidate.instanceId !== instanceId) &&
         (candidate.instanceId !== instanceId || candidate.model !== model));
-      if (mayRecover && candidates.length && current && (!opts?.cardContinuation || opts.coordination) &&
+      if (!freeRoutesUsedUp && mayRecover && candidates.length && current && (!opts?.cardContinuation || opts.coordination) &&
           !directRequestOwners.get(threadId)?.stopped && !hasQueuedSteeredMessages(bot.id, threadId) &&
           JSON.stringify(current.modelSelection) === JSON.stringify(bot.modelSelection) &&
           store.activePath(threadId).findLast(m => m.role === "user" && m.kind === "text")?.id === recoveryUserMessageId) {
@@ -11748,6 +11806,7 @@ function configStatus() {
     language: appLanguage() ?? "", computerName: cfg.computerName ?? "", everyBotRules: cfg.everyBotRules ?? "",
     rooms: { turnTimeoutMinutes: roomTurnTimeoutMinutes(cfg) },
     mcp: { callTimeoutMinutes: mcpCallTimeoutMinutes(cfg) },
+    freeRoutes: { enabled: freeRoutesEnabled(cfg) },
     automaticRecovery: cfg.automaticRecovery ?? { enabled: false }, threadTitles: { model: cfg.threadTitles?.model ?? null, followUp: cfg.threadTitles?.followUp ?? false, instances: registry.instances().filter((engine) => engine.enabled && engine.generateText && !policyModelRefusal(engine)).map((engine) => engine.instanceId) },
     cacheKeepWarm: cacheKeepWarmSettings(cfg), teammateSkills: liveTeammateSkillsMode(),
     newBots: cfg.newBots?.effort ? { effort: cfg.newBots.effort } : {},
@@ -11937,7 +11996,7 @@ async function persistProviderInstance(instanceId: string, instances: NonNullabl
   if (registry.get(instanceId) && keepsLoadedEngine(instanceId, instances, before, instanceConfigs(cfg)[instanceId])) return;
   detachProvider(instanceId);
   if (Object.hasOwn(instances, instanceId)) {
-    await registry.load({ [instanceId]: instanceConfigs(cfg)[instanceId] });
+    await registry.load({ [instanceId]: instanceConfigs(cfg)[instanceId] }, decorateProvider);
     const live = registry.get(instanceId);
     if (live) bus.attach([live]);
   } else await registry.dispose(instanceId);
@@ -11985,7 +12044,7 @@ async function reloadProviders(before: Record<string, unknown>) {
   try {
     const kept = [...changed].filter((id) => Object.hasOwn(configs, id));
     await Promise.all([...changed].filter((id) => !Object.hasOwn(configs, id)).map((id) => registry.dispose(id)));
-    await registry.load(Object.fromEntries(kept.map((id) => [id, configs[id]])), decorateHostedProvider);
+    await registry.load(Object.fromEntries(kept.map((id) => [id, configs[id]])), decorateProvider);
     bus.attach(kept.flatMap((id) => registry.get(id) ?? []));
   } finally {
     // Teardown can swallow terminal events: settle every exact conversation, so no task stays busy forever.
@@ -12314,6 +12373,7 @@ ROUTES.push(createBrowserSiteRoutes({
 }));
 ROUTES.push(createBrowserEvidenceRoutes({ evidence: browserEvidence.attach({ onChange: (listener) => store.onChange(listener), threadExists: (id) => Boolean(threadOwner(id)) }), threadExists: (id) => Boolean(threadOwner(id)) }));
 const loginRoutes = botLogins.routes((id) => Boolean(store.bot(id))); ROUTES.push(createLoginRoutes(loginRoutes), createVaultRoutes({ logins: loginRoutes, secrets: logins, items: vaultItems, linked: () => botLogins.linkedSecrets(), keys: mcpKeys, reader: vaultReaders.viewer }));
+ROUTES.push(createFreeRouteRoutes({ dataDir: DATA_DIR, cfg: () => cfg }));
 const privateRecords = createPrivateRecords({ visibleFor: (auth) => visibleTo(viewerFor(auth)), botExists: (id) => Boolean(store.bot(id)), routine: (id) => routines?.routineHeld(id) }); const includedHosting = createIncludedHosting({ credential: () => hostingCredential(), dataDir: DATA_DIR, warn: (line) => console.warn(line) }), appPublisher = createAppPublisher({ hosting: includedHosting, botName: (id) => store.bot(id)?.name ?? "", botFolder: workspaceDir, home: homedir(), env: process.env }); ROUTES.push(createPublishedAppsRoutes({ visibleFor: (auth) => visibleTo(viewerFor(auth)), apps: createPublishedApps({ included: { hosting: includedHosting, publisher: appPublisher }, bots: () => store.bots, rooms: () => store.groups, messages: (threadId) => store.messagesFor(threadId), folders: (bot) => [...new Set([bot.threadId, ...(bot.tasks ?? []).map((task) => task.threadId)].flatMap((threadId) => liveRoots(threadId, bot.id) ?? []))], ownFolder: (botId, threadId) => join(TASK_WORKSPACES_DIR, botId, threadId), pages: () => publishedPages.store.list(), unpublishPage: (pageId) => publishedPages.publisher.unpublish({ pageId }), netlifyToken: (botId, auth, threadId) => savedNetlifyToken(logins, botId, CLOUD_TEAM && !threadId ? null : vaultReaders.turn(threadId ?? ""), auth.kind === "session" ? actorKey(auth) : null), ownChat: (auth, threadId) => auth.kind === "session" && teamHost.privateTo(threadId) === personKey(auth.session), home: homedir(), env: process.env }) })); ROUTES.push(createUsageRoutes({
   dataDir: DATA_DIR, prices: operatorPrices,
   budget: () => spendState(cfg, DATA_DIR), caps: (auth) => (auth.scopes.includes("admin") ? usageCapGate.view() : null), onPlan: (instanceId) => registry.lastSnapshot(instanceId)?.billing === "subscription",

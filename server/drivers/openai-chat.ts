@@ -114,7 +114,8 @@ interface RuntimeOptions<Config> {
   billing?: "metered";
   includeUsageInCompleted?: boolean;
   noBodyError?: string;
-  retryScale?: number;
+  /** Per-model multiplier, or a function returning undefined for a model that must not retry inside the adapter. */
+  retryScale?: number | ((model: string) => number | undefined);
   tools?: boolean;
   computerUse?: boolean;
   /** A text-only model keeps the computer and browser tools but never receives a screenshot or attachment. */
@@ -460,6 +461,9 @@ export function createOpenAIChatRuntime<Config>(options: RuntimeOptions<Config>)
     return { messages: [...(system ? [{ role: "system" as const, content: system }] : []), ...replay.history, { role: "user", content }], record, trim: replay.trim };
   };
 
+  const retryScaleFor = (model: string): number | undefined =>
+    typeof options.retryScale === "function" ? options.retryScale(model) : options.retryScale;
+
   const sendTurn = async (turn: SendTurnInput) => {
     if (!options.apiKey) throw new Error(options.missingKeyError);
     if (active.has(turn.threadId)) throw new Error("a turn is already running on this thread");
@@ -673,7 +677,7 @@ export function createOpenAIChatRuntime<Config>(options: RuntimeOptions<Config>)
               if (room && serverOutOfRoom(error) && !answerStreamed && !abort.signal.aborted && busyRetries < RETRY_MAX_ATTEMPTS - 1 && room.fitsWindow(messages, tools.definitions)) {
                 const delayMs = computeBackoff(busyRetries++);
                 emit({ ...base(turn.threadId, turnId), type: "turn.retrying", attempt: busyRetries, delayMs, reason: "overloaded" });
-                await interruptibleDelay(delayMs * (options.retryScale ?? 1), abort.signal).promise;
+                await interruptibleDelay(delayMs * (retryScaleFor(model) ?? 1), abort.signal).promise;
                 abort.signal.throwIfAborted();
                 continue;
               }
@@ -693,7 +697,7 @@ export function createOpenAIChatRuntime<Config>(options: RuntimeOptions<Config>)
                 continue;
               }
               // Never resend once this call streamed (the person already saw or heard it). A stream cut ran nothing upstream, so it resends after earlier tool rounds too (their results are in the request); without a caller opt-in only the cut itself retries.
-              const truncation = error instanceof StreamTruncatedError, retryScale = truncation ? options.retryScale ?? 1 : options.retryScale;
+              const truncation = error instanceof StreamTruncatedError, retryScale = truncation ? retryScaleFor(model) ?? 1 : retryScaleFor(model);
               if (retryScale === undefined || abort.signal.aborted || streamed || error instanceof RuntimeNoticeError || error instanceof CustomHeaderError || (!truncation && ((error instanceof ChatProtocolError && verdict.reason !== "stream_cut") || !verdict.transient)) || (verdict.reason !== "stream_cut" && seenCalls.size) || attempt >= RETRY_MAX_ATTEMPTS - 1) throw error;
               const delayMs = computeBackoff(attempt++);
               emit({ ...base(turn.threadId, turnId), type: "turn.retrying", attempt, delayMs, reason: truncation ? "stream_truncated" : verdict.reason });

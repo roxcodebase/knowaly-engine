@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { EngineAccess, ModelCatalog, ModelSelection, ProviderSnapshot } from "./contracts.ts";
 import { readyToRun, selectDefaultModelSelection, withInstanceConfig, withNewBotEffort, type SelectableInstance } from "./default-model-selection.ts";
 import { ManagedDesktopPolicy } from "./managed-policy.ts";
+import { freeRoutesEnabled, pickFreeOrderDefault, providerEntryIsLocal } from "./free-routes.ts";
 
 const codex = {
   instanceId: "codex",
@@ -285,7 +286,7 @@ describe("new bot default model selection wiring in index.ts", () => {
   };
   const companyClaude = { ...claude, instanceId: "company.fixture.anthropic", models: { default: "company-claude", options: [{ id: "company-claude", label: "Company" }] } };
   const signedOut = { ...claude, snapshot: { state: "available", authenticated: false } satisfies ProviderSnapshot };
-  function server(instances: unknown[], { enrolled = false, companyModelsOnly = false, saved, credit = null, configs = {}, answered }: { enrolled?: boolean; companyModelsOnly?: boolean; saved?: ModelSelection; credit?: string | null; configs?: Record<string, { enabled?: boolean; access?: EngineAccess }>; answered?: (instance: SelectableInstance) => boolean | undefined } = {}) {
+  function server(instances: unknown[], { enrolled = false, companyModelsOnly = false, saved, credit = null, configs = {}, answered, keys = false }: { enrolled?: boolean; companyModelsOnly?: boolean; saved?: ModelSelection; credit?: string | null; configs?: Record<string, { enabled?: boolean; access?: EngineAccess }>; answered?: (instance: SelectableInstance) => boolean | undefined; keys?: boolean } = {}) {
     const managedPolicy = new ManagedDesktopPolicy();
     if (companyModelsOnly) managedPolicy.apply({ organizationId: "11111111-1111-4111-8111-111111111111", organizationName: "Fixture Company", expiresAt: Date.now() + 60_000,
       version: 1, companyModelsOnly: true, allowedEngines: "all", mcp: { allowCustom: true, allowlist: [] },
@@ -293,10 +294,10 @@ describe("new bot default model selection wiring in index.ts", () => {
     const managedDesktop = { owns: (instanceId: string) => enrolled && instanceId.startsWith("company.") };
     const cloudCredit = credit ? { owns: (instanceId: string) => instanceId === credit } : null;
     const describe = vi.fn(async () => instances);
-    const defaultSelection = new Function("hostedModels", "cfg", "registry", "managedDesktop", "managedPolicy", "BUILT_IN_DRIVERS", "selectDefaultModelSelection", "cloudCredit", "providerConfigs", "heldKeys", "withInstanceConfig", "testedAi",
-      `${code}; return defaultSelection;`)(undefined, { defaultModelSelection: saved }, { describe }, managedDesktop, managedPolicy,
+    const defaultSelection = new Function("hostedModels", "cfg", "registry", "managedDesktop", "managedPolicy", "BUILT_IN_DRIVERS", "selectDefaultModelSelection", "cloudCredit", "providerConfigs", "heldKeys", "withInstanceConfig", "testedAi", "freeRoutesEnabled", "pickFreeOrderDefault", "providerEntryIsLocal", "freeRouteUsage",
+      `${code}; return defaultSelection;`)(undefined, { defaultModelSelection: saved, ...(keys ? { openrouter: { key: "sk-or-test" }, groq: { key: "gsk_test" } } : {}) }, { describe }, managedDesktop, managedPolicy,
       [{ driverKind: "claudeAgent", metadata: { displayName: "Claude" } }], selectDefaultModelSelection, cloudCredit, () => configs, null, withInstanceConfig,
-      { answered: answered ?? (() => undefined) }) as (saved?: ModelSelection | null, instances?: readonly SelectableInstance[]) => Promise<ModelSelection>;
+      { answered: answered ?? (() => undefined) }, freeRoutesEnabled, pickFreeOrderDefault, providerEntryIsLocal, { usedToday: async () => 0 }) as (saved?: ModelSelection | null, instances?: readonly SelectableInstance[]) => Promise<ModelSelection>;
     return { defaultSelection, describe, close: () => managedPolicy.close() };
   }
 
@@ -359,6 +360,15 @@ describe("new bot default model selection wiring in index.ts", () => {
     const saved = server([claude, companyRouter], { enrolled: true, companyModelsOnly: true, saved: { instanceId: "claude", model: "claude-default" } });
     await expect(saved.defaultSelection()).resolves.toEqual({ instanceId: "", model: "" });
     policy.close(); saved.close();
+  });
+
+  it("picks the first free route before a paid provider when no default is saved", async () => {
+    const openrouter = { ...codex, instanceId: "openrouter", driverKind: "openai-compat", models: { default: "openrouter/free", options: [{ id: "openrouter/free", label: "Free" }] } };
+    const groq = { ...codex, instanceId: "groq", driverKind: "groq", models: { default: "openai/gpt-oss-120b", options: [{ id: "openai/gpt-oss-120b", label: "Groq" }] } };
+    await expect(server([claude, openrouter, groq], { keys: true }).defaultSelection())
+      .resolves.toEqual({ instanceId: "openrouter", model: "openrouter/free" });
+    await expect(server([claude, openrouter, groq], { keys: true, saved: { instanceId: "claude", model: "claude-default" } }).defaultSelection())
+      .resolves.toEqual({ instanceId: "claude", model: "claude-default" });
   });
 });
 

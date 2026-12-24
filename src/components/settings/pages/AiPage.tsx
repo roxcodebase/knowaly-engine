@@ -5,6 +5,7 @@ import { AutomaticRecoverySettings } from "../../AutomaticRecoverySettings";
 import { ContinueAfterLimitSetting } from "../../ContinueAfterLimitSetting";
 import { DecisionModelSettings } from "../../DecisionModelSettings";
 import { EnginesSettings, OwnSignInSettings } from "../../EnginesSettings";
+import { FreeRoutesSettings } from "../../FreeRoutesSettings";
 import { ImageGenerationSettings } from "../../ImageGenerationSettings";
 import { SettingsFoldRow, SettingsGroup, SettingsRows } from "../../SettingsPrimitives";
 import { VideoGenerationSettings } from "../../VideoGenerationSettings";
@@ -30,6 +31,7 @@ export function AiPage() {
     <AdminOnly>
       <div data-settings-block="providers" className="flex scroll-mt-4 flex-col gap-6">
         <EnginesSettings simple more={{ id: "ai-more", open: more, onToggle: () => setMore((open) => !open) }} />
+        <FreeRoutesSettings />
       </div>
       {!ctx.advanced && (
         <SettingsGroup block="ai-keys-fold">

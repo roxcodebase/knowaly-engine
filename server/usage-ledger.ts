@@ -8,6 +8,7 @@ import type { ResolvedSender } from "../shared/wire.ts";
 import type { CostSource } from "./model-prices.ts";
 import { billableFor, type PriceList } from "./prices.ts";
 import type { RequestAuth } from "./request-auth.ts";
+import type { FreeRouteAttemptRecord } from "../shared/free-routes.ts";
 
 export type UsageBilling = "subscription" | "metered";
 
@@ -55,6 +56,9 @@ export interface UsageRow {
   contextTokens?: number;
   contextWindow?: number;
   usageStatus?: TraceUsageStatus;
+  /** A free automatic route attempt (bookkeeping only; hidden from normal usage totals, CSV and insights). */
+  freeRouteAttempt?: true;
+  freeRoute?: FreeRouteAttemptRecord;
 }
 
 export type UsageGroupBy = "bot" | "model" | "user" | "day" | "engine" | "routine" | "department";
@@ -235,13 +239,17 @@ function monthRows(file: string, requireReadable: boolean): ParsedFile["rows"] {
   }
 }
 
-export function readUsage(dataDir: string, range: { from: Date; to: Date }, { requireReadable = false } = {}): UsageRow[] {
+export function readUsage(
+  dataDir: string,
+  range: { from: Date; to: Date },
+  { requireReadable = false, includeFreeRouteAttempts = false } = {},
+): UsageRow[] {
   const rows: UsageRow[] = [];
   const from = range.from.getTime();
   const to = range.to.getTime();
   for (const key of monthsBetween(range.from, range.to)) {
     for (const { at, row } of monthRows(join(dataDir, DIR, `${key}.jsonl`), requireReadable)) {
-      if (at >= from && at <= to) rows.push(row);
+      if (at >= from && at <= to && (includeFreeRouteAttempts || !row.freeRouteAttempt)) rows.push(row);
     }
   }
   return rows;
@@ -255,7 +263,7 @@ export function readLatestUsage(dataDir: string, now: Date, matches: (row: Usage
     let latestAt = -Infinity;
     let latest: UsageRow | undefined;
     for (const { at, row } of monthRows(join(directory, file), false)) {
-      if (at <= before && at >= latestAt && matches(row)) {
+      if (at <= before && at >= latestAt && !row.freeRouteAttempt && matches(row)) {
         latestAt = at;
         latest = row;
       }
@@ -419,6 +427,7 @@ export function summarizeUsage(
   const splits = new Map<string, Map<string, UsageGroup>>();
   const split = splitBy && splitBy !== groupBy ? splitBy : null;
   for (const row of rows) {
+    if (row.freeRouteAttempt) continue;
     const { key, label } = usageGroupOf(row, groupBy);
     let group = groups.get(key);
     if (!group) {
@@ -468,6 +477,7 @@ export function usageCsv(rows: UsageRow[], prices: PriceList | null = null): str
   const header = ["time", "bot", "model", "engine", "triggered_by", "input_tokens", "output_tokens", "cached_input_tokens", "cost_usd", "cost_source", ...(prices ? ["billable_usd"] : []), "thread", "department", "person"];
   const lines = [header.join(",")];
   for (const row of rows) {
+    if (row.freeRouteAttempt) continue;
     lines.push([
       row.at,
       row.botName || row.botId,
