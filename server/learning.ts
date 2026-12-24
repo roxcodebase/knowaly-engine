@@ -9,6 +9,7 @@ import { DATA_DIR } from "./config.ts";
 import {
   LEARNING_CONTEXT_MAX_BYTES,
   LEARNING_CONTEXT_MAX_ITEMS,
+  LEARNING_CRM_SIGNALS,
   LEARNING_DEFAULT_WORKSPACE,
   LEARNING_MAX_ACTIVE,
   LEARNING_MAX_PROPOSED,
@@ -18,6 +19,7 @@ import {
   buildLearningExport,
   coerceLearningStore,
   coerceLearningWorkspace,
+  crmLearningSignals,
   containsLikelySecret,
   defaultLearningMasterEnabled,
   ensureLearningWorkspace,
@@ -33,12 +35,14 @@ import {
   scrubLearningUsage,
   searchLearningMemories,
   selectLearningMemories,
+  validateLearningCrmSignals,
   validateLearningInput,
   validateLearningPatch,
   validateLearningSource,
   viewLearningWorkspace,
   type LearningActor,
   type LearningContextSelection,
+  type LearningCrmSignals,
   type LearningExport,
   type LearningInput,
   type LearningMemory,
@@ -84,6 +88,7 @@ export interface LearningManagerOptions {
 export interface LearningView {
   workspaceId: string;
   enabled: boolean;
+  crmSignals: LearningCrmSignals;
   memories: LearningMemory[];
   active: LearningMemory[];
   proposed: LearningMemory[];
@@ -185,6 +190,7 @@ export class LearningManager {
     return {
       workspaceId: id,
       enabled: isLearningMasterEnabled(workspace),
+      crmSignals: crmLearningSignals(workspace),
       memories: workspace.memories.map(cloneMemory),
       active: active.map(cloneMemory),
       proposed: proposed.map(cloneMemory),
@@ -221,6 +227,50 @@ export class LearningManager {
       });
     const workspace = this.workspace(id);
     workspace.enabled = enabled;
+    this.save();
+    return this.state(id);
+  }
+
+  setCrmSignals(
+    workspaceId: string,
+    raw: unknown,
+    actor: LearningActor,
+  ): LearningView {
+    const id = requireWorkspace(workspaceId);
+    const who = requireActor(actor);
+    if (!isAdmin(who))
+      throw new LearningError(
+        403,
+        "Only an owner or admin can change CRM learning signals.",
+      );
+    const workspace = this.workspace(id);
+    const source =
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : raw;
+    const input =
+      source && typeof source === "object" && !Array.isArray(source)
+        ? "signals" in source
+          ? (source as Record<string, unknown>).signals
+          : Object.fromEntries(
+              LEARNING_CRM_SIGNALS.filter((key) => key in source).map((key) => [
+                key,
+                (source as Record<string, unknown>)[key],
+              ]),
+            )
+        : source;
+    const checked = validateLearningCrmSignals(
+      input,
+      crmLearningSignals(workspace),
+    );
+    if (!checked.ok) {
+      throw new LearningError(
+        400,
+        "Check the CRM learning signals.",
+        checked.errors,
+      );
+    }
+    workspace.crmSignals = checked.signals;
     this.save();
     return this.state(id);
   }

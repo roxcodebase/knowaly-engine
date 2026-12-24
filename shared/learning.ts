@@ -11,6 +11,90 @@ export function defaultLearningMasterEnabled(): boolean {
   return LEARNING_DEFAULT_MASTER_ENABLED;
 }
 
+export const LEARNING_CRM_SIGNALS = [
+  "winLossReasons",
+  "leadSources",
+  "leadTypes",
+  "mailTemplateReplies",
+  "followUpTimings",
+  "rottenStages",
+] as const;
+export type LearningCrmSignal = (typeof LEARNING_CRM_SIGNALS)[number];
+export type LearningCrmSignals = Record<LearningCrmSignal, boolean>;
+
+export const LEARNING_CRM_SIGNAL_LABELS: Record<LearningCrmSignal, string> = {
+  winLossReasons: "Won and lost reasons",
+  leadSources: "Lead sources that close",
+  leadTypes: "Lead types that close",
+  mailTemplateReplies: "Mail template replies",
+  followUpTimings: "Follow-up timing replies",
+  rottenStages: "Stages where deals rot",
+};
+
+export function defaultLearningCrmSignals(): LearningCrmSignals {
+  return {
+    winLossReasons: true,
+    leadSources: true,
+    leadTypes: true,
+    mailTemplateReplies: true,
+    followUpTimings: true,
+    rottenStages: true,
+  };
+}
+
+export function isLearningCrmSignal(
+  value: unknown,
+): value is LearningCrmSignal {
+  return (
+    typeof value === "string" &&
+    (LEARNING_CRM_SIGNALS as readonly string[]).includes(value)
+  );
+}
+
+export function coerceLearningCrmSignals(
+  raw: unknown,
+  base: LearningCrmSignals = defaultLearningCrmSignals(),
+): LearningCrmSignals {
+  const source =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const signals = { ...base };
+  for (const key of LEARNING_CRM_SIGNALS) {
+    if (typeof source[key] === "boolean") signals[key] = source[key] === true;
+  }
+  return signals;
+}
+
+export function validateLearningCrmSignals(
+  raw: unknown,
+  base: LearningCrmSignals = defaultLearningCrmSignals(),
+):
+  | { ok: true; signals: LearningCrmSignals }
+  | { ok: false; errors: Record<string, string> } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      errors: { signals: "Send CRM learning signal switches." },
+    };
+  }
+  const errors: Record<string, string> = {};
+  const signals = { ...base };
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isLearningCrmSignal(key)) {
+      errors[key] = "Unknown CRM learning signal.";
+      continue;
+    }
+    if (typeof value !== "boolean") {
+      errors[key] = "This signal switch must be on or off.";
+      continue;
+    }
+    signals[key] = value;
+  }
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, signals };
+}
+
 export const LEARNING_KINDS = [
   "preference",
   "fact",
@@ -93,6 +177,8 @@ export interface LearningUse {
 export interface LearningWorkspace {
   /** Omitted on disk means defaultLearningMasterEnabled(). */
   enabled?: boolean;
+  /** CRM learning signal switches; omitted means every CRM signal is on. */
+  crmSignals?: LearningCrmSignals;
   memories: LearningMemory[];
   usage: LearningUse[];
   ignoredProposals: string[];
@@ -640,6 +726,7 @@ export function coerceLearningUsage(raw: unknown): LearningUse[] {
 export function defaultLearningWorkspace(): LearningWorkspace {
   return {
     enabled: defaultLearningMasterEnabled(),
+    crmSignals: defaultLearningCrmSignals(),
     memories: [],
     usage: [],
     ignoredProposals: [],
@@ -686,6 +773,7 @@ export function coerceLearningWorkspace(
     : [];
   return {
     enabled,
+    crmSignals: coerceLearningCrmSignals(item.crmSignals),
     memories,
     usage: coerceLearningUsage(item.usage),
     ignoredProposals,
@@ -732,6 +820,7 @@ export function viewLearningWorkspace(
     ? coerceLearningWorkspace(store.workspaces[workspaceId], workspaceId)
     : {
         enabled: defaultLearningMasterEnabled(),
+        crmSignals: defaultLearningCrmSignals(),
         memories: [],
         usage: [],
         ignoredProposals: [],
@@ -743,15 +832,25 @@ export function ensureLearningWorkspace(
   workspaceId: string,
 ): LearningWorkspace {
   const existing = store.workspaces[workspaceId];
-  if (existing) return existing;
+  if (existing) {
+    if (!existing.crmSignals) existing.crmSignals = defaultLearningCrmSignals();
+    return existing;
+  }
   const created: LearningWorkspace = {
     enabled: defaultLearningMasterEnabled(),
+    crmSignals: defaultLearningCrmSignals(),
     memories: [],
     usage: [],
     ignoredProposals: [],
   };
   store.workspaces[workspaceId] = created;
   return created;
+}
+
+export function crmLearningSignals(
+  workspace: Pick<LearningWorkspace, "crmSignals"> | undefined,
+): LearningCrmSignals {
+  return coerceLearningCrmSignals(workspace?.crmSignals);
 }
 
 export function isLearningMasterEnabled(

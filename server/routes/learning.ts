@@ -258,6 +258,31 @@ export function createLearningRoutes(deps: LearningRoutesDeps): RouteHandler {
         }
         return PASS;
       }
+      if (path === "/api/learning/crm" || path === "/api/learning/crm/") {
+        if (method === "GET") {
+          const workspaceId = workspaceFrom(ctx);
+          const state = manager.state(workspaceId);
+          ctx.json(res, 200, {
+            crmSignals: state.crmSignals,
+            learning: state,
+          });
+          return;
+        }
+        if (method !== "PUT" && method !== "PATCH" && method !== "POST") {
+          return PASS;
+        }
+        if (!admin) {
+          ctx.json(res, 403, {
+            error: "Only an owner or admin can change CRM learning signals.",
+          });
+          return;
+        }
+        const payload = await body(ctx);
+        const workspaceId = workspaceFrom(ctx, payload);
+        const state = manager.setCrmSignals(workspaceId, payload, actor);
+        ctx.json(res, 200, { learning: state });
+        return;
+      }
       if (path === "/api/learning/master" || path === "/api/learning/master/") {
         if (method !== "PUT" && method !== "POST") return PASS;
         if (!admin) {

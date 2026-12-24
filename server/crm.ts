@@ -205,6 +205,7 @@ import type { WorkflowTriggerName } from "../shared/workflows.ts";
 import type { WorkflowTriggerEvent } from "./workflows/triggers.ts";
 import { localDayKey, type ProactivityCrmNudge, type ProactivityCrmSignal } from "../shared/proactivity.ts";
 import { crmProactivityAction, crmProactivityKey } from "./crm-proactivity.ts";
+import type { CrmLearningSnapshot } from "./crm-learning.ts";
 
 const CRM_TRIGGER_DAY_MS = 86_400_000;
 const CRM_PROACTIVITY_DEFAULT_NO_REPLY_DAYS = 3;
@@ -10732,6 +10733,67 @@ export class CrmManager {
       recordType === "activity" ? "activities.view" : recordType === "quote" ? "quotes.view" : "leads.view";
     return this.proactivityCandidates(now, timeZone, [workspaceId])
       .filter((candidate) => candidate.userId === actor.id || crmHasPermission(permissions, permissionFor(candidate.recordType)));
+  }
+
+  /** Raw CRM rows for module 6 learning; no derived numbers, no invented data. */
+  learningSnapshot(workspaceId: string): CrmLearningSnapshot {
+    const deals = this.all(
+      `SELECT d.*, COALESCE(p.name, '') AS pipeline_name,
+        COALESCE(p.rotten_days, 14) AS pipeline_rotten_days,
+        COALESCE(s.name, '') AS stage_name,
+        COALESCE((SELECT h.from_value FROM crm_deal_history h
+          WHERE h.workspace_id = d.workspace_id AND h.deal_id = d.id
+            AND h.kind = 'stage' AND h.to_value = s.name
+          ORDER BY h.at DESC, h.rowid DESC LIMIT 1), s.name, '') AS closed_from_stage
+       FROM crm_deals d
+       LEFT JOIN crm_pipelines p ON p.id = d.pipeline_id AND p.workspace_id = d.workspace_id AND p.deleted_at IS NULL
+       LEFT JOIN crm_stages s ON s.id = d.stage_id AND s.workspace_id = d.workspace_id
+       WHERE d.workspace_id = ? AND d.deleted_at IS NULL
+       ORDER BY d.created_at ASC, d.id ASC LIMIT 5000`,
+      workspaceId,
+    ).map((row) => ({
+      id: str(row.id),
+      pipelineId: str(row.pipeline_id),
+      pipelineName: str(row.pipeline_name),
+      stageId: str(row.stage_id),
+      stageName: str(row.stage_name),
+      closedFromStage: str(row.closed_from_stage),
+      source: str(row.source),
+      leadType: str(row.lead_type),
+      outcome: str(row.outcome),
+      wonLostReason: str(row.won_lost_reason),
+      amount: intOrNull(row.amount),
+      currency: str(row.currency, CRM_DEFAULT_CURRENCY),
+      closedAt: intOrNull(row.closed_at),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+      lastActivityAt: num(row.last_activity_at, num(row.updated_at)),
+      stageEnteredAt: num(row.stage_entered_at, num(row.updated_at)),
+      rottenDays: num(row.pipeline_rotten_days, 14),
+    }));
+    const mails = this.all(
+      `SELECT e.id, e.direction, e.status, COALESCE(e.template_id, '') AS template_id,
+        COALESCE(t.name, '') AS template_name, e.deal_id, e.contact_id,
+        e.mailbox, e.thread_key, e.created_at
+       FROM crm_email_events e
+       LEFT JOIN crm_templates t ON t.id = e.template_id AND t.workspace_id = e.workspace_id AND t.deleted_at IS NULL
+       WHERE e.workspace_id = ? AND e.deleted_at IS NULL
+         AND (e.direction = 'inbound' OR (e.direction = 'outbound' AND e.status IN ('sent', 'reply_received')))
+       ORDER BY e.created_at ASC, e.rowid ASC LIMIT 10000`,
+      workspaceId,
+    ).map((row) => ({
+      id: str(row.id),
+      direction: str(row.direction) === "inbound" ? ("inbound" as const) : ("outbound" as const),
+      status: str(row.status),
+      templateId: str(row.template_id),
+      templateName: str(row.template_name),
+      dealId: nullableStr(row.deal_id),
+      contactId: nullableStr(row.contact_id),
+      mailbox: str(row.mailbox),
+      threadKey: str(row.thread_key),
+      createdAt: num(row.created_at),
+    }));
+    return { workspaceId, deals, mails };
   }
 
   private emitWebhookEvent(workspaceId: string, event: CrmWebhookEvent, record: CrmWebhookRecord): void {
