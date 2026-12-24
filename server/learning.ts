@@ -24,6 +24,7 @@ import {
   defaultLearningMasterEnabled,
   ensureLearningWorkspace,
   isLearningMasterEnabled,
+  isLearningBrowseEnabled,
   isLearningWorkspaceId,
   learningFactKey,
   learningStats,
@@ -88,6 +89,7 @@ export interface LearningManagerOptions {
 export interface LearningView {
   workspaceId: string;
   enabled: boolean;
+  browseEnabled: boolean;
   crmSignals: LearningCrmSignals;
   memories: LearningMemory[];
   active: LearningMemory[];
@@ -190,6 +192,7 @@ export class LearningManager {
     return {
       workspaceId: id,
       enabled: isLearningMasterEnabled(workspace),
+      browseEnabled: isLearningBrowseEnabled(workspace),
       crmSignals: crmLearningSignals(workspace),
       memories: workspace.memories.map(cloneMemory),
       active: active.map(cloneMemory),
@@ -227,6 +230,28 @@ export class LearningManager {
       });
     const workspace = this.workspace(id);
     workspace.enabled = enabled;
+    this.save();
+    return this.state(id);
+  }
+
+  setBrowseEnabled(
+    workspaceId: string,
+    browseEnabled: boolean,
+    actor: LearningActor,
+  ): LearningView {
+    const id = requireWorkspace(workspaceId);
+    const who = requireActor(actor);
+    if (!isAdmin(who))
+      throw new LearningError(
+        403,
+        "Only an owner or admin can change the browse learning switch.",
+      );
+    if (typeof browseEnabled !== "boolean")
+      throw new LearningError(400, "enabled must be true or false.", {
+        enabled: "Enabled must be true or false.",
+      });
+    const workspace = this.workspace(id);
+    workspace.browseEnabled = browseEnabled;
     this.save();
     return this.state(id);
   }
@@ -854,4 +879,5 @@ export {
   normalizeLearningSource,
   coerceLearningWorkspace,
   isLearningMasterEnabled,
+  isLearningBrowseEnabled,
 };

@@ -3,6 +3,7 @@
 import type { ServerResponse } from "node:http";
 import { ownerOrAdmin, type RequestAuth } from "../request-auth.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./pass.ts";
+import { loadConfig } from "../config.ts";
 import { CrmError, crmWorkspaceId, type CrmListQuery, type CrmManager } from "../crm.ts";
 import { coerceProactivityCrmSettings, type ProactivityCrmSettings } from "../../shared/proactivity.ts";
 import {
@@ -1019,7 +1020,9 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
             return;
           }
           const workspaceId = workspaceFrom(ctx);
-          const workspaceName = ctx.url.searchParams.get("workspaceName") ?? undefined;
+          const workspaceName = ctx.url.searchParams.get("workspaceName")?.trim()
+            || loadConfig().workspaceDisplayName?.trim()
+            || undefined;
           const pdf = manager.quotePdfStream(workspaceId, id, actor, workspaceName);
           await writePdf(ctx, pdf.filename, pdf.chunks);
           return;

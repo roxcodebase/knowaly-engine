@@ -40,6 +40,12 @@ export const PROACTIVITY_DEFAULT_CADENCE_MINUTES = 120;
 export const PROACTIVITY_MAX_TOPICS = 20;
 export const PROACTIVITY_MAX_TOPIC_LENGTH = 200;
 
+/** One shared place for the proactivity master switch default used by the app and the engine. */
+export const PROACTIVITY_DEFAULT_MASTER_ENABLED = false;
+export function defaultProactivityMasterEnabled(): boolean {
+  return PROACTIVITY_DEFAULT_MASTER_ENABLED;
+}
+
 export interface ProactivityQuietHours {
   start: string;
   end: string;
@@ -151,7 +157,7 @@ export function defaultProactivityActions(): ProactivityActions {
 
 export function defaultProactivityPolicy(): ProactivityPolicy {
   return {
-    enabled: false,
+    enabled: defaultProactivityMasterEnabled(),
     actions: defaultProactivityActions(),
     quietHours: {
       start: PROACTIVITY_DEFAULT_QUIET_START,
@@ -255,7 +261,7 @@ export function coerceProactivityPolicy(
       ? base.quietHours.end
       : (quiet.end as string);
   return {
-    enabled: source.enabled === true,
+    enabled: source.enabled === undefined ? base.enabled : source.enabled === true,
     actions: {
       ideas: actions.ideas === true,
       askingForIdeas: actions.askingForIdeas === true,

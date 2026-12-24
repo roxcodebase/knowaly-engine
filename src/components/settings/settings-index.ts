@@ -1,6 +1,6 @@
 import { isSettingsPage } from "./settings-pages";
 import {
-  Archive, ArrowLeftRight, Bot, Coins, CreditCard, HardDrive, LockKeyhole, Monitor, Network, Palette, Server, ShieldCheck, SlidersHorizontal, Sparkles, ToggleRight, Users,
+  Archive, ArrowLeftRight, AudioLines, Bell, BookOpen, Bot, Briefcase, Coins, CreditCard, HardDrive, LockKeyhole, Mail, Monitor, Network, Palette, Server, ShieldCheck, SlidersHorizontal, Sparkles, ToggleRight, Users, Workflow,
   type LucideIcon,
 } from "lucide-react";
 import type { LocaleKey } from "@/locales";
@@ -39,6 +39,8 @@ export interface SettingsContext {
   savedSteps?: boolean;
   /** an engine here takes the person's own sign-in (a Team Cloud member's own Claude), which the AI page offers them */
   ownSignIn?: boolean;
+  /** the paid CRM feature flag is on for this workspace */
+  crm: boolean;
 }
 
 export interface SettingsPage {
@@ -92,6 +94,18 @@ export const SETTINGS_PAGES: readonly SettingsPage[] = [
     synonyms: ["installations", "fleet", "clients", "tenants"] },
   { id: "features", owner: "place", labelKey: "settings.page.features", icon: ToggleRight, when: adminPage,
     synonyms: ["features", "turn off", "turn on", "hide", "skill burger", "skill burgers", "tabs", "thread tabs"] },
+  { id: "email", owner: "place", labelKey: "settings.page.email", icon: Mail, when: notClient,
+    synonyms: ["email", "mail", "mailbox", "mailboxes", "signature", "signatures", "send approval", "allowlist"] },
+  { id: "flows", owner: "place", labelKey: "settings.page.flows", icon: Workflow, when: notClient,
+    synonyms: ["flows", "flow", "workflow", "workflows", "limits", "runs", "automations"] },
+  { id: "proactivity", owner: "place", labelKey: "settings.page.proactivity", icon: Bell, when: notClient,
+    synonyms: ["proactivity", "proactive", "check in", "check-in", "updates"] },
+  { id: "learning", owner: "place", labelKey: "settings.page.learning", icon: BookOpen, when: notClient,
+    synonyms: ["learning", "memory", "memories", "notes", "browse learning"] },
+  { id: "crm", owner: "place", labelKey: "settings.page.crm", icon: Briefcase, when: (ctx) => notClient(ctx) && ctx.crm === true,
+    synonyms: ["crm", "contacts", "companies", "deals", "quotes", "pipeline"] },
+  { id: "voice", owner: "place", labelKey: "settings.page.voice", icon: AudioLines, when: notClient,
+    synonyms: ["speech", "voice", "voices", "tts", "microphone", "audio"] },
   { id: "account", owner: "account", labelKey: "settings.page.account", when: () => true,
     synonyms: ["account", "sign in", "log in", "log out", "sign out", "email", "organization", "mausbot cloud"] },
   { id: "plan", owner: "account", labelKey: "settings.page.plan", icon: CreditCard, when: (ctx) => !ctx.client && ctx.plan,
@@ -167,7 +181,7 @@ export function resolveSettingsTarget(requested: AppSettingsSection, ctx: Settin
 /** A context with every page showing (Advanced mode), for tests and previews to narrow down. */
 export const fullContext = (over: Partial<SettingsContext> = {}): SettingsContext => ({
   desktop: true, here: true, home: true, cloud: false, team: false, client: false, admin: true, places: false, plan: true,
-  organization: false, environments: true, installations: false, skills: false, advanced: true, savedSteps: true, ...over,
+  organization: false, environments: true, installations: false, skills: false, advanced: true, savedSteps: true, crm: false, ...over,
 });
 
 /** One row, section or page search can open. `label` beats `labelKey` where the name is not a string of the app's. */

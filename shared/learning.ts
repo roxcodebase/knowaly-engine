@@ -11,6 +11,12 @@ export function defaultLearningMasterEnabled(): boolean {
   return LEARNING_DEFAULT_MASTER_ENABLED;
 }
 
+/** One shared place for the browse-learning switch's default. Existing workspaces without a stored value keep browsing on. */
+export const LEARNING_DEFAULT_BROWSE_ENABLED = true;
+export function defaultLearningBrowseEnabled(): boolean {
+  return LEARNING_DEFAULT_BROWSE_ENABLED;
+}
+
 export const LEARNING_CRM_SIGNALS = [
   "winLossReasons",
   "leadSources",
@@ -177,6 +183,8 @@ export interface LearningUse {
 export interface LearningWorkspace {
   /** Omitted on disk means defaultLearningMasterEnabled(). */
   enabled?: boolean;
+  /** Omitted on disk means defaultLearningBrowseEnabled(). */
+  browseEnabled?: boolean;
   /** CRM learning signal switches; omitted means every CRM signal is on. */
   crmSignals?: LearningCrmSignals;
   memories: LearningMemory[];
@@ -726,6 +734,7 @@ export function coerceLearningUsage(raw: unknown): LearningUse[] {
 export function defaultLearningWorkspace(): LearningWorkspace {
   return {
     enabled: defaultLearningMasterEnabled(),
+    browseEnabled: defaultLearningBrowseEnabled(),
     crmSignals: defaultLearningCrmSignals(),
     memories: [],
     usage: [],
@@ -752,6 +761,10 @@ export function coerceLearningWorkspace(
     typeof item.enabled === "boolean"
       ? item.enabled
       : defaultLearningMasterEnabled();
+  const browseEnabled =
+    typeof item.browseEnabled === "boolean"
+      ? item.browseEnabled
+      : defaultLearningBrowseEnabled();
   const memories: LearningMemory[] = [];
   const seen = new Set<string>();
   if (Array.isArray(item.memories)) {
@@ -773,6 +786,7 @@ export function coerceLearningWorkspace(
     : [];
   return {
     enabled,
+    browseEnabled,
     crmSignals: coerceLearningCrmSignals(item.crmSignals),
     memories,
     usage: coerceLearningUsage(item.usage),
@@ -820,6 +834,7 @@ export function viewLearningWorkspace(
     ? coerceLearningWorkspace(store.workspaces[workspaceId], workspaceId)
     : {
         enabled: defaultLearningMasterEnabled(),
+        browseEnabled: defaultLearningBrowseEnabled(),
         crmSignals: defaultLearningCrmSignals(),
         memories: [],
         usage: [],
@@ -833,11 +848,13 @@ export function ensureLearningWorkspace(
 ): LearningWorkspace {
   const existing = store.workspaces[workspaceId];
   if (existing) {
+    if (existing.browseEnabled === undefined) existing.browseEnabled = defaultLearningBrowseEnabled();
     if (!existing.crmSignals) existing.crmSignals = defaultLearningCrmSignals();
     return existing;
   }
   const created: LearningWorkspace = {
     enabled: defaultLearningMasterEnabled(),
+    browseEnabled: defaultLearningBrowseEnabled(),
     crmSignals: defaultLearningCrmSignals(),
     memories: [],
     usage: [],
@@ -859,6 +876,14 @@ export function isLearningMasterEnabled(
   return typeof workspace?.enabled === "boolean"
     ? workspace.enabled
     : defaultLearningMasterEnabled();
+}
+
+export function isLearningBrowseEnabled(
+  workspace: Pick<LearningWorkspace, "browseEnabled"> | undefined,
+): boolean {
+  return typeof workspace?.browseEnabled === "boolean"
+    ? workspace.browseEnabled
+    : defaultLearningBrowseEnabled();
 }
 
 export function isLearningMemoryActive(memory: LearningMemory): boolean {
@@ -1117,7 +1142,7 @@ export function searchLearningMemories(
   limit = LEARNING_SEARCH_MAX_ITEMS,
 ): LearningSearchResult {
   const workspace = viewLearningWorkspace(store, workspaceId);
-  if (!isLearningMasterEnabled(workspace))
+  if (!isLearningMasterEnabled(workspace) || !isLearningBrowseEnabled(workspace))
     return { items: [], memoryIds: [], count: 0, hasMore: false };
   const max = Math.min(Math.max(1, limit), LEARNING_SEARCH_MAX_ITEMS);
   const terms = queryTerms(query);

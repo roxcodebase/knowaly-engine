@@ -630,6 +630,31 @@ describe("learning routes", () => {
     expect(await call("GET", "/api/other")).toMatchObject({ out: PASS });
   });
 
+  it("turns browse-learning off and on through the shared switch", async () => {
+    const { call } = routeSetup();
+    const initial = await call("GET", "/api/learning?workspace=default");
+    expect(
+      (initial.call?.body as { learning: { browseEnabled: boolean } }).learning
+        .browseEnabled,
+    ).toBe(true);
+    const off = await call("PUT", "/api/learning/browse?workspace=default", {
+      enabled: false,
+    });
+    expect(off.call?.status).toBe(200);
+    expect(
+      (off.call?.body as { learning: { browseEnabled: boolean } }).learning
+        .browseEnabled,
+    ).toBe(false);
+    const backOn = await call("PUT", "/api/learning/browse?workspace=default", {
+      enabled: true,
+    });
+    expect(backOn.call?.status).toBe(200);
+    expect(
+      (backOn.call?.body as { learning: { browseEnabled: boolean } }).learning
+        .browseEnabled,
+    ).toBe(true);
+  });
+
   it("runs the internal learning tool actions for Workers", async () => {
     const { manager: learning } = manager();
     learning.setEnabled("default", true, OWNER);

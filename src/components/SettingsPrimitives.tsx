@@ -132,13 +132,13 @@ export function SettingRow({
             on the whole block, so an inert row's 40% control lines up with the row, not its first line. */}
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-6 gap-y-3">
           <div className="flex min-w-[min(100%,7rem)] flex-1 flex-col">
-            <div id={titleId} className={cn("flex min-w-0 items-center gap-1.5 text-[14px] leading-5", quiet ? "text-ink-secondary" : "text-ink")}>{title}{tag && <SettingsTag>{tag}</SettingsTag>}</div>
+            <div id={titleId} className={cn("flex min-w-0 items-center gap-1.5 break-words text-[14px] leading-5 [overflow-wrap:anywhere]", quiet ? "text-ink-secondary" : "text-ink")}>{title}{tag && <SettingsTag>{tag}</SettingsTag>}</div>
             {subtitle && <div className="mt-0.5 min-w-0 text-pretty break-words text-[13px] leading-[18px] text-ink-secondary">{subtitle}</div>}
             {message && <div className="mt-1 min-w-0 text-pretty break-words text-[12px] leading-4 text-ink-secondary">{message}</div>}
             {quiet && <div data-settings-reason="" className="mt-1 text-[12px] leading-4 text-ink-secondary">{inert}</div>}
           </div>
           {children != null && children !== false && (
-            <div data-settings-control="" className={cn("ml-auto flex shrink-0 items-center gap-2 self-center", CONTROL_FIT, quiet && "pointer-events-none opacity-40")} {...(quiet ? { inert: true } : {})}>{children}</div>
+            <div data-settings-control="" className={cn("ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-2 self-center", CONTROL_FIT, quiet && "pointer-events-none opacity-40")} {...(quiet ? { inert: true } : {})}>{children}</div>
           )}
         </div>
       </div>
@@ -185,7 +185,7 @@ export function SettingsGroup({ label, block, actions, footnote, description, ch
             {label && <h3 id={labelId} className="min-w-0 text-[13px] font-medium leading-[18px] text-ink">{label}</h3>}
             {actions && <div data-settings-actions="" className="ml-auto flex shrink-0 items-center gap-2">{actions}</div>}
           </div>
-          {description && <p className="text-[13px] leading-[18px] text-ink-secondary">{description}</p>}
+          {description && <p className="text-pretty break-words text-[13px] leading-[18px] text-ink-secondary [overflow-wrap:anywhere]">{description}</p>}
         </div>
       )}
       {children}
@@ -228,14 +228,14 @@ export function SettingsLinkRow({ title, subtitle, value, badge, leading, extern
       className="group flex min-h-11 w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-menu-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus motion-reduce:transition-none">
       {leading !== undefined && <span data-settings-slot="" className={SLOT}>{leading}</span>}
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="text-[14px] leading-5 text-ink">{title}</span>
-        {subtitle && <span className="text-[13px] leading-[18px] text-pretty text-ink-secondary">{subtitle}</span>}
+        <span className="text-pretty break-words text-[14px] leading-5 text-ink [overflow-wrap:anywhere]">{title}</span>
+        {subtitle && <span className="text-pretty break-words text-[13px] leading-[18px] text-ink-secondary [overflow-wrap:anywhere]">{subtitle}</span>}
       </span>
-      <span className="ml-3 flex shrink-0 items-center gap-1.5 text-[13px] leading-5 text-ink-secondary">
+      <span className="ml-3 flex min-w-0 max-w-[55%] shrink items-center justify-end gap-1.5 text-right text-[13px] leading-5 text-ink-secondary">
         {badge}
-        {value}
-        {external ? <ArrowUpRight size={12} aria-hidden="true" className="text-ink-tertiary" />
-          : <ChevronRight size={14} aria-hidden="true" className="-mr-1 text-ink-tertiary rtl:-scale-x-100" />}
+        {value != null && value !== false && <span className="min-w-0 break-words [overflow-wrap:anywhere]">{value}</span>}
+        {external ? <ArrowUpRight size={12} aria-hidden="true" className="shrink-0 text-ink-tertiary" />
+          : <ChevronRight size={14} aria-hidden="true" className="-mr-1 shrink-0 text-ink-tertiary rtl:-scale-x-100" />}
       </span>
     </button>
   );
@@ -259,12 +259,12 @@ export function SettingsFoldRow({ id, title, subtitle, value, leading, open, onT
         className="group flex min-h-11 w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-menu-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus motion-reduce:transition-none">
         {leading !== undefined && <span data-settings-slot="" className={SLOT}>{leading}</span>}
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="text-[14px] leading-5 text-ink">{title}</span>
-          {subtitle && <span className="text-[13px] leading-[18px] text-pretty text-ink-secondary">{subtitle}</span>}
+          <span className="text-pretty break-words text-[14px] leading-5 text-ink [overflow-wrap:anywhere]">{title}</span>
+          {subtitle && <span className="text-pretty break-words text-[13px] leading-[18px] text-ink-secondary [overflow-wrap:anywhere]">{subtitle}</span>}
         </span>
-        <span className="ml-3 flex shrink-0 items-center gap-1.5 text-[13px] leading-5 text-ink-secondary">
-          {value}
-          <ChevronRight size={14} aria-hidden="true" className={cn("-mr-1 text-ink-tertiary transition-transform duration-150 motion-reduce:transition-none rtl:-scale-x-100", open && "rotate-90")} />
+        <span className="ml-3 flex min-w-0 max-w-[55%] shrink items-center justify-end gap-1.5 text-right text-[13px] leading-5 text-ink-secondary">
+          {value != null && value !== false && <span className="min-w-0 break-words [overflow-wrap:anywhere]">{value}</span>}
+          <ChevronRight size={14} aria-hidden="true" className={cn("-mr-1 shrink-0 text-ink-tertiary transition-transform duration-150 motion-reduce:transition-none rtl:-scale-x-100", open && "rotate-90")} />
         </span>
       </button>
     </div>

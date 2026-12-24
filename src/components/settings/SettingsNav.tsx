@@ -95,12 +95,12 @@ function IdentityRow({ page, current, badge, name, line, onOpen, narrow }: {
   return (
     <button type="button" data-settings-page={page} data-settings-section={page} data-settings-identity="" aria-current={current ? "page" : undefined} onClick={onOpen}
       onMouseEnter={() => void preloadSettingsPage(page)} onFocus={() => void preloadSettingsPage(page)}
-      className={cn("flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left", narrow ? "h-12" : "h-11", "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
+      className={cn("flex w-full shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left", narrow ? "min-h-12" : "min-h-11", "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
         current ? "bg-menu-active" : "hover:bg-menu-hover")}>
       <span className="flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-[6px]">{badge}</span>
       <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-[14px] font-medium leading-[18px] text-ink">{name}</span>
-        <span className="truncate text-[12px] leading-4 text-ink-secondary">{line}</span>
+        <span className="text-pretty break-words text-[14px] font-medium leading-[18px] text-ink [overflow-wrap:anywhere]">{name}</span>
+        <span className="text-pretty break-words text-[12px] leading-4 text-ink-secondary [overflow-wrap:anywhere]">{line}</span>
       </span>
       {narrow && <ChevronRight size={14} aria-hidden="true" className="shrink-0 text-ink-tertiary rtl:-scale-x-100" />}
     </button>
@@ -377,12 +377,14 @@ function HitRow({ ctx, place, hit, query, onHit }: { ctx: SettingsContext; place
 const PAGE_OWNER: Record<SettingsPageId, SettingsOwner> = {
   overview: "place", devices: "place", ai: "place", bots: "place", desktops: "place", vault: "place", usage: "place", transfer: "place", storage: "place",
   data: "place", people: "place", installations: "place", account: "account", plan: "account", app: "app", general: "app", appearance: "app", privacy: "app", features: "place",
+  email: "place", flows: "place", proactivity: "place", learning: "place", crm: "place", voice: "place",
 };
 
 const PAGE_KEY: Partial<Record<SettingsPageId, Parameters<typeof t>[0]>> = {
   devices: "settings.page.devices", ai: "settings.group.ai", bots: "settings.page.bots", desktops: "settings.page.desktops",
   vault: "settings.section.vault", usage: "settings.page.spending", transfer: "settings.page.importExport", storage: "settings.page.storage", data: "settings.page.data", people: "settings.section.people",
   installations: "settings.section.workspaces", plan: "settings.page.plan", general: "settings.section.general", appearance: "settings.section.appearance", privacy: "settings.general.privacy", features: "settings.page.features",
+  email: "settings.page.email", flows: "settings.page.flows", proactivity: "settings.page.proactivity", learning: "settings.page.learning", crm: "settings.page.crm", voice: "settings.page.voice",
 };
 
 /** A result's second line: its owner and its page ("This computer › Devices"), or what a jump opens. */

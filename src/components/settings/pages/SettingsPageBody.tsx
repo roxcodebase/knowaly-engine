@@ -51,6 +51,12 @@ const LAZY_PAGES: Partial<Record<SettingsPageId, LazyPage>> = {
   appearance: lazyPage(() => import("./AppPages").then((m) => m.AppearancePage)),
   privacy: lazyPage(() => import("./AppPages").then((m) => m.PrivacyPage)),
   features: lazyPage(() => import("./FeaturesPage").then((m) => m.FeaturesPage)),
+  email: lazyPage(() => import("./FeaturePages").then((m) => m.EmailSettingsPage)),
+  flows: lazyPage(() => import("./FeaturePages").then((m) => m.FlowsSettingsPage)),
+  proactivity: lazyPage(() => import("./FeaturePages").then((m) => m.ProactivitySettingsPage)),
+  learning: lazyPage(() => import("./FeaturePages").then((m) => m.LearningSettingsPage)),
+  crm: lazyPage(() => import("./FeaturePages").then((m) => m.CrmSettingsPage)),
+  voice: lazyPage(() => import("./FeaturePages").then((m) => m.VoiceSettingsPage)),
 };
 
 export function preloadSettingsPage(page: SettingsPageId): Promise<void> {

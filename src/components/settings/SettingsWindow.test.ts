@@ -58,11 +58,36 @@ describe("the Settings window", () => {
   it("opens with the place, Your account and This app, each headed by an identity row", () => {
     fixture.advanced = true;
     const html = render();
-    expect(navPages(html)).toEqual(["overview", "devices", "ai", "bots", "desktops", "vault", "usage", "transfer", "data", "features", "account", "app", "general", "appearance", "privacy"]);
+    expect(navPages(html)).toEqual(["overview", "devices", "ai", "bots", "desktops", "vault", "usage", "transfer", "data", "features", "email", "flows", "proactivity", "learning", "voice", "account", "app", "general", "appearance", "privacy"]);
     expect(html).toContain("This computer");
     expect(html).toContain("Your account");
     expect(html).toContain("This app");
     expect(html).toContain('aria-current="page"');
+  });
+
+  it("shows every built feature group on the Settings home, with CRM only when its flag is on", () => {
+    const home = render("overview");
+    for (const block of ["home-general", "home-email", "home-vault", "home-flows", "home-proactivity", "home-learning", "home-voice", "home-providers"]) {
+      expect(home).toContain(`data-settings-block="${block}"`);
+    }
+    expect(home).not.toContain('data-settings-block="home-crm"');
+    expect(home).toContain("Workspace display name");
+    expect(home).toContain("Free automatic providers and your own paid keys.");
+    fixture.config = { features: { crm: true } };
+    const withCrm = render("overview");
+    expect(withCrm).toContain('data-settings-block="home-crm"');
+  });
+
+  it("renders every new feature settings page, with CRM only under its paid flag", () => {
+    expect(render("email")).toContain("Reading mailboxes…");
+    expect(render("email")).toContain("Signatures");
+    expect(render("flows")).toContain("Nodes per Flow");
+    expect(render("proactivity")).toContain("Reading proactivity…");
+    expect(render("learning")).toContain("Reading learning notes…");
+    expect(render("voice")).toContain("Voice providers and keys");
+    expect(render("crm")).not.toContain("Open CRM settings");
+    fixture.config = { features: { crm: true } };
+    expect(render("crm")).toContain("Open CRM settings");
   });
 
   it("titles Overview with the place's name and its status line, never For …", () => {
@@ -80,7 +105,7 @@ describe("the Settings window", () => {
     expect(render("appearance")).toContain("MausBot on this device");
   });
 
-  const SIMPLE_NAV = ["overview", "devices", "ai", "vault", "usage", "transfer", "features", "account", "plan", "app", "appearance", "privacy"];
+  const SIMPLE_NAV = ["overview", "devices", "ai", "vault", "usage", "transfer", "features", "email", "flows", "proactivity", "learning", "voice", "account", "plan", "app", "appearance", "privacy"];
   const SIMPLE_PEOPLE: Array<[string, () => void]> = [
     ["a person with only this computer", () => vi.stubGlobal("window", desktopHere({ cloudAccount: { state: () => new Promise(() => {}), onState: () => () => {} } }))],
     ["This computer's rail, with My Cloud", () => vi.stubGlobal("window", desktopHere({ cloudAccount: { state: () => new Promise(() => {}), onState: () => () => {} }, workspaces: { state: () => new Promise(() => {}), places: () => new Promise(() => {}) } }))],

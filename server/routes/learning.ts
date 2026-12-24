@@ -300,6 +300,23 @@ export function createLearningRoutes(deps: LearningRoutesDeps): RouteHandler {
         });
         return;
       }
+      if (path === "/api/learning/browse" || path === "/api/learning/browse/") {
+        if (method !== "PUT" && method !== "POST") return PASS;
+        if (!admin) {
+          ctx.json(res, 403, {
+            error: "Only an owner or admin can change the browse learning switch.",
+          });
+          return;
+        }
+        const payload = await body(ctx);
+        const workspaceId = workspaceFrom(ctx, payload);
+        if (typeof payload.enabled !== "boolean")
+          throw new LearningError(400, "enabled must be true or false.");
+        ctx.json(res, 200, {
+          learning: manager.setBrowseEnabled(workspaceId, payload.enabled, actor),
+        });
+        return;
+      }
       if (path === "/api/learning/export" || path === "/api/learning/export/") {
         if (method !== "GET") return PASS;
         const payload: Record<string, unknown> = {};
