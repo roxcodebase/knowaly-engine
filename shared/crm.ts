@@ -59,6 +59,10 @@ export const CRM_TEMPLATE_VARIABLES = [
   "quote.total",
   "workspace.name",
   "owner.name",
+  "booking.time",
+  "booking.joinUrl",
+  "booking.cancelUrl",
+  "booking.rescheduleUrl",
 ] as const;
 export type CrmTemplateVariable = (typeof CRM_TEMPLATE_VARIABLES)[number];
 export const CRM_QUOTE_STATUSES = ["draft", "sent", "accepted", "rejected", "expired"] as const;
@@ -2478,9 +2482,109 @@ export type CrmGridSettings = {
 };
 
 export type CrmCardSettings = { fields: string[] };
+
+export const BOOKING_DAY_MINUTES = 24 * 60;
+export type BookingAvailability = {
+  workingDays: number[];
+  startTime: string;
+  endTime: string;
+  slotLengthMinutes: number;
+  bufferMinutes: number;
+  timeZone: string;
+  dailyCap: number;
+  minNoticeMinutes: number;
+};
+export type BookingPreferences = {
+  token: string;
+  availability: BookingAvailability;
+  stageId: string | null;
+  pipelineId: string | null;
+  displayName: string;
+  role: "owner" | "admin" | "member";
+  linkCreatedAt: number;
+};
+export const CRM_DEFAULT_BOOKING_AVAILABILITY: BookingAvailability = {
+  workingDays: [1, 2, 3, 4, 5],
+  startTime: "09:00",
+  endTime: "17:00",
+  slotLengthMinutes: 30,
+  bufferMinutes: 10,
+  timeZone: "UTC",
+  dailyCap: 5,
+  minNoticeMinutes: 120,
+};
+export function isValidBookingTimeZone(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim() || value.length > 80) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: value.trim() }).format(0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function bookingClock(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(value.trim());
+  if (!match) return fallback;
+  return `${match[1]}:${match[2]}`;
+}
+function bookingClockMinutes(value: string): number {
+  const [hour, minute] = value.split(":").map((part) => Number(part));
+  return (hour || 0) * 60 + (minute || 0);
+}
+function bookingInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+export function normalizeBookingAvailability(raw: unknown): BookingAvailability {
+  const input = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const defaults = CRM_DEFAULT_BOOKING_AVAILABILITY;
+  let workingDays = defaults.workingDays;
+  if (Array.isArray(input.workingDays)) {
+    const days = [...new Set(input.workingDays.map((day) => Number(day)).filter((day) => Number.isInteger(day) && day >= 1 && day <= 7))].sort((a, b) => a - b);
+    if (days.length) workingDays = days;
+  }
+  const startTime = bookingClock(input.startTime, defaults.startTime);
+  let endTime = bookingClock(input.endTime, defaults.endTime);
+  if (bookingClockMinutes(endTime) <= bookingClockMinutes(startTime)) endTime = defaults.endTime;
+  return {
+    workingDays,
+    startTime,
+    endTime,
+    slotLengthMinutes: bookingInt(input.slotLengthMinutes, 5, 240, defaults.slotLengthMinutes),
+    bufferMinutes: bookingInt(input.bufferMinutes, 0, 120, defaults.bufferMinutes),
+    timeZone: isValidBookingTimeZone(input.timeZone) ? input.timeZone.trim() : defaults.timeZone,
+    dailyCap: bookingInt(input.dailyCap, 1, 50, defaults.dailyCap),
+    minNoticeMinutes: bookingInt(input.minNoticeMinutes, 0, 10080, defaults.minNoticeMinutes),
+  };
+}
+const BOOKING_TOKEN_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+export function normalizeBookingPreferences(raw: unknown): BookingPreferences | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const input = raw as Record<string, unknown>;
+  const token = typeof input.token === "string" && BOOKING_TOKEN_PATTERN.test(input.token) ? input.token : "";
+  const role = input.role === "owner" || input.role === "admin" || input.role === "member" ? input.role : "member";
+  const stageId = typeof input.stageId === "string" && input.stageId.trim() ? input.stageId.trim().slice(0, 128) : null;
+  const pipelineId = typeof input.pipelineId === "string" && input.pipelineId.trim() ? input.pipelineId.trim().slice(0, 128) : null;
+  return {
+    token,
+    availability: normalizeBookingAvailability(input.availability),
+    stageId,
+    pipelineId,
+    displayName: typeof input.displayName === "string" ? input.displayName.replace(/\s+/g, " ").trim().slice(0, 80) : "",
+    role,
+    linkCreatedAt: typeof input.linkCreatedAt === "number" && Number.isFinite(input.linkCreatedAt) ? Math.trunc(input.linkCreatedAt) : 0,
+  };
+}
+export function isValidBookingToken(token: unknown): token is string {
+  return typeof token === "string" && BOOKING_TOKEN_PATTERN.test(token);
+}
+
 export type CrmPreferences = {
   grids: Partial<Record<CrmGridId, CrmGridSettings>>;
   cards?: Partial<Record<CrmGridId, CrmCardSettings>>;
+  booking?: BookingPreferences;
 };
 
 export const CRM_GRID_COLUMNS: Record<CrmGridId, readonly string[]> = {
@@ -2519,6 +2623,7 @@ export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { grids: {} };
   const gridsRaw = (raw as Record<string, unknown>).grids;
   const cardsRaw = (raw as Record<string, unknown>).cards;
+  const booking = normalizeBookingPreferences((raw as Record<string, unknown>).booking);
   const cards: Partial<Record<CrmGridId, CrmCardSettings>> = {};
   if (cardsRaw && typeof cardsRaw === "object" && !Array.isArray(cardsRaw)) {
     const deals = (cardsRaw as Record<string, unknown>).deals;
@@ -2536,7 +2641,7 @@ export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
       cards.deals = { fields: fields.length ? fields : [...CRM_DEFAULT_LEAD_CARD_FIELDS] };
     }
   }
-  if (!gridsRaw || typeof gridsRaw !== "object" || Array.isArray(gridsRaw)) return { grids: {}, ...(Object.keys(cards).length ? { cards } : {}) };
+  if (!gridsRaw || typeof gridsRaw !== "object" || Array.isArray(gridsRaw)) return { grids: {}, ...(Object.keys(cards).length ? { cards } : {}), ...(booking ? { booking } : {}) };
   const grids: Partial<Record<CrmGridId, CrmGridSettings>> = {};
   for (const id of CRM_GRID_IDS) {
     const value = (gridsRaw as Record<string, unknown>)[id];
@@ -2553,7 +2658,7 @@ export function normalizeCrmPreferences(raw: unknown): CrmPreferences {
     const pageSize = [10, 25, 50, 100].includes(size) ? size : defaults.pageSize;
     grids[id] = { columns: columns.length ? columns : [...allowed], sort, dir, pageSize };
   }
-  return { grids, ...(Object.keys(cards).length ? { cards } : {}) };
+  return { grids, ...(Object.keys(cards).length ? { cards } : {}), ...(booking ? { booking } : {}) };
 }
 
 export function cardFieldsFor(preferences: CrmPreferences, id: CrmGridId = "deals"): string[] {

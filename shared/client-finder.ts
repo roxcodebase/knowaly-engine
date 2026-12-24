@@ -110,7 +110,10 @@ export const CLIENT_FINDER_TEMPLATES: readonly ClientFinderTemplateBlueprint[] =
       subject: "Meeting confirmed with {{organisation.name}}",
       body:
         "Hi {{person.name}},\n\n" +
-        "Thanks for booking a meeting. I have put it in the diary and will send the call details before we meet. If the time no longer works, reply with a better slot.\n\n" +
+        "Thanks for booking a meeting. Your meeting is booked for {{booking.time}}.\n\n" +
+        "Join: {{booking.joinUrl}}\n\n" +
+        "Need to change it? Reschedule: {{booking.rescheduleUrl}}\n" +
+        "Cancel: {{booking.cancelUrl}}\n\n" +
         "See you soon,\n{{owner.name}}",
       tags: ["agency-client-finder", "meeting-confirmation"],
     },

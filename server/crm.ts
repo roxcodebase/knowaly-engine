@@ -7237,7 +7237,24 @@ export class CrmManager {
   savePreferences(workspaceId: string, actor: CrmActor, raw: unknown): CrmPreferences {
     requireActor(actor);
     requirePerson(actor, "save personal CRM settings");
-    const prefs = normalizeCrmPreferences(raw);
+    let prefs = normalizeCrmPreferences(raw);
+    // A grid-only save from the CRM page keeps the person's meeting booking settings and stable link.
+    const rawObject = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+    if (!rawObject || !("booking" in rawObject)) {
+      const existingRow = this.get(
+        "SELECT prefs FROM crm_user_prefs WHERE workspace_id = ? AND user_id = ?",
+        workspaceId,
+        actor.id,
+      );
+      if (existingRow) {
+        try {
+          const existing = normalizeCrmPreferences(JSON.parse(str(existingRow.prefs, "{}")));
+          if (existing.booking) prefs = { ...prefs, booking: existing.booking };
+        } catch {
+          // Ignore a damaged old preference row.
+        }
+      }
+    }
     this.run(
       `INSERT INTO crm_user_prefs (workspace_id, user_id, prefs, updated_at) VALUES (?, ?, ?, ?)
        ON CONFLICT(workspace_id, user_id) DO UPDATE SET prefs = excluded.prefs, updated_at = excluded.updated_at`,
@@ -7247,6 +7264,67 @@ export class CrmManager {
       this.now(),
     );
     return prefs;
+  }
+
+  /** Finds one user's booking link by its stable token. Never lists users or leads. */
+  findBookingLink(token: unknown): { workspaceId: string; userId: string; actor: CrmActor; preferences: CrmPreferences } | null {
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{16,128}$/.test(token)) return null;
+    const rows = this.all("SELECT workspace_id, user_id, prefs FROM crm_user_prefs WHERE prefs LIKE ? LIMIT 25", `%${token}%`);
+    for (const row of rows) {
+      let prefs: CrmPreferences;
+      try { prefs = normalizeCrmPreferences(JSON.parse(str(row.prefs, "{}"))); } catch { continue; }
+      const booking = prefs.booking;
+      if (!booking || booking.token !== token) continue;
+      const userId = str(row.user_id);
+      if (!userId) continue;
+      const role = booking.role === "owner" || booking.role === "admin" ? booking.role : "member";
+      return {
+        workspaceId: str(row.workspace_id),
+        userId,
+        actor: { id: userId, role, kind: "person", ...(booking.displayName ? { name: booking.displayName } : {}) },
+        preferences: prefs,
+      };
+    }
+    return null;
+  }
+
+  /** Workspace-only person lookup by email, for booking lead linking. */
+  findContactByEmail(workspaceId: string, emailRaw: unknown): CrmContact | null {
+    this.ensureWorkspace(workspaceId);
+    const email = normalizeEmail(emailRaw);
+    if (!email || !isValidEmail(email)) return null;
+    const row = this.get(
+      `SELECT c.* FROM crm_contacts c
+       WHERE c.workspace_id = ? AND c.deleted_at IS NULL
+         AND (lower(c.email) = ? OR lower(c.emails) LIKE ? ESCAPE '\\'
+           OR EXISTS (SELECT 1 FROM crm_contact_methods m WHERE m.contact_id = c.id AND m.kind = 'email' AND lower(m.value) = ?))
+       ORDER BY c.updated_at DESC LIMIT 1`,
+      workspaceId, email, `%"${escapeLike(email)}"%`, email,
+    );
+    return row ? rowToContact(row) : null;
+  }
+
+  /** Workspace-only organisation lookup by name, for booking lead linking. */
+  findCompanyByName(workspaceId: string, nameRaw: unknown): CrmCompany | null {
+    this.ensureWorkspace(workspaceId);
+    const name = typeof nameRaw === "string" ? nameRaw.trim() : "";
+    if (!name) return null;
+    const row = this.get(
+      "SELECT * FROM crm_companies WHERE workspace_id = ? AND deleted_at IS NULL AND lower(name) = lower(?) ORDER BY updated_at DESC LIMIT 1",
+      workspaceId, name,
+    );
+    return row ? rowToCompany(row) : null;
+  }
+
+  /** Most recently updated lead linked to a person in this workspace. */
+  latestDealForContact(workspaceId: string, contactId: string): CrmDeal | null {
+    const id = isCrmId(contactId) ? contactId : "";
+    if (!id) return null;
+    const row = this.get(
+      "SELECT * FROM crm_deals WHERE workspace_id = ? AND contact_id = ? AND deleted_at IS NULL ORDER BY CASE WHEN outcome IS NULL OR outcome = '' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+      workspaceId, id,
+    );
+    return row ? rowToDeal(row) : null;
   }
 
   private notify(
