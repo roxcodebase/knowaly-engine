@@ -2,6 +2,7 @@
 import { DEFAULT_OPENAI_VOICE, OPENAI_VOICES } from "../../shared/openai-voice";
 import { DEFAULT_DEEPSEEK_VOICE, DEEPSEEK_VOICES } from "../../shared/deepseek-voice";
 import { FISH_TTS_MODELS, type FishTtsModel } from "../../shared/fish-voice";
+import { DEFAULT_LOCAL_LANGUAGE, DEFAULT_LOCAL_SPEED, LOCAL_TTS_LANGUAGES } from "../../shared/local-voice";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Check, Loader2, Volume2 } from "lucide-react";
 
@@ -67,6 +68,7 @@ export function VoiceSettings({
   const [addError, setAddError] = useState<string | null>(null);
   const [voiceQuery, setVoiceQuery] = useState("");
   const [searchedQuery, setSearchedQuery] = useState("");
+  const [localSpeed, setLocalSpeed] = useState(tts?.localSpeed ?? DEFAULT_LOCAL_SPEED);
 
   const { capabilities } = useDesktopCapabilities();
   const speech = useSpeech();
@@ -105,7 +107,7 @@ export function VoiceSettings({
         }
       : null;
   const key = cloudProvider ? voiceKeyDraftValue(keyDraft, cloudProvider.id) : "";
-  const hostProviderLabel = provider === "cartesia" || provider === "gemini" ? t("voice.hostLabel", { provider: provider === "cartesia" ? "Cartesia" : "Gemini" }) : provider === "fish"
+  const hostProviderLabel = provider === "supertonic" ? t("voice.hostLabel", { provider: "Supertonic" }) : provider === "cartesia" || provider === "gemini" ? t("voice.hostLabel", { provider: provider === "cartesia" ? "Cartesia" : "Gemini" }) : provider === "fish"
     ? t("voice.hostLabel", { provider: t("voice.fish.label") })
     : provider === "elevenlabs"
       ? t("voice.hostLabel", { provider: t("voice.elevenlabs.label") })
@@ -144,6 +146,10 @@ export function VoiceSettings({
     setServerUrl(tts?.baseUrl ?? "");
     setModel(tts?.model ?? "");
   }, [tts?.baseUrl, tts?.model]);
+
+  useEffect(() => {
+    setLocalSpeed(tts?.localSpeed ?? DEFAULT_LOCAL_SPEED);
+  }, [tts?.localSpeed]);
 
   // Security: discard the draft on every provider change, and keep it tagged, so one provider's credential never goes
   // to another service.
@@ -281,6 +287,18 @@ export function VoiceSettings({
       .finally(() => setSavingServer(false));
   };
 
+  const saveLocal = (patch: { localLanguage?: string; localSpeed?: number }) => {
+    setError(null);
+    api("/api/config", { method: "PUT", body: JSON.stringify({ tts: patch }) })
+      .then((status: ConfigStatus) => dispatch({ type: "configStatus", config: status }))
+      .catch((e: Error) => setError(e.message));
+  };
+
+  const saveLocalSpeed = () => {
+    if (Math.abs(localSpeed - (tts?.localSpeed ?? DEFAULT_LOCAL_SPEED)) < 0.001) return;
+    saveLocal({ localSpeed: Math.round(localSpeed * 100) / 100 });
+  };
+
   const saveFishModel = (fishModel: FishTtsModel) => {
     if (fishModel === tts?.fishModel || savingFishModel) return;
     setSavingFishModel(true);
@@ -296,7 +314,7 @@ export function VoiceSettings({
   const selectedVoice = usesLocalSystem ? deviceVoice : (bot.voice ?? "");
   const ready = usesLocalSystem || (hostConfigured && Boolean(selectedVoice || tts.voice || tts.ready));
   const selectedDescription = voices.find((voice) => voice.id === selectedVoice)?.description;
-  const providerName = cloudProvider?.name ?? (provider === "xai" ? "Grok" : provider === "chatterbox" ? "Chatterbox" : provider === "deepseek" ? "DeepSeek" : builtInLabel);
+  const providerName = cloudProvider?.name ?? (provider === "supertonic" ? "Supertonic" : provider === "xai" ? "Grok" : provider === "chatterbox" ? "Chatterbox" : provider === "deepseek" ? "DeepSeek" : builtInLabel);
   const everyReply = bot.voiceNoteEveryReply ?? tts?.everyReply === true;
 
   return (
@@ -363,6 +381,7 @@ export function VoiceSettings({
               { value: "chatterbox", label: t("voice.chatterboxLocal"), available: true, span: "col-span-1" },
               { value: "deepseek", label: "DeepSeek", available: true, span: "col-span-1" },
               { value: "cartesia", label: "Cartesia", available: true, span: "col-span-1" },
+              { value: "supertonic", label: t("voice.supertonic.label"), available: true, span: "col-span-1" },
             ] as const).map((option) => (
               <button
                 key={option.value}
@@ -528,6 +547,50 @@ export function VoiceSettings({
             <option value="gemini-3.8-flash-tts">Gemini 3.8 Flash TTS</option>
           </Select>
         </label>
+      )}
+
+      {!workspaceConfigurationLocked && provider === "supertonic" && (
+        <p data-local-voice-notice className="mt-4 text-[12px] leading-relaxed text-ink-secondary">
+          {hostConfigured ? t("voice.local.offline") : t("voice.local.notConnected")}
+        </p>
+      )}
+
+      {configured && provider === "supertonic" && (
+        <div data-local-voice-controls className="mt-4 grid grid-cols-2 gap-3">
+          <label className="block text-[12px] leading-4 text-ink-secondary">
+            {t("voice.local.language")}
+            <Select
+              size="sm"
+              className="mt-1 w-full"
+              value={tts.localLanguage ?? DEFAULT_LOCAL_LANGUAGE}
+              onChange={(event) => saveLocal({ localLanguage: event.target.value })}
+            >
+              {LOCAL_TTS_LANGUAGES.map((language) => (
+                <option key={language.code} value={language.code}>{language.name}</option>
+              ))}
+            </Select>
+          </label>
+          <label className="block text-[12px] leading-4 text-ink-secondary">
+            <span className="flex items-center justify-between gap-2">
+              <span>{t("voice.local.speed")}</span>
+              <span>{localSpeed.toFixed(2)}×</span>
+            </span>
+            <input
+              type="range"
+              min={0.5}
+              max={2}
+              step={0.05}
+              value={localSpeed}
+              disabled={saving}
+              aria-label={t("voice.local.speed")}
+              onChange={(event) => setLocalSpeed(Number(event.target.value))}
+              onPointerUp={saveLocalSpeed}
+              onKeyUp={saveLocalSpeed}
+              onBlur={saveLocalSpeed}
+              className="mt-2 w-full"
+            />
+          </label>
+        </div>
       )}
 
       {configured && (

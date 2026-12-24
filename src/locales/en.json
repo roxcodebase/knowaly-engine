@@ -13929,5 +13929,16 @@
   "routines.model.control": "Routine model",
   "routines.model.permissions": "New conversations for this routine use this model, which must support the bot’s existing permissions. Continuing a conversation keeps its model.",
   "routines.model.follows": "New conversations follow the bot’s default, including future changes. Continuing a conversation keeps its model.",
-  "routines.model.cloudUnavailable": "This model is not available on the selected cloud desktop. Choose another model or run on this computer."
+  "routines.model.cloudUnavailable": "This model is not available on the selected cloud desktop. Choose another model or run on this computer.",
+  "voice.supertonic.label": "Supertonic (local)",
+  "voice.local.language": "Language",
+  "voice.local.speed": "Speed",
+  "voice.local.offline": "Supertonic runs on this computer. It uses no internet connection and no key.",
+  "voice.local.notConnected": "Supertonic is not connected to this window. Open Knowaly desktop to run it on this computer.",
+  "voice.hearWith": "How Knowaly hears you",
+  "voice.hearWith.help": "Choose where speech to text runs.",
+  "voice.hearWith.device": "This computer's usual dictation",
+  "voice.hearWith.local": "Parakeet on this computer (offline)",
+  "voice.hearWith.localHelp": "Uses the Parakeet model on this computer. Works with no internet connection and no key.",
+  "voice.hearWith.eleven": "ElevenLabs Scribe"
 }

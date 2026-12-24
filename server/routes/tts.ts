@@ -8,6 +8,7 @@ import * as deepseek from "../tts/deepseek.ts";
 import * as fish from "../tts/fish.ts";
 import { voiceFailure } from "../tts/errors.ts";
 import * as tts from "../tts/index.ts";
+import * as local from "../tts/local.ts";
 import { toUtterances, VOICE_FIRST_BLOCK_MAX_CHARS } from "../tts/speech-text.ts";
 import { userError, userErrorFields } from "../user-errors.ts";
 import { PASS, type RouteHandler } from "./table.ts";
@@ -92,23 +93,30 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
         req.resume();
         return json(res, 400, { error: "content-type must be audio/wav" });
       }
-      // Scribe when the person chose it and their own ElevenLabs key is saved; else DeepSeek voice hears with DeepSeek
-      // alone; otherwise Fish Audio first, then the person's own ElevenLabs key (never the plan's included voice).
+      // Local Parakeet hears when the recorder asked for it or the person chose it; no key is needed.
+      // Otherwise: Scribe when the person chose it and their own ElevenLabs key is saved; else DeepSeek voice
+      // hears with DeepSeek alone; otherwise Fish Audio first, then the person's own ElevenLabs key (never the
+      // plan's included voice).
+      const localChosen = url.searchParams.get("local") === "1" || cfg.tts?.hearWith === "local";
       const ownEleven = voiceCredential(cfg.tts?.key);
-      const scribeChosen = cfg.tts?.hearWith === "elevenlabs" && ownEleven !== null && !ownEleven.included;
-      const deepseekKey = !scribeChosen && tts.voiceProvider(cfg) === "deepseek" ? (cfg.deepseek?.key ?? "") : null;
-      const key = deepseekKey === null && !scribeChosen ? cfg.tts?.fishKey : undefined;
-      const own = key || deepseekKey !== null ? null : ownEleven;
+      const scribeChosen = !localChosen && cfg.tts?.hearWith === "elevenlabs" && ownEleven !== null && !ownEleven.included;
+      const deepseekKey = !localChosen && !scribeChosen && tts.voiceProvider(cfg) === "deepseek" ? (cfg.deepseek?.key ?? "") : null;
+      const key = !localChosen && deepseekKey === null && !scribeChosen ? cfg.tts?.fishKey : undefined;
+      const own = localChosen || key || deepseekKey !== null ? null : ownEleven;
       const eleven = own?.included ? null : own;
-      if (deepseekKey === "") {
+      if (localChosen && !local.configured()) {
+        req.resume();
+        return json(res, 409, { error: "Local speech to text is not connected. Open Knowaly desktop, then try again." });
+      }
+      if (!localChosen && deepseekKey === "") {
         req.resume();
         return json(res, 409, userError("serverError.voice.deepseekKeyRequired"));
       }
-      if (deepseekKey === null && !key && !eleven) {
+      if (!localChosen && deepseekKey === null && !key && !eleven) {
         req.resume();
         return json(res, 409, userError("serverError.voice.fishKeyRequired"));
       }
-      const maxBytes = deepseekKey ? deepseek.ASR_MAX_BYTES : TRANSCRIBE_MAX_BYTES;
+      const maxBytes = !localChosen && deepseekKey ? deepseek.ASR_MAX_BYTES : TRANSCRIBE_MAX_BYTES;
       const declared = Number(req.headers["content-length"] ?? 0);
       if (declared > maxBytes) {
         req.resume();
@@ -130,9 +138,11 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
       const cancel = () => { if (!res.writableEnded) controller.abort(); };
       res.on("close", cancel);
       try {
-        const text = deepseekKey
-          ? await deepseek.transcribe(audio, deepseekKey, controller.signal)
-          : key ? await fish.transcribe(audio, mime, key) : await elevenlabs.transcribe(audio, mime, eleven!.token, eleven!.api, scribeChosen ? cfg.tts?.hearLanguage : undefined);
+        const text = localChosen
+          ? await local.transcribe(audio, mime, controller.signal)
+          : deepseekKey
+            ? await deepseek.transcribe(audio, deepseekKey, controller.signal)
+            : key ? await fish.transcribe(audio, mime, key) : await elevenlabs.transcribe(audio, mime, eleven!.token, eleven!.api, scribeChosen ? cfg.tts?.hearLanguage : undefined);
         if (controller.signal.aborted) return;
         return json(res, 200, { text });
       } catch (e) {

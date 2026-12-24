@@ -3,10 +3,11 @@ import { hearingConfigShape } from "./hearing-config.ts";
 import { FISH_TTS_MODELS, fishSynthesisSchema } from "../../shared/fish-voice.ts";
 import { CALL_PAUSE_MS_MAX, CALL_PAUSE_MS_MIN } from "../../shared/live-call.ts";
 import { VOICE_PLAYBACK_RATES, type VoicePlaybackRate } from "../../shared/voice-playback.ts";
+import { LOCAL_TTS_LANGUAGE_CODES, LOCAL_TTS_SPEED_MAX, LOCAL_TTS_SPEED_MIN } from "../../shared/local-voice.ts";
 
 export { FISH_TTS_MODELS, type FishTtsModel } from "../../shared/fish-voice.ts";
 
-export const voiceProviders = ["elevenlabs", "fish", "system", "chatterbox", "xai", "gemini", "openai", "deepseek", "cartesia"] as const;
+export const voiceProviders = ["elevenlabs", "fish", "system", "chatterbox", "xai", "gemini", "openai", "deepseek", "cartesia", "supertonic"] as const;
 export type VoiceProvider = (typeof voiceProviders)[number];
 const key = z.string().trim().optional();
 
@@ -17,6 +18,8 @@ export const ttsConfigSchema = z.object({
   cartesiaKey: key,
   cartesiaModel: z.string().trim().max(100).optional(),
   cartesiaLanguage: z.string().trim().regex(/^(?:[a-z]{2,3}(?:-[A-Z]{2})?)?$/, "Use a Cartesia language code such as nl or en-GB").optional(),
+  localLanguage: z.string().trim().toLowerCase().refine((value) => (LOCAL_TTS_LANGUAGE_CODES as readonly string[]).includes(value), "Use a Supertonic language code such as en").optional(),
+  localSpeed: z.number().min(LOCAL_TTS_SPEED_MIN).max(LOCAL_TTS_SPEED_MAX).optional(),
   voice: z.string().optional(),
   provider: z.enum(voiceProviders).optional(),
   baseUrl: z.string().trim().max(2048)

@@ -13,6 +13,15 @@ const deepseekSpeech: SpeechBridge = {
 /** DeepSeek voice also hears through DeepSeek, on every computer that can listen at all. */
 const deepseekHears = (config: ConfigStatus | null | undefined) => config?.tts?.provider === "deepseek";
 
+/** The person chose Parakeet on this computer; the page records and the server sends the clip to the local model. */
+export const localHears = (config: ConfigStatus | null | undefined) => config?.tts?.hearWith === "local";
+
+/** The page's recorder, asking the server to use the local Parakeet model for this clip. */
+const localSpeech: SpeechBridge = {
+  ...fishSpeech,
+  speechStart: (options) => fishSpeech.speechStart({ ...options, local: true }),
+};
+
 /** The person's own ElevenLabs key is saved (not the plan's included voice). */
 export function ownElevenLabsKey(config: ConfigStatus | null | undefined): boolean {
   const eleven = savedState(keyEntry("elevenlabs"), config);
@@ -30,7 +39,7 @@ const windowsKeyHears = (capabilities: DesktopCapabilities, config: ConfigStatus
 
 /** The page records and the server hears, rather than the desktop app's own helper. */
 export const pageRecords = (capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined) =>
-  capabilities.dictation.engine === "fish-audio" || windowsKeyHears(capabilities, config);
+  localHears(config) || capabilities.dictation.engine === "fish-audio" || windowsKeyHears(capabilities, config);
 
 function serverHears(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): boolean {
   return pageRecords(capabilities, config)
@@ -41,13 +50,14 @@ function serverHears(capabilities: DesktopCapabilities, config: ConfigStatus | n
  * Fish Audio or ElevenLabs), or the desktop app's helper. */
 export function speechBridge(config: ConfigStatus | null | undefined): SpeechBridge | Window["ogb"] {
   const capabilities = desktopCapabilitiesNow();
+  if (capabilities.dictation.available && localHears(config)) return localSpeech;
   if (capabilities.dictation.available && scribeChosen(config)) return fishSpeech;
   if (capabilities.dictation.available && deepseekHears(config)) return deepseekSpeech;
   return pageRecords(capabilities, config) ? fishSpeech : globalThis.window?.ogb;
 }
 
 /** The page's recorder hears a clip only at its end, so stopping the mic must finish it. */
-export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) => bridge === fishSpeech || bridge === deepseekSpeech;
+export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) => bridge === fishSpeech || bridge === deepseekSpeech || bridge === localSpeech;
 
 /** Stops whichever bridge is listening, for a caller that cannot know which one started. */
 export function stopListening(): void {
@@ -58,6 +68,7 @@ export function stopListening(): void {
 /** A key the server listens with: DeepSeek while it is the voice; otherwise Fish Audio, or the person's own
  * ElevenLabs key (not the plan's included voice). */
 export function fishListeningReady(config: ConfigStatus | null | undefined): boolean {
+  if (localHears(config)) return true;
   if (scribeChosen(config)) return true;
   if (deepseekHears(config)) return savedState(keyEntry("deepseek"), config).configured;
   if (savedState(keyEntry("fishAudio"), config).configured) return true;
@@ -66,6 +77,7 @@ export function fishListeningReady(config: ConfigStatus | null | undefined): boo
 
 /** The key this computer still needs before the server can hear it, if any. */
 export function missingListenKey(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): "fish" | "deepseek" | null {
+  if (localHears(config)) return null;
   if (!serverHears(capabilities, config) || fishListeningReady(config)) return null;
   return deepseekHears(config) ? "deepseek" : "fish";
 }

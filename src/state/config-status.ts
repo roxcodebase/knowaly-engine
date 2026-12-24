@@ -121,7 +121,7 @@ export interface ConfigStatus {
     configured: boolean;
     ready: boolean;
     voice: string;
-    provider?: "elevenlabs" | "fish" | "system" | "chatterbox" | "xai" | "gemini" | "openai" | "deepseek" | "cartesia";
+    provider?: "elevenlabs" | "fish" | "system" | "chatterbox" | "xai" | "gemini" | "openai" | "deepseek" | "cartesia" | "supertonic";
     baseUrl?: string;
     model?: string;
     /** Voice note with every reply, for every bot without its own choice. Absent from older servers. */
@@ -130,10 +130,15 @@ export interface ConfigStatus {
     /** Quiet after the person stops speaking, in milliseconds, before a Take turns call ends their turn. Absent from older
      * servers, where the 1.7 s default applies. */
     callPauseMs?: number;
-    /** "elevenlabs": the person chose to be heard through their own ElevenLabs key (Scribe). Absent: the default. */
-    hearWith?: "elevenlabs";
+    /** "elevenlabs": the person chose to be heard through their own ElevenLabs key (Scribe).
+     * "local": Parakeet on this computer. Absent: the default. */
+    hearWith?: "elevenlabs" | "local";
     /** The language the person speaks to Scribe (ISO 639 code); absent lets Scribe detect it. */
     hearLanguage?: string;
+    /** The language Supertonic speaks (ISO 639 code); absent uses English. */
+    localLanguage?: string;
+    /** How fast Supertonic speaks, 0.5 to 2.0; absent uses 1.0. */
+    localSpeed?: number;
     /** Fish Audio speech model; present only while Fish is the provider. */
     fishModel?: FishTtsModel;
     fishSynthesis?: FishSynthesis;
