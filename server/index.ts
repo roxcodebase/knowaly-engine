@@ -296,6 +296,8 @@ import { freeRouteForInstance, type FreeRouteId } from "../shared/free-routes.ts
 import { freeRouteHasKey, freeRoutesEnabled, FreeRouteUsage, FreeRoutesUsedUpError, pickFreeOrderDefault, providerEntryIsLocal, type FreeRouteAttemptMeta } from "./free-routes.ts";
 import { createFreeRouteRouter } from "./free-route-adapter.ts";
 import { createFreeRouteRoutes } from "./routes/free-routes.ts";
+import { ensureOpenCodeTool, installOpenCodeTool, removeOpenCodeTool } from "./opencode-tool.ts";
+import { resetOpenCodeModelCache } from "./drivers/acp/opencode-go.ts";
 import { threadModelFallback, type ThreadEngine } from "./thread-model.ts";
 import { computerEngineMoveText, removedComputerInstanceIds, writeComputerEngineMoveLines } from "./computer-engine-removal.ts";
 import { peerDeliveryReceipt, refusalsOnlyInstructions, type PeerDeliveryReceipt } from "./peer-delivery.ts";
@@ -1416,6 +1418,12 @@ const freeRouteRouter = createFreeRouteRouter({
   enabled: () => freeRoutesEnabled(cfg),
   hasKey: (route) => freeRouteHasKey(cfg, route),
   routeInstance: (id) => rawFreeRouteInstances.get(id),
+  prepareRoute: async (route) => {
+    if (route.id !== "opencode") return;
+    await ensureOpenCodeTool(DATA_DIR);
+    resetOpenCodeModelCache();
+    registry.forgetSnapshots();
+  },
   usage: freeRouteUsage,
   notice: freeRouteNotice,
   meta: freeRouteMeta,
@@ -12374,7 +12382,25 @@ ROUTES.push(createBrowserSiteRoutes({
 }));
 ROUTES.push(createBrowserEvidenceRoutes({ evidence: browserEvidence.attach({ onChange: (listener) => store.onChange(listener), threadExists: (id) => Boolean(threadOwner(id)) }), threadExists: (id) => Boolean(threadOwner(id)) }));
 const loginRoutes = botLogins.routes((id) => Boolean(store.bot(id))); ROUTES.push(createLoginRoutes(loginRoutes), createVaultRoutes({ logins: loginRoutes, secrets: logins, items: vaultItems, linked: () => botLogins.linkedSecrets(), keys: mcpKeys, reader: vaultReaders.viewer }));
-ROUTES.push(createFreeRouteRoutes({ dataDir: DATA_DIR, cfg: () => cfg }));
+ROUTES.push(createFreeRouteRoutes({
+  dataDir: DATA_DIR,
+  cfg: () => cfg,
+  openCode: {
+    install: async () => {
+      await installOpenCodeTool(DATA_DIR);
+      resetOpenCodeModelCache();
+      registry.forgetSnapshots();
+    },
+    remove: async () => {
+      await removeOpenCodeTool(DATA_DIR);
+      resetOpenCodeModelCache();
+      registry.forgetSnapshots();
+    },
+    changed: () => {
+      broadcast({ kind: "config", ...configStatus() });
+    },
+  },
+}));
 const privateRecords = createPrivateRecords({ visibleFor: (auth) => visibleTo(viewerFor(auth)), botExists: (id) => Boolean(store.bot(id)), routine: (id) => routines?.routineHeld(id) }); const includedHosting = createIncludedHosting({ credential: () => hostingCredential(), dataDir: DATA_DIR, warn: (line) => console.warn(line) }), appPublisher = createAppPublisher({ hosting: includedHosting, botName: (id) => store.bot(id)?.name ?? "", botFolder: workspaceDir, home: homedir(), env: process.env }); ROUTES.push(createPublishedAppsRoutes({ visibleFor: (auth) => visibleTo(viewerFor(auth)), apps: createPublishedApps({ included: { hosting: includedHosting, publisher: appPublisher }, bots: () => store.bots, rooms: () => store.groups, messages: (threadId) => store.messagesFor(threadId), folders: (bot) => [...new Set([bot.threadId, ...(bot.tasks ?? []).map((task) => task.threadId)].flatMap((threadId) => liveRoots(threadId, bot.id) ?? []))], ownFolder: (botId, threadId) => join(TASK_WORKSPACES_DIR, botId, threadId), pages: () => publishedPages.store.list(), unpublishPage: (pageId) => publishedPages.publisher.unpublish({ pageId }), netlifyToken: (botId, auth, threadId) => savedNetlifyToken(logins, botId, CLOUD_TEAM && !threadId ? null : vaultReaders.turn(threadId ?? ""), auth.kind === "session" ? actorKey(auth) : null), ownChat: (auth, threadId) => auth.kind === "session" && teamHost.privateTo(threadId) === personKey(auth.session), home: homedir(), env: process.env }) })); ROUTES.push(createUsageRoutes({
   dataDir: DATA_DIR, prices: operatorPrices,
   budget: () => spendState(cfg, DATA_DIR), caps: (auth) => (auth.scopes.includes("admin") ? usageCapGate.view() : null), onPlan: (instanceId) => registry.lastSnapshot(instanceId)?.billing === "subscription",

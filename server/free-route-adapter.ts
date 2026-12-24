@@ -1,7 +1,7 @@
 // Automatic fallback across the ordered free route list (shared/free-routes.ts).
 //
-// A wrapper around the built-in free-route engine instances (OpenRouter and Groq) handles every turn whose model is a
-// free route. It tries the routes in order: on 429/rate limit/quota or a missing key it moves to the next route; on a
+// A wrapper around the built-in free-route engine instances (local OpenCode, OpenRouter and Groq) handles every turn
+// whose model is a free route. It tries the routes in order: on 429/rate limit/quota or a missing key it moves to the next route; on a
 // temporary server error it retries the same route once after a short wait, then moves on. It never retries in a loop
 // and never falls through to a paid provider. Events from the answering route are rewritten to the outer instance and
 // turn id, and the first turn.started is the only one the conversation sees. One-shot generateText calls with a free
@@ -39,6 +39,8 @@ export interface FreeRouteRouterDeps {
   hasKey: (route: FreeRoute) => boolean;
   /** The raw (undecorated by this wrapper) engine instance for a route. */
   routeInstance: (id: FreeRouteId) => ProviderInstance | undefined;
+  /** First-use setup for a local-tool route (download and verify the pinned OpenCode release). */
+  prepareRoute?: (route: FreeRoute) => Promise<void>;
   usage: {
     begin(route: FreeRoute): Promise<{ allowed: boolean; used: number }>;
     record(
@@ -346,6 +348,21 @@ export function createFreeRouteRouter(
         pending ??= { from: route, reason: "quota" };
         continue;
       }
+      if (route.localTool && deps.prepareRoute) {
+        try {
+          await deps.prepareRoute(route);
+        } catch (error) {
+          if (isStopped(turn)) return releaseOnStop(turn);
+          const reason = classifyFreeRouteFailure(errorMessage(error));
+          recordFailed(turn, route, reason, nextRouteAfter(index));
+          pending = { from: route, reason };
+          if (turn.outerTurnId) {
+            await tryRoutes(turn, index + 1, pending);
+            return;
+          }
+          continue;
+        }
+      }
       if (pending && pending.from.id !== route.id)
         notifySwitch(turn, pending.from, route, pending.reason);
       pending = undefined;
@@ -631,6 +648,25 @@ export function createFreeRouteRouter(
       if (!room.allowed) {
         pending ??= { from: route, reason: "quota" };
         continue;
+      }
+      if (route.localTool && deps.prepareRoute) {
+        try {
+          await deps.prepareRoute(route);
+        } catch (error) {
+          if (options.signal?.aborted) throw error;
+          const reason = classifyFreeRouteFailure(errorMessage(error));
+          void deps.usage
+            .record(
+              route,
+              "failed",
+              reason,
+              nextRouteAfter(index),
+              deps.meta(options.threadId),
+            )
+            .catch(() => {});
+          pending = { from: route, reason };
+          continue;
+        }
       }
       if (pending && pending.from.id !== route.id) {
         deps.notice(

@@ -19,12 +19,21 @@ import {
   Switch,
 } from "./SettingsPrimitives";
 
+interface LocalToolView {
+  state: "missing" | "outdated" | "downloading" | "ready" | "error";
+  pinnedVersion: string;
+  installedVersion: string | null;
+  downloadBytes: number | null;
+  availableForPlatform: boolean;
+  error?: string;
+}
+
 interface RouteView {
   id: FreeRouteId;
   provider: string;
   endpoint: string;
   modelId: string;
-  dailyLimit: number;
+  dailyLimit: number | null;
   needsKey: boolean;
   hasKey: boolean;
   usedToday: number;
@@ -32,6 +41,8 @@ interface RouteView {
   limitNote: string;
   keyUrl: string;
   docsUrl: string;
+  localTool?: LocalToolView;
+  freeModels?: readonly string[];
 }
 
 interface FreeRouteStatus {
@@ -65,6 +76,8 @@ export function FreeRoutesSettings() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [more, setMore] = useState(false);
+  const [toolBusy, setToolBusy] = useState<"install" | "remove" | null>(null);
+  const [toolError, setToolError] = useState("");
   const inFlight = useRef(false);
   const enabled = draft ?? state.config?.freeRoutes?.enabled !== false;
 
@@ -104,6 +117,33 @@ export function FreeRoutesSettings() {
     } finally {
       inFlight.current = false;
       setSaving(false);
+    }
+  };
+
+  const runToolAction = async (action: "install" | "remove") => {
+    if (toolBusy) return;
+    setToolBusy(action);
+    setToolError("");
+    try {
+      const next = await api<FreeRouteStatus>(
+        `/api/free-routes/opencode/${action}`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      setStatus(next);
+      setLoadError("");
+    } catch (cause) {
+      setToolError(
+        cause instanceof Error
+          ? cause.message
+          : t(
+              action === "remove"
+                ? "settings.freeRoutes.removeFailed"
+                : "settings.freeRoutes.installFailed",
+            ),
+      );
+      await refresh();
+    } finally {
+      setToolBusy(null);
     }
   };
 
@@ -185,47 +225,150 @@ export function FreeRoutesSettings() {
               const view = viewOf(route.id);
               const usedToday = view?.usedToday ?? 0;
               const hasKey = view?.hasKey ?? false;
-              const limitReached = usedToday >= route.dailyLimit;
-              const keyLabel = limitReached
-                ? t("settings.freeRoutes.full")
-                : !hasKey
-                  ? t("settings.freeRoutes.noKey")
-                  : view && !view.available
-                    ? t("settings.freeRoutes.notAvailable")
-                    : t("settings.freeRoutes.ready");
+              const tool = route.localTool ? view?.localTool : undefined;
+              const limitReached =
+                route.dailyLimit !== null && usedToday >= route.dailyLimit;
+              const keyLabel = route.localTool
+                ? !tool
+                  ? t("settings.freeRoutes.loadingTool")
+                  : !tool.availableForPlatform
+                    ? t("settings.freeRoutes.toolUnavailable")
+                    : tool.state === "downloading" ||
+                        toolBusy === "install"
+                      ? t("settings.freeRoutes.installing")
+                      : toolBusy === "remove"
+                        ? t("settings.freeRoutes.removing")
+                        : tool.state === "error"
+                          ? t("settings.freeRoutes.downloadFailed")
+                          : tool.state === "outdated"
+                            ? t("settings.freeRoutes.outdated")
+                            : tool.state === "missing"
+                              ? t("settings.freeRoutes.missing")
+                              : t("settings.freeRoutes.ready")
+                : limitReached
+                  ? t("settings.freeRoutes.full")
+                  : !hasKey
+                    ? t("settings.freeRoutes.noKey")
+                    : view && !view.available
+                      ? t("settings.freeRoutes.notAvailable")
+                      : t("settings.freeRoutes.ready");
+              const busiest = tool?.state === "downloading" || toolBusy !== null;
               return (
                 <SettingRow
                   key={route.id}
                   title={`${index + 1}. ${route.provider}`}
-                  subtitle={`${route.modelId} · ${route.limitNote}`}
+                  subtitle={
+                    route.localTool
+                      ? `${route.endpoint} · ${route.limitNote}`
+                      : `${route.modelId} · ${route.limitNote}`
+                  }
                   message={
-                    <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span>
-                        {t("settings.freeRoutes.usage", {
-                          used: usedToday,
-                          limit: route.dailyLimit,
-                        })}
-                        {" · "}
-                        {route.endpoint}
+                    route.localTool ? (
+                      <span className="flex flex-col gap-1" data-free-route-tools={route.id}>
+                        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span>
+                            {t("settings.freeRoutes.usageToday", {
+                              used: usedToday,
+                            })}
+                            {" · "}
+                            {route.endpoint}
+                          </span>
+                          {tool && (
+                            <span data-free-route-version="">
+                              {t("settings.freeRoutes.pinnedVersion", {
+                                version: tool.pinnedVersion,
+                              })}
+                              {tool.installedVersion &&
+                                ` · ${t("settings.freeRoutes.installedVersion", {
+                                  version: tool.installedVersion,
+                                })}`}
+                            </span>
+                          )}
+                        </span>
+                        {route.freeModels?.length ? (
+                          <span data-free-route-models="">
+                            {t("settings.freeRoutes.freeModels", {
+                              models: route.freeModels.join(", "),
+                            })}
+                          </span>
+                        ) : null}
+                        <span>{t("settings.freeRoutes.opencodeNote")}</span>
+                        {tool?.state === "error" && tool.error && (
+                          <span className="text-danger" data-free-route-error="">
+                            {tool.error}
+                          </span>
+                        )}
+                        {toolError && (
+                          <span role="alert" className="text-danger">
+                            {toolError}
+                          </span>
+                        )}
                       </span>
-                      {!hasKey && route.needsKey && (
-                        <a
-                          className="underline underline-offset-2 hover:text-ink"
-                          href={route.keyUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                        >
-                          {t("settings.freeRoutes.getKey")}
-                        </a>
-                      )}
-                    </span>
+                    ) : (
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span>
+                          {t("settings.freeRoutes.usage", {
+                            used: usedToday,
+                            limit: route.dailyLimit ?? 0,
+                          })}
+                          {" · "}
+                          {route.endpoint}
+                        </span>
+                        {!hasKey && route.needsKey && (
+                          <a
+                            className="underline underline-offset-2 hover:text-ink"
+                            href={route.keyUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            {t("settings.freeRoutes.getKey")}
+                          </a>
+                        )}
+                      </span>
+                    )
                   }
                 >
-                  <span
-                    data-free-route-state={route.id}
-                    className="text-[13px] text-ink-secondary"
-                  >
-                    {keyLabel}
+                  <span className="flex flex-wrap items-center justify-end gap-2">
+                    {route.localTool && tool && tool.availableForPlatform && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busiest}
+                          data-free-route-action={
+                            tool.state === "error"
+                              ? "retry"
+                              : tool.installedVersion
+                                ? "update"
+                                : "install"
+                          }
+                          onClick={() => void runToolAction("install")}
+                          className="rounded-lg border border-hairline/50 bg-control px-2.5 py-1.5 text-[12px] font-semibold text-ink hover:bg-raised-hover disabled:cursor-wait disabled:opacity-60"
+                        >
+                          {tool.state === "error"
+                            ? t("settings.freeRoutes.retry")
+                            : tool.installedVersion
+                              ? t("settings.freeRoutes.update")
+                              : t("settings.freeRoutes.install")}
+                        </button>
+                        {tool.installedVersion && (
+                          <button
+                            type="button"
+                            disabled={busiest}
+                            data-free-route-action="remove"
+                            onClick={() => void runToolAction("remove")}
+                            className="rounded-lg border border-hairline/50 bg-control px-2.5 py-1.5 text-[12px] font-semibold text-ink-secondary hover:bg-raised-hover hover:text-ink disabled:cursor-wait disabled:opacity-60"
+                          >
+                            {t("settings.freeRoutes.remove")}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <span
+                      data-free-route-state={route.id}
+                      className="text-[13px] text-ink-secondary"
+                    >
+                      {keyLabel}
+                    </span>
                   </span>
                 </SettingRow>
               );

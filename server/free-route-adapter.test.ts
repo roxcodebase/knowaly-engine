@@ -64,7 +64,11 @@ function fakeRaw(instanceId: string, driverKind: string, scripts: Play[]) {
   } as unknown as ProviderAdapter;
   const models: ModelCatalog = {
     default:
-      instanceId === "openrouter" ? "openrouter/free" : "openai/gpt-oss-120b",
+      instanceId === "openrouter"
+        ? "openrouter/free"
+        : instanceId === "opencodeGo"
+          ? "opencode/big-pickle"
+          : "openai/gpt-oss-120b",
     options: [],
   };
   const instance = {
@@ -108,6 +112,7 @@ const answer =
 
 describe("free route adapter", () => {
   let dataDir: string;
+  let opencode: ReturnType<typeof fakeRaw>;
   let openrouter: ReturnType<typeof fakeRaw>;
   let groq: ReturnType<typeof fakeRaw>;
   let notices: Array<{
@@ -119,9 +124,19 @@ describe("free route adapter", () => {
   let keys: Record<string, boolean>;
   let enabled: boolean;
   let usage: FreeRouteUsage;
+  let prepared: string[];
   let router: ReturnType<typeof createFreeRouteRouter>;
 
-  const setup = (openrouterScripts: Play[], groqScripts: Play[]) => {
+  const setup = (
+    openrouterScripts: Play[],
+    groqScripts: Play[],
+    opencodeScripts: Play[] = [],
+    options: {
+      openCodeRoute?: boolean;
+      prepareOpenCode?: () => Promise<void>;
+    } = {},
+  ) => {
+    opencode = fakeRaw("opencodeGo", "opencodeGo", opencodeScripts);
     openrouter = fakeRaw("openrouter", "openai-compat", openrouterScripts);
     groq = fakeRaw("groq", "groq", groqScripts);
     usage = new FreeRouteUsage({ dataDir });
@@ -129,11 +144,20 @@ describe("free route adapter", () => {
       enabled: () => enabled,
       hasKey: (route) => keys[route.id] === true,
       routeInstance: (id) =>
-        id === "openrouter"
-          ? openrouter.instance
-          : id === "groq"
-            ? groq.instance
-            : undefined,
+        id === "opencode"
+          ? options.openCodeRoute === false
+            ? undefined
+            : opencode.instance
+          : id === "openrouter"
+            ? openrouter.instance
+            : id === "groq"
+              ? groq.instance
+              : undefined,
+      prepareRoute: async (route) => {
+        if (route.id !== "opencode") return;
+        prepared.push(route.id);
+        await options.prepareOpenCode?.();
+      },
       usage,
       notice: (threadId, text, kind) => {
         notices.push({ threadId, text, kind });
@@ -178,10 +202,11 @@ describe("free route adapter", () => {
   beforeEach(() => {
     dataDir = mkdtempSync(join(tmpdir(), "omb-free-routes-"));
     notices = [];
+    prepared = [];
     sleep = vi.fn(async (_ms: number) => {}) as unknown as (
       ms: number,
     ) => Promise<void>;
-    keys = { openrouter: true, groq: true };
+    keys = { opencode: true, openrouter: true, groq: true };
     enabled = true;
     vi.spyOn(console, "warn").mockImplementation(() => {});
   });
@@ -192,17 +217,26 @@ describe("free route adapter", () => {
 
   it("lists the ordered free routes with official model ids", () => {
     expect(FREE_ROUTES.map((route) => route.id)).toEqual([
+      "opencode",
       "openrouter",
       "groq",
     ]);
     expect(FREE_ROUTES[0]).toMatchObject({
+      provider: "OpenCode",
+      endpoint: "Local tool (opencode acp)",
+      modelId: "opencode/big-pickle",
+      dailyLimit: null,
+      needsKey: false,
+      localTool: true,
+    });
+    expect(FREE_ROUTES[1]).toMatchObject({
       provider: "OpenRouter",
       endpoint: "https://openrouter.ai/api/v1/chat/completions",
       modelId: "openrouter/free",
       dailyLimit: 50,
       needsKey: true,
     });
-    expect(FREE_ROUTES[1]).toMatchObject({
+    expect(FREE_ROUTES[2]).toMatchObject({
       provider: "Groq",
       endpoint: "https://api.groq.com/openai/v1/chat/completions",
       modelId: "openai/gpt-oss-120b",
@@ -211,16 +245,53 @@ describe("free route adapter", () => {
     });
   });
 
-  it("tries OpenRouter first, switches on a 429 to Groq, shows the plain message and counts both attempts", async () => {
+  it("tries local OpenCode first and leaves OpenRouter and Groq untouched when it answers", async () => {
     const { wrapped } = setup(
-      [fail("429", "rate limit")],
-      [answer("from groq")],
+      [],
+      [],
+      [answer("from opencode")],
     );
     const events = collect(wrapped);
     const sent = await wrapped.adapter.sendTurn(input());
-    expect(sent.turnId).toBe("openrouter-turn-1");
+    expect(sent.turnId).toBe("opencodeGo-turn-1");
     await settled(events);
 
+    expect(prepared).toEqual(["opencode"]);
+    expect(opencode.sent.map((turn) => turn.model)).toEqual([
+      "opencode/big-pickle",
+    ]);
+    expect(openrouter.sent).toEqual([]);
+    expect(groq.sent).toEqual([]);
+    expect(notices).toEqual([]);
+    expect(
+      events.some(
+        (event) =>
+          event.type === "item.completed" &&
+          (event as unknown as { text?: unknown }).text === "from opencode",
+      ),
+    ).toBe(true);
+    const status = await freeRouteStatus({ dataDir, cfg: cfg() });
+    expect(status.routes.map((route) => [route.id, route.usedToday])).toEqual([
+      ["opencode", 1],
+      ["openrouter", 0],
+      ["groq", 0],
+    ]);
+    expect(status.lastAnswered?.provider).toBe("OpenCode");
+  });
+
+  it("switches through the order on 429s, shows plain messages and counts every attempt", async () => {
+    const { wrapped } = setup(
+      [fail("429", "rate limit")],
+      [answer("from groq")],
+      [fail("429", "rate limit")],
+    );
+    const events = collect(wrapped);
+    await wrapped.adapter.sendTurn(input());
+    await settled(events);
+
+    expect(opencode.sent.map((turn) => turn.model)).toEqual([
+      "opencode/big-pickle",
+    ]);
     expect(openrouter.sent.map((turn) => turn.model)).toEqual([
       "openrouter/free",
     ]);
@@ -230,11 +301,16 @@ describe("free route adapter", () => {
     expect(notices).toEqual([
       {
         threadId: "thread-1",
+        text: "Free limit reached on OpenCode, switched to OpenRouter.",
+        kind: "switch",
+      },
+      {
+        threadId: "thread-1",
         text: "Free limit reached on OpenRouter, switched to Groq.",
         kind: "switch",
       },
     ]);
-    // One shown turn with the outer provider, no duplicate turn.started from Groq.
+    // One shown turn with the outer provider, no duplicate turn.started from later routes.
     expect(
       events.filter((event) => event.type === "turn.started"),
     ).toHaveLength(1);
@@ -252,10 +328,13 @@ describe("free route adapter", () => {
       ),
     ).toBe(true);
 
+    await flushUsageLedger(dataDir);
     expect(await attempts()).toBe(1);
+    expect(await usage.usedToday("opencode")).toBe(1);
     expect(await usage.usedToday("groq")).toBe(1);
     const status = await freeRouteStatus({ dataDir, cfg: cfg() });
     expect(status.routes.map((route) => [route.id, route.usedToday])).toEqual([
+      ["opencode", 1],
       ["openrouter", 1],
       ["groq", 1],
     ]);
@@ -267,28 +346,101 @@ describe("free route adapter", () => {
     });
   });
 
-  it("skips a route with no key and says why it switched", async () => {
+  it("skips a route with no key or no tool and says why it switched", async () => {
     keys = { openrouter: false, groq: true };
-    const { wrapped } = setup([], [answer()]);
+    const { wrapped } = setup([], [answer()], [], { openCodeRoute: false });
     const events = collect(wrapped);
     await wrapped.adapter.sendTurn(input());
     await settled(events);
 
+    expect(opencode.sent).toEqual([]);
     expect(openrouter.sent).toEqual([]);
     expect(groq.sent).toHaveLength(1);
     expect(notices).toEqual([
       {
         threadId: "thread-1",
-        text: "OpenRouter is not set up for free use, switched to Groq.",
+        text: "OpenCode is not set up for free use, switched to Groq.",
         kind: "switch",
       },
     ]);
   });
 
+  it("falls through when local OpenCode setup fails, shows the switch and keeps chat alive", async () => {
+    const why = vi.fn();
+    const { wrapped } = setup([answer("from openrouter")], [], [], {
+      prepareOpenCode: async () => {
+        why();
+        throw new Error(
+          "Could not install OpenCode: download did not match its checksum",
+        );
+      },
+    });
+    const events = collect(wrapped);
+    await wrapped.adapter.sendTurn(input());
+    await settled(events);
+
+    expect(why).toHaveBeenCalledTimes(1);
+    expect(prepared).toEqual(["opencode"]);
+    expect(opencode.sent).toEqual([]);
+    expect(openrouter.sent.map((turn) => turn.model)).toEqual([
+      "openrouter/free",
+    ]);
+    expect(groq.sent).toEqual([]);
+    expect(notices).toEqual([
+      {
+        threadId: "thread-1",
+        text: "OpenCode is not set up for free use, switched to OpenRouter.",
+        kind: "switch",
+      },
+    ]);
+    expect(
+      events.some((event) => event.type === "turn.completed" && event.ok),
+    ).toBe(true);
+    const status = await freeRouteStatus({ dataDir, cfg: cfg() });
+    expect(status.routes.map((route) => [route.id, route.usedToday])).toEqual([
+      ["opencode", 1],
+      ["openrouter", 1],
+      ["groq", 0],
+    ]);
+    expect(status.lastSwitch).toMatchObject({
+      from: "OpenCode",
+      to: "OpenRouter",
+      reason: "no_key",
+    });
+  });
+
+  it("reaches Groq when OpenCode setup fails and OpenRouter also fails, with no dead end", async () => {
+    const { wrapped } = setup(
+      [fail("429", "rate limit")],
+      [answer("from groq")],
+      [],
+      {
+        prepareOpenCode: async () => {
+          throw new Error("Could not install OpenCode: download failed");
+        },
+      },
+    );
+    const events = collect(wrapped);
+    await wrapped.adapter.sendTurn(input());
+    await settled(events);
+
+    expect(opencode.sent).toEqual([]);
+    expect(openrouter.sent).toHaveLength(1);
+    expect(groq.sent).toHaveLength(1);
+    expect(notices.map((notice) => notice.text)).toEqual([
+      "OpenCode is not set up for free use, switched to OpenRouter.",
+      "Free limit reached on OpenRouter, switched to Groq.",
+    ]);
+    expect(
+      events.some((event) => event.type === "turn.completed" && event.ok),
+    ).toBe(true);
+  });
+
   it("retries a temporary server error once with a short wait, then moves on", async () => {
     const { wrapped } = setup(
+      [answer("from openrouter")],
+      [],
       [fail("503", "service unavailable"), fail("502", "bad gateway")],
-      [answer()],
     );
     const events = collect(wrapped);
     await wrapped.adapter.sendTurn(input());
@@ -296,12 +448,13 @@ describe("free route adapter", () => {
 
     expect(sleep).toHaveBeenCalledTimes(1);
     expect(sleep).toHaveBeenCalledWith(1);
-    expect(openrouter.sent).toHaveLength(2);
-    expect(groq.sent).toHaveLength(1);
+    expect(opencode.sent).toHaveLength(2);
+    expect(openrouter.sent).toHaveLength(1);
+    expect(groq.sent).toHaveLength(0);
     expect(notices).toEqual([
       {
         threadId: "thread-1",
-        text: "OpenRouter had a temporary server error, switched to Groq.",
+        text: "OpenCode had a temporary server error, switched to OpenRouter.",
         kind: "switch",
       },
     ]);
@@ -314,19 +467,22 @@ describe("free route adapter", () => {
     const { wrapped } = setup(
       [fail("429", "rate limit")],
       [fail("429", "rate limit")],
+      [fail("429", "rate limit")],
     );
     const events = collect(wrapped);
     // A paid model on the same wrapper would delegate raw; this turn names the free route model.
     await wrapped.adapter.sendTurn(input());
     await settled(events);
 
+    expect(opencode.sent).toHaveLength(1);
     expect(openrouter.sent).toHaveLength(1);
     expect(groq.sent).toHaveLength(1);
     expect(notices.map((notice) => notice.kind)).toEqual([
       "switch",
+      "switch",
       "all_used",
     ]);
-    expect(notices[1]!.text).toBe(freeRouteAllUsedText());
+    expect(notices[2]!.text).toBe(freeRouteAllUsedText());
     expect(
       events.some(
         (event) =>
@@ -341,12 +497,13 @@ describe("free route adapter", () => {
     });
   });
 
-  it("stops cleanly before any call when no free route has a key", async () => {
+  it("stops cleanly before any call when no free route has a key or tool", async () => {
     keys = { openrouter: false, groq: false };
-    const { wrapped } = setup([], []);
+    const { wrapped } = setup([], [], [], { openCodeRoute: false });
     await expect(wrapped.adapter.sendTurn(input())).rejects.toThrow(
       freeRouteAllUsedText(),
     );
+    expect(opencode.sent).toEqual([]);
     expect(openrouter.sent).toEqual([]);
     expect(groq.sent).toEqual([]);
     expect(notices).toEqual([
@@ -355,7 +512,7 @@ describe("free route adapter", () => {
   });
 
   it("leaves paid models and free automatic mode off untouched", async () => {
-    const { wrapped } = setup([answer()], []);
+    const { wrapped } = setup([answer()], [], [answer()]);
     const events = collect(wrapped);
     await wrapped.adapter.sendTurn({
       ...input("anthropic/claude-sonnet"),
@@ -365,22 +522,25 @@ describe("free route adapter", () => {
     expect(openrouter.sent.map((turn) => turn.model)).toEqual([
       "anthropic/claude-sonnet",
     ]);
+    expect(opencode.sent).toEqual([]);
     expect(groq.sent).toEqual([]);
+    expect(prepared).toEqual([]);
 
     enabled = false;
-    const { wrapped: off } = setup([answer()], []);
+    const { wrapped: off } = setup([answer()], [], [answer()]);
     const offEvents = collect(off);
     await off.adapter.sendTurn(input());
     await settled(offEvents);
     expect(openrouter.sent.map((turn) => turn.model)).toEqual([
       "openrouter/free",
     ]);
+    expect(opencode.sent).toEqual([]);
     expect(groq.sent).toEqual([]);
     expect(notices).toEqual([]);
   });
 
   it("tracks today's attempts on the existing usage ledger and hides them from normal usage rows", async () => {
-    const { wrapped } = setup([answer()], []);
+    const { wrapped } = setup([], [], [answer()]);
     const events = collect(wrapped);
     await wrapped.adapter.sendTurn(input());
     await settled(events);
@@ -396,6 +556,6 @@ describe("free route adapter", () => {
       readUsage(dataDir, range, { includeFreeRouteAttempts: true }),
     ).toHaveLength(1);
     expect(readUsage(dataDir, range)).toEqual([]);
-    expect(await usage.usedToday("openrouter")).toBe(1);
+    expect(await usage.usedToday("opencode")).toBe(1);
   });
 });

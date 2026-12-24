@@ -2,6 +2,7 @@
 // usage counting on the existing usage ledger, and the status the Settings page reads.
 import type { InstanceConfigMap } from "./contracts.ts";
 import type { AppConfig } from "./config.ts";
+import { openCodeToolStatus, type OpenCodeToolStatus } from "./opencode-tool.ts";
 import {
   FREE_ROUTES,
   type FreeRoute,
@@ -22,6 +23,7 @@ export type {
   FreeRouteAttemptRecord,
   FreeRouteFailureKind,
   FreeRouteId,
+  OpenCodeToolStatus,
 };
 
 /** Free automatic mode is on unless the person turned it off. */
@@ -41,6 +43,8 @@ export function freeRouteHasKey(
   route: FreeRoute,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  // Local OpenCode needs no key: its free models need no sign-in.
+  if (route.id === "opencode") return true;
   for (const name of route.keyEnv) if (configuredKey(env[name])) return true;
   const entry = cfg.instances?.[route.instanceId];
   const environment = entry?.environment;
@@ -81,7 +85,7 @@ export function classifyFreeRouteFailure(
   )
     return "rate_limit";
   if (
-    /\b401\b|\b403\b|unauthori[sz]ed|forbidden|invalid api key|missing api key|no api key|no .*api key|api key.*(?:missing|required|invalid)|save a .*key|not signed in/i.test(
+    /\b401\b|\b403\b|unauthori[sz]ed|forbidden|invalid api key|missing api key|no api key|no .*api key|api key.*(?:missing|required|invalid)|save a .*key|not signed in|not installed|no download for this computer|did not match its checksum|download failed|could not install|couldn't install|could not be installed|couldn't be installed/i.test(
       text,
     )
   )
@@ -199,7 +203,7 @@ export class FreeRouteUsage {
   async begin(route: FreeRoute): Promise<{ allowed: boolean; used: number }> {
     await this.ensureDay();
     const used = this.counts[route.id] ?? 0;
-    if (used >= route.dailyLimit) return { allowed: false, used };
+    if (route.dailyLimit !== null && used >= route.dailyLimit) return { allowed: false, used };
     this.counts[route.id] = used + 1;
     return { allowed: true, used: used + 1 };
   }
@@ -244,7 +248,7 @@ export interface FreeRouteView {
   provider: string;
   endpoint: string;
   modelId: string;
-  dailyLimit: number;
+  dailyLimit: number | null;
   needsKey: boolean;
   hasKey: boolean;
   usedToday: number;
@@ -252,6 +256,9 @@ export interface FreeRouteView {
   limitNote: string;
   keyUrl: string;
   docsUrl: string;
+  /** Present for a local-tool route such as OpenCode: pinned version, install state, free models. */
+  localTool?: OpenCodeToolStatus;
+  freeModels?: readonly string[];
 }
 
 export interface FreeRouteStatus {
@@ -284,10 +291,13 @@ export async function freeRouteStatus(options: {
   }
   const enabled = freeRoutesEnabled(options.cfg);
   const routes: FreeRouteView[] = FREE_ROUTES.map((route) => {
-    const hasKey = freeRouteHasKey(options.cfg, route);
+    const hasKey = route.needsKey ? freeRouteHasKey(options.cfg, route) : true;
     const instanceEnabled =
       options.cfg.instances?.[route.instanceId]?.enabled !== false;
     const usedToday = counts.get(route.id) ?? 0;
+    const localTool = route.localTool
+      ? openCodeToolStatus(options.dataDir)
+      : undefined;
     return {
       id: route.id,
       provider: route.provider,
@@ -301,10 +311,14 @@ export async function freeRouteStatus(options: {
         enabled &&
         instanceEnabled &&
         (!route.needsKey || hasKey) &&
-        usedToday < route.dailyLimit,
+        (route.dailyLimit === null || usedToday < route.dailyLimit) &&
+        (!localTool ||
+          (localTool.availableForPlatform && localTool.state !== "downloading")),
       limitNote: route.limitNote,
       keyUrl: route.keyUrl,
       docsUrl: route.docsUrl,
+      ...(localTool ? { localTool } : {}),
+      ...(route.freeModels ? { freeModels: route.freeModels } : {}),
     };
   });
   const answered = rows.filter((row) => row.freeRoute?.outcome === "answered");
@@ -336,7 +350,9 @@ export async function freeRouteStatus(options: {
       (route) => route.id === answeredRow.freeRoute!.routeId,
     );
     const full = FREE_ROUTES.slice(0, Math.max(0, answerIndex)).find(
-      (route) => (counts.get(route.id) ?? 0) >= route.dailyLimit,
+      (route) =>
+        route.dailyLimit !== null &&
+        (counts.get(route.id) ?? 0) >= route.dailyLimit,
     );
     if (full) {
       lastSwitch = {
@@ -436,7 +452,11 @@ export async function pickFreeOrderDefault<
     );
     if (!instance) continue;
     if (route.needsKey && !freeRouteHasKey(options.cfg, route)) continue;
-    if ((await options.usage.usedToday(route.id)) >= route.dailyLimit) continue;
+    if (
+      route.dailyLimit !== null &&
+      (await options.usage.usedToday(route.id)) >= route.dailyLimit
+    )
+      continue;
     return { instanceId: route.instanceId, model: route.modelId };
   }
   return undefined;

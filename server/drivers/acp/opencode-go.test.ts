@@ -652,7 +652,7 @@ describe("OpenCode catalog", () => {
   it("is wired in index.ts before the first catalog probe, with the sign-in list", () => {
     const source = readFileSync(new URL("../../index.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
     const wired = source.indexOf("setOpenCodeProviderKeyPolicy(openCodeKeysAllowed);");
-    const firstLoad = source.indexOf("await registry.load(providerConfigs(), decorateHostedProvider);");
+    const firstLoad = source.indexOf("await registry.load(providerConfigs(), decorateProvider);");
     expect(wired).toBeGreaterThan(0);
     expect(firstLoad).toBeGreaterThan(wired);
     expect(source.match(/setOpenCodeProviderKeyPolicy\(/g)).toHaveLength(1);

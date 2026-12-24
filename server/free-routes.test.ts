@@ -18,8 +18,9 @@ import {
 import { flushUsageLedger } from "./usage-ledger.ts";
 import { removeTempDir } from "./testing/cleanup.ts";
 
-const openrouter = FREE_ROUTES[0]!;
-const groq = FREE_ROUTES[1]!;
+const opencode = FREE_ROUTES[0]!;
+const openrouter = FREE_ROUTES[1]!;
+const groq = FREE_ROUTES[2]!;
 
 describe("free routes", () => {
   let dataDir: string;
@@ -50,6 +51,25 @@ describe("free routes", () => {
     expect(classifyFreeRouteFailure("503 Service Unavailable")).toBe("server");
     expect(classifyFreeRouteFailure("fetch failed")).toBe("server");
     expect(classifyFreeRouteFailure("something odd")).toBe("other");
+  });
+
+  it("orders local OpenCode first without a key and keeps a null daily limit", () => {
+    expect(FREE_ROUTES.map((route) => route.id)).toEqual([
+      "opencode",
+      "openrouter",
+      "groq",
+    ]);
+    expect(opencode).toMatchObject({
+      provider: "OpenCode",
+      modelId: "opencode/big-pickle",
+      dailyLimit: null,
+      needsKey: false,
+      instanceId: "opencodeGo",
+      localTool: true,
+    });
+    expect(opencode.freeModels).toHaveLength(10);
+    expect(opencode.freeModels).toContain("opencode/jev-1.13-free");
+    expect(freeRouteHasKey({}, opencode, {})).toBe(true);
   });
 
   it("uses plain words for switches and for all routes used up", () => {
@@ -123,6 +143,21 @@ describe("free routes", () => {
       model: "qwen-local",
     });
 
+    const openCodeFirst = await pickFreeOrderDefault(
+      [{ instanceId: "opencodeGo", enabled: true }, ...instances],
+      {
+        cfg: { openrouter: { key: "sk-or-test" }, groq: { key: "gsk_test" } },
+        usage,
+        local: () => false,
+        ready: () => true,
+        chooseLocal: () => ({ instanceId: "", model: "" }),
+      },
+    );
+    expect(openCodeFirst).toEqual({
+      instanceId: "opencodeGo",
+      model: "opencode/big-pickle",
+    });
+
     const freeFirst = await pickFreeOrderDefault(instances, {
       cfg,
       usage,
@@ -159,7 +194,7 @@ describe("free routes", () => {
 
   it("skips a free route that reached today's limit", async () => {
     const usage = new FreeRouteUsage({ dataDir });
-    for (let index = 0; index < openrouter.dailyLimit; index++) {
+    for (let index = 0; index < (openrouter.dailyLimit ?? 0); index++) {
       const room = await usage.begin(openrouter);
       expect(room.allowed).toBe(true);
       await usage.record(openrouter, "answered", undefined, undefined, {
@@ -191,11 +226,17 @@ describe("free routes", () => {
       cfg: { openrouter: { key: "sk-or-test" }, groq: { key: "gsk_test" } },
     });
     expect(status.routes[0]).toMatchObject({
+      id: "opencode",
+      usedToday: 0,
+      available: true,
+      localTool: { state: "missing", pinnedVersion: "2.6.7" },
+    });
+    expect(status.routes[1]).toMatchObject({
       id: "openrouter",
       usedToday: openrouter.dailyLimit,
       available: false,
     });
-    expect(status.routes[1]).toMatchObject({
+    expect(status.routes[2]).toMatchObject({
       id: "groq",
       usedToday: 0,
       available: true,
@@ -260,6 +301,7 @@ describe("free routes", () => {
     expect(
       status.routes.map((route) => [route.id, route.usedToday, route.hasKey]),
     ).toEqual([
+      ["opencode", 0, true],
       ["openrouter", 1, true],
       ["groq", 1, true],
     ]);

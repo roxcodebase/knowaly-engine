@@ -20,7 +20,18 @@ For OpenRouter, Fireworks AI, DeepSeek, Cline or your own provider, see
 [Other model providers](../apps/docs/content/docs/providers/model-providers.mdx).
 
 OpenCode includes anonymous free models. A Zen, Go, OpenRouter, or other
-provider connection expands the catalog according to the installed CLI. An
+provider connection expands the catalog according to the installed CLI.
+
+OpenCode is also the first free automatic provider in Settings → AI →
+Providers. On first use Knowaly downloads a pinned official OpenCode release
+for this computer into the app data folder, verifies its SHA-256, and keeps it
+fixed (OpenCode's own self-updater is off for the app's copy). It runs
+`opencode acp` locally on this computer through the ACP layer; nothing runs on
+another machine. The Providers card shows the pinned and installed versions,
+the free model list, today's usage, and Install / Update / Remove actions with
+a clear missing or download-failed state and Retry. If OpenCode is missing,
+fails to download, or cannot answer, Knowaly falls through to OpenRouter and
+then Groq. OpenCode controls its free tier and can change it at any time. An
 OpenCode API key can optionally be stored under Settings → API keys. It is
 write-only and injected as `OPENCODE_API_KEY` only into the OpenCode child
 process; it is not sent to the renderer, logs, analytics, snapshots, error
