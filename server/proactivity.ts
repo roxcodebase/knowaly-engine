@@ -7,9 +7,13 @@ import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
 import type { Routine, RoutineInput, RoutineManager, RoutineRun } from "./routines.ts";
 import type { BotRecord, Store } from "./store.ts";
+import { CrmProactivityStore } from "./crm-proactivity.ts";
 import {
   PROACTIVITY_ACTIONS,
   coerceProactivityPolicy,
+  crmNudgeAlreadySent,
+  formatProactivityCrmNudge,
+  recordCrmNudgeSent,
   defaultProactivityLedger,
   localDayKey,
   nextProactivitySlot,
@@ -21,6 +25,8 @@ import {
   validateProactivityPolicy,
   type ProactivityAction,
   type ProactivityBotLedger,
+  type ProactivityCrmNudge,
+  type ProactivityCrmSettings,
   type ProactivityLedger,
   type ProactivityPolicy,
   type ProactivityUsage,
@@ -64,11 +70,40 @@ export interface ProactivityDelivery {
   action?: ProactivityAction;
 }
 
+export interface ProactivityCrmTarget {
+  botId: string;
+  threadId: string;
+}
+
+export interface ProactivityCrmDeps {
+  /** The paid CRM gate. When this is false, no CRM signal fires. */
+  enabled(): boolean;
+  candidates(now: number, timeZone?: string): ProactivityCrmNudge[];
+  /** Workspace isolation and A8 visibility for the candidate's owner. */
+  canSee(candidate: ProactivityCrmNudge): boolean;
+  /** The user's own chat target or chats, one per eligible component. */
+  targets(userId: string): ProactivityCrmTarget[];
+  /** Delivers plain text into that chat only. Returns false when it could not be sent. */
+  deliver(target: ProactivityCrmTarget, text: string, candidate: ProactivityCrmNudge): boolean;
+}
+
+export interface ProactivityCrmDelivery {
+  botId: string;
+  threadId: string;
+  signal: ProactivityCrmNudge["signal"];
+  key: string;
+  text: string;
+  action: ProactivityAction;
+}
+
 export interface ProactivityManagerOptions {
   store: Pick<Store, "bot" | "bots" | "patchBot">;
   routines(): Pick<RoutineManager, "listRoutines" | "create" | "update" | "runNow"> | null;
   /** Defaults to proactivity.json beside the engine's other data files. */
   file?: string;
+  /** Per-workspace CRM proactivity settings; defaults beside proactivity.json. */
+  crmSettingsFile?: string;
+  crm?: ProactivityCrmDeps;
   now?: () => number;
   timeZone?: string | (() => string | undefined);
 }
@@ -112,7 +147,14 @@ function loadLedger(file: string): ProactivityLedger {
         };
       }
     }
-    return { version: 1, paused: parsed.paused === true, bots };
+    const crmSent: Record<string, string[]> = {};
+    if (parsed.crmSent && typeof parsed.crmSent === "object" && !Array.isArray(parsed.crmSent)) {
+      for (const [day, rawKeys] of Object.entries(parsed.crmSent)) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !Array.isArray(rawKeys)) continue;
+        crmSent[day] = rawKeys.filter((key): key is string => typeof key === "string");
+      }
+    }
+    return { version: 1, paused: parsed.paused === true, bots, crmSent };
   } catch {
     return defaultProactivityLedger();
   }
@@ -122,12 +164,17 @@ export class ProactivityManager {
   private readonly options: ProactivityManagerOptions;
   private readonly file: string;
   private readonly now: () => number;
+  private readonly crmStore: CrmProactivityStore;
   private ledger: ProactivityLedger;
 
   constructor(options: ProactivityManagerOptions) {
     this.options = options;
     this.file = options.file ?? join(DATA_DIR, "proactivity.json");
     this.now = options.now ?? Date.now;
+    this.crmStore = new CrmProactivityStore({
+      file: options.crmSettingsFile ?? join(dirname(this.file), "crm-proactivity.json"),
+      now: this.now,
+    });
     this.ledger = loadLedger(this.file);
   }
 
@@ -357,6 +404,140 @@ export class ProactivityManager {
       console.error("proactivity: the usage ledger was not saved", error);
     }
     return { allowed: true, text, action };
+  }
+
+  crmSettings(workspaceId: string): ProactivityCrmSettings {
+    return this.crmStore.get(workspaceId);
+  }
+
+  updateCrmSettings(workspaceId: string, input: unknown): ProactivityCrmSettings {
+    return this.crmStore.update(workspaceId, input);
+  }
+
+  crmSettingsState(workspaceIds: readonly string[] = []): Record<string, ProactivityCrmSettings> {
+    return this.crmStore.state(workspaceIds);
+  }
+
+  /**
+   * CRM news enters through the same ledger, quiet hours, caps and global pause.
+   * Facts come only from CRM this tick. Each user hears each lead + signal once a
+   * day, in their own chat, through one component whose policy allows speaking.
+   */
+  sweepCrm(now = this.now()): ProactivityCrmDelivery[] {
+    const deps = this.options.crm;
+    if (!deps) return [];
+    let enabled = false;
+    try {
+      enabled = deps.enabled();
+    } catch {
+      enabled = false;
+    }
+    if (!enabled) return [];
+    let candidates: ProactivityCrmNudge[] = [];
+    try {
+      candidates = deps.candidates(now, this.timeZone());
+    } catch (error) {
+      console.error("proactivity: could not read CRM signals", error);
+      return [];
+    }
+    const deliveries: ProactivityCrmDelivery[] = [];
+    const day = localDayKey(now, this.timeZone());
+    let ledger = this.ledger;
+    let changed = false;
+    for (const candidate of candidates) {
+      const settings = this.crmStore.get(candidate.workspaceId);
+      if (!settings.enabled || !settings.signals[candidate.signal]) continue;
+      let visible = false;
+      try {
+        visible = deps.canSee(candidate);
+      } catch {
+        visible = false;
+      }
+      if (!visible) continue;
+      if (crmNudgeAlreadySent(ledger, day, candidate.key)) continue;
+      let targets: ProactivityCrmTarget[] = [];
+      try {
+        targets = deps.targets(candidate.userId);
+      } catch {
+        targets = [];
+      }
+      for (const target of targets) {
+        const policy = this.policyOf(target.botId);
+        if (!policy.enabled) continue;
+        const usage = usageForDay(this.botLedgerFor(ledger, target.botId), day);
+        const componentGate = proactivityGate(policy, {
+          now,
+          timeZone: this.timeZone(),
+          usage,
+          paused: ledger.paused === true,
+        });
+        if (!componentGate.allowed) continue;
+        const workspacePolicy: ProactivityPolicy = {
+          enabled: true,
+          actions: { ideas: true, askingForIdeas: false, questions: false, nextSteps: true },
+          quietHours: settings.quietHours,
+          maxMessagesPerDay: settings.maxMessagesPerDay,
+          maxQuestionsPerDay: settings.maxQuestionsPerDay,
+          cadenceMinutes: policy.cadenceMinutes,
+          topics: [],
+        };
+        const workspaceGate = proactivityGate(workspacePolicy, {
+          now,
+          timeZone: this.timeZone(),
+          usage,
+          paused: ledger.paused === true,
+        });
+        if (!workspaceGate.allowed) continue;
+        const action = componentGate.allowedActions.find(
+          (candidateAction) =>
+            candidateAction !== "questions" && workspaceGate.allowedActions.includes(candidateAction),
+        );
+        if (!action) continue;
+        const text = formatProactivityCrmNudge(candidate);
+        let delivered = false;
+        try {
+          delivered = deps.deliver(target, text, candidate);
+        } catch (error) {
+          console.error("proactivity: could not deliver CRM news", error);
+          delivered = false;
+        }
+        if (!delivered) continue;
+        let after = recordProactivityUsage(ledger, target.botId, now, this.timeZone(), action);
+        const botLedger = after.bots[target.botId]!;
+        const nextSlotAt = nextProactivitySlot(policy, now, this.timeZone(), now);
+        after = {
+          ...after,
+          bots: {
+            ...after.bots,
+            [target.botId]: { ...botLedger, lastSlotAt: now, nextSlotAt },
+          },
+        };
+        ledger = recordCrmNudgeSent(after, day, candidate.key);
+        changed = true;
+        deliveries.push({
+          botId: target.botId,
+          threadId: target.threadId,
+          signal: candidate.signal,
+          key: candidate.key,
+          text,
+          action,
+        });
+        break;
+      }
+    }
+    if (changed) {
+      this.ledger = ledger;
+      try {
+        this.save();
+      } catch (error) {
+        console.error("proactivity: the usage ledger was not saved", error);
+      }
+    }
+    return deliveries;
+  }
+
+  private botLedgerFor(ledger: ProactivityLedger, botId: string): ProactivityBotLedger {
+    return ledger.bots?.[botId] ?? { usage: {} };
   }
 
   runNow(botId: string, now = this.now()): { run: RoutineRun; entry: ProactivityEntry } | null {

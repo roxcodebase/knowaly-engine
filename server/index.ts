@@ -8829,7 +8829,40 @@ routines = new RoutineManager({
     notify(buildNotification("routine-deferred", routineSourceOwner(run)?.bot ?? bot, routineSourceThread(run) ?? bot.threadId, detail));
   },
 });
-proactivity = new ProactivityManager({ store, routines: () => routines, file: join(DATA_DIR, "proactivity.json") });
+proactivity = new ProactivityManager({ store, routines: () => routines, file: join(DATA_DIR, "proactivity.json"), crm: {
+  enabled: () => readCrmGate(crmGateOptions()).active,
+  candidates: (now, timeZone) => ensureCrm()?.proactivityCandidates(now, timeZone) ?? [],
+  canSee: (candidate) => {
+    const manager = ensureCrm();
+    if (!manager) return false;
+    const permission = candidate.recordType === "activity" ? "activities.view" : candidate.recordType === "quote" ? "quotes.view" : "leads.view";
+    return candidate.userId === "owner" || manager.canUserSeeCrmRecord(candidate.workspaceId, candidate.userId, permission, candidate.userId);
+  },
+  targets: (userId) => {
+    const value = userId.trim();
+    const lower = value.toLowerCase();
+    const peopleByKey = new Map((teamOwners.people?.list() ?? []).map((person) => [personKey({ id: "", email: person.email }), person.email.toLowerCase()]));
+    const sessionEmail = value.startsWith("session:")
+      ? sessions.list().find((session) => `session:${session.id}` === value)?.email?.toLowerCase() ?? null
+      : null;
+    const email = sessionEmail ?? (lower.includes("@") ? lower : peopleByKey.get(value) ?? null);
+    return store.bots.filter((bot) => {
+      if (bot.hidden) return false;
+      const owner = botOwner(bot)?.toLowerCase() ?? null;
+      const own = bot.defaultBot?.person?.toLowerCase() ?? null;
+      if (email) return owner === email || own === email;
+      return value === "owner" || (!owner && !own);
+    }).map((bot) => ({ botId: bot.id, threadId: bot.threadId }));
+  },
+  deliver: (target, text) => {
+    const bot = store.bot(target.botId);
+    if (!bot) return false;
+    if (target.threadId !== bot.threadId && store.botByThread(target.threadId)?.id !== bot.id) return false;
+    store.appendMessage(target.threadId, { role: "bot", kind: "text", text });
+    store.patchTask(bot.id, target.threadId, { unread: true });
+    return true;
+  },
+} });
 learning = new LearningManager({ file: join(DATA_DIR, "learning.json"), oldFacts: () => listLearnedFacts() });
 workflows = new WorkflowManager({
   dataDir: DATA_DIR,
@@ -12495,6 +12528,7 @@ ROUTES.push(createLearningRoutes({ learning: () => learning, bot: (id) => { cons
 ROUTES.push(createEntitlementRoutes({ gate: crmGateOptions(), onChange: () => { crm?.close(); crm = null; } }));
 ROUTES.push(createCrmRoutes({
   crm: () => ensureCrm(),
+  proactivitySettings: (workspaceId) => proactivity?.crmSettings(workspaceId),
   bot: (id) => { const bot = store.bot(id); return bot ? { id: bot.id, name: bot.name } : undefined; },
   ownsThread: (botId, threadId) => Boolean(store.taskByThread(botId, threadId) || store.groupByThread(threadId)),
   actorForTool: (botId, threadId) => {
@@ -14720,6 +14754,7 @@ const pruneDecisionLog = () => {
   void pruneAdminActivity(DATA_DIR, decisionRetentionDays(cfg.decisions?.retentionDays));
 };
 pruneDecisionLog();
+setInterval(() => { try { proactivity?.sweepCrm(); } catch (error) { console.error("proactivity: CRM sweep failed", error); } }, 60_000).unref();
 setInterval(pruneDecisionLog, 6 * 60 * 60_000).unref();
 setInterval(() => { if (roomSpeakers.forgetStale() > 0) { drainQueuedSends(); drainQueuedChannelSends(); } }, 15_000).unref();
 workspaceAccess = createWorkspaceAccess({ sessions, cookieName: SESSION_COOKIE, closeSessionStreams, extensionOrigins: () => EXTENSION_ORIGINS, environment: () => environmentDescriptor({ environmentId: ENVIRONMENT_ID, ...TEAM_LABEL, desktopManaged: DESKTOP_MANAGED }) });

@@ -4,6 +4,27 @@
 export const PROACTIVITY_ACTIONS = ["ideas", "askingForIdeas", "questions", "nextSteps"] as const;
 export type ProactivityAction = (typeof PROACTIVITY_ACTIONS)[number];
 
+export const PROACTIVITY_CRM_SIGNALS = [
+  "leadNoReply",
+  "followUpDue",
+  "activityDue",
+  "replyArrived",
+  "dealRotten",
+  "dealClosed",
+  "quoteWaiting",
+] as const;
+export type ProactivityCrmSignal = (typeof PROACTIVITY_CRM_SIGNALS)[number];
+
+export const PROACTIVITY_CRM_SIGNAL_LABELS: Record<ProactivityCrmSignal, string> = {
+  leadNoReply: "Lead has no reply",
+  followUpDue: "Follow-up due today",
+  activityDue: "Activity due or overdue",
+  replyArrived: "Reply arrived",
+  dealRotten: "Deal is rotten",
+  dealClosed: "Deal won or lost",
+  quoteWaiting: "Quote waits on you",
+};
+
 export const PROACTIVITY_ACTION_LABELS: Record<ProactivityAction, string> = {
   ideas: "Ideas",
   askingForIdeas: "Asking for ideas",
@@ -29,6 +50,48 @@ export interface ProactivityActions {
   askingForIdeas: boolean;
   questions: boolean;
   nextSteps: boolean;
+}
+
+export interface ProactivityCrmSignals {
+  leadNoReply: boolean;
+  followUpDue: boolean;
+  activityDue: boolean;
+  replyArrived: boolean;
+  dealRotten: boolean;
+  dealClosed: boolean;
+  quoteWaiting: boolean;
+}
+
+/** Per-workspace CRM proactivity settings: signal switches, quiet hours, caps and the off switch. */
+export interface ProactivityCrmSettings {
+  enabled: boolean;
+  signals: ProactivityCrmSignals;
+  quietHours: ProactivityQuietHours;
+  maxMessagesPerDay: number;
+  maxQuestionsPerDay: number;
+  updatedAt?: number;
+}
+
+export interface ProactivityCrmAction {
+  label: string;
+  pluginId: "buzz.crm";
+  pageId: "crm";
+  params: Record<string, string>;
+  href: string;
+}
+
+/** One CRM fact worth telling the user about, built only from CRM table rows. */
+export interface ProactivityCrmNudge {
+  workspaceId: string;
+  userId: string;
+  signal: ProactivityCrmSignal;
+  leadId: string | null;
+  recordType: "deal" | "activity" | "quote";
+  recordId: string;
+  text: string;
+  action: ProactivityCrmAction;
+  occurredAt: number;
+  key: string;
 }
 
 export interface ProactivityPolicy {
@@ -57,6 +120,8 @@ export interface ProactivityLedger {
   version: 1;
   paused?: boolean;
   bots: Record<string, ProactivityBotLedger>;
+  /** CRM nudge dedupe: local day to the lead/signal keys already sent that day. */
+  crmSent?: Record<string, string[]>;
 }
 
 export type ProactivityGateReason =
@@ -99,8 +164,33 @@ export function defaultProactivityPolicy(): ProactivityPolicy {
   };
 }
 
+export function defaultProactivityCrmSignals(): ProactivityCrmSignals {
+  return {
+    leadNoReply: true,
+    followUpDue: true,
+    activityDue: true,
+    replyArrived: true,
+    dealRotten: true,
+    dealClosed: true,
+    quoteWaiting: true,
+  };
+}
+
+export function defaultProactivityCrmSettings(): ProactivityCrmSettings {
+  return {
+    enabled: true,
+    signals: defaultProactivityCrmSignals(),
+    quietHours: {
+      start: PROACTIVITY_DEFAULT_QUIET_START,
+      end: PROACTIVITY_DEFAULT_QUIET_END,
+    },
+    maxMessagesPerDay: PROACTIVITY_DEFAULT_MAX_MESSAGES,
+    maxQuestionsPerDay: PROACTIVITY_DEFAULT_MAX_QUESTIONS,
+  };
+}
+
 export function defaultProactivityLedger(): ProactivityLedger {
-  return { version: 1, bots: {} };
+  return { version: 1, bots: {}, crmSent: {} };
 }
 
 /** Minutes from midnight for HH:MM, or null when the text is not a 24-hour clock time. */
@@ -193,6 +283,165 @@ export function coerceProactivityPolicy(
     ),
     topics: Array.isArray(source.topics) ? cleanTopics(source.topics) : [],
   };
+}
+
+export function coerceProactivityCrmSettings(
+  value: unknown,
+  base: ProactivityCrmSettings = defaultProactivityCrmSettings(),
+): ProactivityCrmSettings {
+  const source =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : {};
+  const signalsRaw =
+    source.signals && typeof source.signals === "object" && !Array.isArray(source.signals)
+      ? (source.signals as Record<string, unknown>)
+      : {};
+  const quietRaw =
+    source.quietHours && typeof source.quietHours === "object" && !Array.isArray(source.quietHours)
+      ? (source.quietHours as Record<string, unknown>)
+      : {};
+  const signals = Object.fromEntries(
+    PROACTIVITY_CRM_SIGNALS.map((signal) => [
+      signal,
+      signalsRaw[signal] === undefined ? base.signals[signal] : signalsRaw[signal] === true,
+    ]),
+  ) as unknown as ProactivityCrmSignals;
+  return {
+    enabled: source.enabled === undefined ? base.enabled : source.enabled === true,
+    signals,
+    quietHours: {
+      start: clockMinutes(quietRaw.start) === null ? base.quietHours.start : (quietRaw.start as string),
+      end: clockMinutes(quietRaw.end) === null ? base.quietHours.end : (quietRaw.end as string),
+    },
+    maxMessagesPerDay: integerIn(source.maxMessagesPerDay, 1, 50, base.maxMessagesPerDay),
+    maxQuestionsPerDay: integerIn(source.maxQuestionsPerDay, 0, 20, base.maxQuestionsPerDay),
+    ...(typeof source.updatedAt === "number" && Number.isFinite(source.updatedAt)
+      ? { updatedAt: source.updatedAt }
+      : {}),
+  };
+}
+
+export type ProactivityCrmSettingsValidation =
+  | { ok: true; settings: ProactivityCrmSettings }
+  | { ok: false; errors: Record<string, string> };
+
+/** Validates per-workspace CRM proactivity settings and returns the clean object. */
+export function validateProactivityCrmSettings(
+  input: unknown,
+  base: ProactivityCrmSettings = defaultProactivityCrmSettings(),
+): ProactivityCrmSettingsValidation {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, errors: { settings: "Send a CRM proactivity settings object." } };
+  }
+  const raw = input as Record<string, unknown>;
+  const errors: Record<string, string> = {};
+  const enabled = raw.enabled === undefined ? base.enabled : raw.enabled;
+  if (typeof enabled !== "boolean") errors.enabled = "The workspace switch must be on or off.";
+  const signals = { ...base.signals };
+  if (raw.signals !== undefined) {
+    if (!raw.signals || typeof raw.signals !== "object" || Array.isArray(raw.signals)) {
+      errors.signals = "Choose which CRM signals are allowed.";
+    } else {
+      const source = raw.signals as Record<string, unknown>;
+      for (const signal of PROACTIVITY_CRM_SIGNALS) {
+        if (source[signal] === undefined) continue;
+        if (typeof source[signal] !== "boolean") {
+          errors[`signals.${signal}`] = "This signal switch must be on or off.";
+        } else {
+          signals[signal] = source[signal];
+        }
+      }
+    }
+  }
+  let quietHours = { ...base.quietHours };
+  if (raw.quietHours !== undefined) {
+    if (!raw.quietHours || typeof raw.quietHours !== "object" || Array.isArray(raw.quietHours)) {
+      errors.quietHours = "Choose quiet-hours start and end times.";
+    } else {
+      const quiet = raw.quietHours as Record<string, unknown>;
+      if (clockMinutes(quiet.start) === null) errors["quietHours.start"] = "Use HH:MM.";
+      if (clockMinutes(quiet.end) === null) errors["quietHours.end"] = "Use HH:MM.";
+      if (clockMinutes(quiet.start) !== null && clockMinutes(quiet.end) !== null) {
+        if (clockMinutes(quiet.start) === clockMinutes(quiet.end)) {
+          errors["quietHours.end"] = "Quiet hours must end at a different time than they start.";
+        } else {
+          quietHours = { start: quiet.start as string, end: quiet.end as string };
+        }
+      }
+    }
+  }
+  let maxMessagesPerDay = base.maxMessagesPerDay;
+  if (raw.maxMessagesPerDay !== undefined) {
+    if (
+      typeof raw.maxMessagesPerDay !== "number" ||
+      !Number.isInteger(raw.maxMessagesPerDay) ||
+      raw.maxMessagesPerDay < 1 ||
+      raw.maxMessagesPerDay > 50
+    ) {
+      errors.maxMessagesPerDay = "Choose 1 to 50 CRM messages a day.";
+    } else {
+      maxMessagesPerDay = raw.maxMessagesPerDay;
+    }
+  }
+  let maxQuestionsPerDay = base.maxQuestionsPerDay;
+  if (raw.maxQuestionsPerDay !== undefined) {
+    if (
+      typeof raw.maxQuestionsPerDay !== "number" ||
+      !Number.isInteger(raw.maxQuestionsPerDay) ||
+      raw.maxQuestionsPerDay < 0 ||
+      raw.maxQuestionsPerDay > 20
+    ) {
+      errors.maxQuestionsPerDay = "Choose 0 to 20 CRM questions a day.";
+    } else {
+      maxQuestionsPerDay = raw.maxQuestionsPerDay;
+    }
+  }
+  if (Object.keys(errors).length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    settings: {
+      enabled: enabled as boolean,
+      signals,
+      quietHours,
+      maxMessagesPerDay,
+      maxQuestionsPerDay,
+      ...(base.updatedAt !== undefined ? { updatedAt: base.updatedAt } : {}),
+    },
+  };
+}
+
+export function crmNudgeAlreadySent(
+  ledger: ProactivityLedger,
+  day: string,
+  key: string,
+): boolean {
+  return ledger.crmSent?.[day]?.includes(key) === true;
+}
+
+export function recordCrmNudgeSent(
+  ledger: ProactivityLedger,
+  day: string,
+  key: string,
+): ProactivityLedger {
+  const current = ledger.crmSent?.[day] ?? [];
+  if (current.includes(key)) return ledger;
+  const days = Object.keys(ledger.crmSent ?? {})
+    .filter((item) => item >= day)
+    .sort()
+    .slice(0, 8);
+  const kept: Record<string, string[]> = {};
+  for (const item of days) {
+    const values = ledger.crmSent?.[item];
+    if (values) kept[item] = values;
+  }
+  kept[day] = [...current, key].slice(-500);
+  return { ...ledger, crmSent: kept };
+}
+
+/** The one-tap chat message: short facts plus the CRM route link. */
+export function formatProactivityCrmNudge(nudge: ProactivityCrmNudge): string {
+  return `${nudge.text}\n[${nudge.action.label}](${nudge.action.href})`;
 }
 
 export type ProactivityValidation =

@@ -4,6 +4,7 @@ import type { ServerResponse } from "node:http";
 import { ownerOrAdmin, type RequestAuth } from "../request-auth.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./pass.ts";
 import { CrmError, crmWorkspaceId, type CrmListQuery, type CrmManager } from "../crm.ts";
+import { coerceProactivityCrmSettings, type ProactivityCrmSettings } from "../../shared/proactivity.ts";
 import {
   CRM_DEFAULT_WORKSPACE,
   CRM_MAX_IMPORT_BYTES,
@@ -22,6 +23,8 @@ export interface CrmRoutesDeps {
   ownsThread?(botId: string, threadId: string): boolean;
   /** Resolves the person who started the worker or chat, so CRM tools act as that user with their A8 rights. */
   actorForTool?(botId: string, threadId: string, actorKind: "worker" | "agent"): CrmActor | undefined;
+  /** Per-workspace CRM proactivity settings from the module 5 store. */
+  proactivitySettings?(workspaceId: string): ProactivityCrmSettings | undefined;
 }
 
 function actorFor(auth: RequestAuth): CrmActor {
@@ -299,6 +302,17 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         }
         const workspaceId = workspaceFrom(ctx);
         ctx.json(res, 200, { results: manager.search(workspaceId, ctx.url.searchParams.get("q"), actor) });
+        return;
+      }
+      if (path === "/api/crm/proactivity") {
+        if (method !== "GET") {
+          ctx.json(res, 405, { error: "Method not allowed." });
+          return;
+        }
+        const workspaceId = workspaceFrom(ctx);
+        const settings = deps.proactivitySettings?.(workspaceId) ?? coerceProactivityCrmSettings(undefined);
+        const candidates = manager.proactivityCandidatesForActor(workspaceId, actor);
+        ctx.json(res, 200, { settings, candidates });
         return;
       }
       if (path === "/api/crm/notifications") {

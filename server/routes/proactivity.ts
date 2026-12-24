@@ -66,6 +66,35 @@ export function createProactivityRoutes(deps: ProactivityRoutesDeps): RouteHandl
         }
         return PASS;
       }
+      if (path === "/api/proactivity/crm" || path === "/api/proactivity/crm/settings") {
+        const allowed = deps.allowed ? deps.allowed(auth) : ownerOrAdmin(auth);
+        if (!allowed) {
+          ctx.json(res, 403, { error: "Only the owner or an admin can change CRM proactivity." });
+          return;
+        }
+        const workspaceRaw = ctx.url.searchParams.get("workspaceId") ?? "";
+        const workspaceId = workspaceRaw || "default";
+        if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(workspaceId)) {
+          throw new ProactivityError(400, "Workspace id is not valid.");
+        }
+        if (method === "GET") {
+          ctx.json(res, 200, {
+            settings: manager.crmSettings(workspaceId),
+            workspaces: manager.crmSettingsState([workspaceId]),
+          });
+          return;
+        }
+        if (method === "PUT" || method === "PATCH") {
+          const payload = await body(ctx);
+          const settings = manager.updateCrmSettings(
+            workspaceId,
+            payload.settings !== undefined ? payload.settings : payload,
+          );
+          ctx.json(res, 200, { settings });
+          return;
+        }
+        return PASS;
+      }
       if (path === "/api/proactivity/pause") {
         if (method !== "PUT" && method !== "POST") return PASS;
         const allowed = deps.allowed ? deps.allowed(auth) : ownerOrAdmin(auth);

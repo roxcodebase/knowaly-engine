@@ -203,8 +203,11 @@ import {
 } from "../shared/crm.ts";
 import type { WorkflowTriggerName } from "../shared/workflows.ts";
 import type { WorkflowTriggerEvent } from "./workflows/triggers.ts";
+import { localDayKey, type ProactivityCrmNudge, type ProactivityCrmSignal } from "../shared/proactivity.ts";
+import { crmProactivityAction, crmProactivityKey } from "./crm-proactivity.ts";
 
 const CRM_TRIGGER_DAY_MS = 86_400_000;
+const CRM_PROACTIVITY_DEFAULT_NO_REPLY_DAYS = 3;
 
 export class CrmError extends Error {
   readonly status: number;
@@ -9212,6 +9215,10 @@ export class CrmManager {
     const isGet = method === "GET";
     const write = !isGet;
     const need = (key: string) => this.requirePermission(workspaceId, actor, key);
+    if (path === "/api/crm/proactivity") {
+      this.requireAnyPermission(workspaceId, actor, ["leads.view", "activities.view", "quotes.view"]);
+      return;
+    }
     if (path.startsWith("/api/crm/attributes")) {
       if (isGet) this.requireAnyPermission(workspaceId, actor, ["settings.view", ...CRM_ATTRIBUTE_ENTITIES.map((entity) => `${this.permissionEntityForAttribute(entity)}.view`)]);
       else need("settings.change");
@@ -10523,6 +10530,208 @@ export class CrmManager {
       });
     }
     return events;
+  }
+
+  /** Every workspace that holds CRM rows, plus the default workspace when asked. */
+  proactivityWorkspaceIds(): string[] {
+    const ids = new Set<string>();
+    for (const table of ["crm_deals", "crm_activities", "crm_quotes"]) {
+      for (const row of this.all(`SELECT DISTINCT workspace_id FROM ${table} WHERE deleted_at IS NULL`)) {
+        const id = str(row.workspace_id);
+        if (id) ids.add(id);
+      }
+    }
+    if (ids.size === 0) ids.add(CRM_DEFAULT_WORKSPACE);
+    return [...ids];
+  }
+
+  /**
+   * CRM news built strictly from CRM rows. Each candidate is a real lead,
+   * activity, deal outcome or quote owned by a user; nothing is generated or
+   * guessed. Dedupe keys are one per lead and signal so the proactivity ledger
+   * can send each once per day.
+   */
+  proactivityCandidates(
+    now = this.now(),
+    timeZone?: string,
+    workspaceIds?: readonly string[],
+  ): ProactivityCrmNudge[] {
+    const workspaces = workspaceIds?.length ? [...new Set(workspaceIds)] : this.proactivityWorkspaceIds();
+    const today = localDayKey(now, timeZone);
+    const found = new Map<string, ProactivityCrmNudge>();
+    const add = (
+      workspaceId: string,
+      userId: string,
+      signal: ProactivityCrmSignal,
+      recordType: ProactivityCrmNudge["recordType"],
+      recordId: string,
+      leadId: string | null,
+      text: string,
+      action: ProactivityCrmNudge["action"],
+      occurredAt: number,
+    ): void => {
+      if (!workspaceId || !userId || !recordId || !text.trim()) return;
+      const candidate: ProactivityCrmNudge = {
+        workspaceId,
+        userId,
+        signal,
+        leadId,
+        recordType,
+        recordId,
+        text: text.trim(),
+        action,
+        occurredAt,
+        key: "",
+      };
+      candidate.key = crmProactivityKey(candidate);
+      if (!found.has(candidate.key)) found.set(candidate.key, candidate);
+    };
+    const openLead = (dealId: string) => crmProactivityAction("Open lead", "deals", { recordType: "deal", recordId: dealId });
+    const openQuotes = () => crmProactivityAction("Open quotes", "quotes");
+    const openActivities = () => crmProactivityAction("Open activities", "activities");
+    for (const workspaceId of workspaces) {
+      const pipelines = new Map(this.pipelinesOf(workspaceId).map((pipeline) => [pipeline.id, pipeline]));
+      const dealRows = this.all(
+        "SELECT * FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1000",
+        workspaceId,
+      );
+      const deals = dealRows.map((row) => rowToDeal(row));
+      const dealById = new Map(deals.map((deal) => [deal.id, deal]));
+      const replyByDeal = new Map(dealRows.map((row) => [str(row.id), intOrNull(row.reply_at)]));
+      const mailRows = this.all(
+        `SELECT d.id AS deal_id,
+          (SELECT MAX(e.created_at) FROM crm_email_events e
+            WHERE e.workspace_id = d.workspace_id AND e.deleted_at IS NULL AND e.direction = 'outbound' AND e.status = 'sent'
+              AND (e.deal_id = d.id OR EXISTS (SELECT 1 FROM crm_mail_thread_links l WHERE l.workspace_id = e.workspace_id AND l.mailbox = e.mailbox AND l.thread_key = e.thread_key AND l.record_type = 'deal' AND l.record_id = d.id AND l.deleted_at IS NULL))) AS last_outbound_at,
+          (SELECT MAX(e.created_at) FROM crm_email_events e
+            WHERE e.workspace_id = d.workspace_id AND e.deleted_at IS NULL AND e.direction = 'inbound'
+              AND (e.deal_id = d.id OR EXISTS (SELECT 1 FROM crm_mail_thread_links l WHERE l.workspace_id = e.workspace_id AND l.mailbox = e.mailbox AND l.thread_key = e.thread_key AND l.record_type = 'deal' AND l.record_id = d.id AND l.deleted_at IS NULL))) AS last_inbound_at
+          FROM crm_deals d WHERE d.workspace_id = ? AND d.deleted_at IS NULL LIMIT 1000`,
+        workspaceId,
+      );
+      const mailByDeal = new Map(mailRows.map((row) => [str(row.deal_id), row]));
+      for (const deal of deals) {
+        const owner = deal.ownerId?.trim() ?? "";
+        if (!owner) continue;
+        const title = deal.title || "Untitled lead";
+        const mail = mailByDeal.get(deal.id);
+        const lastOutbound = intOrNull(mail?.last_outbound_at);
+        const lastInbound = intOrNull(mail?.last_inbound_at);
+        const replyAt = replyByDeal.get(deal.id) ?? null;
+        const repliedAt = Math.max(replyAt ?? 0, lastInbound ?? 0);
+        if (!deal.outcome && lastOutbound) {
+          if (repliedAt < lastOutbound) {
+            const days = Math.floor((now - lastOutbound) / CRM_TRIGGER_DAY_MS);
+            const pipeline = pipelines.get(deal.pipelineId);
+            const threshold = pipeline && pipeline.rottenDays > 0 ? pipeline.rottenDays : CRM_PROACTIVITY_DEFAULT_NO_REPLY_DAYS;
+            if (days >= threshold) {
+              add(workspaceId, owner, "leadNoReply", "deal", deal.id, deal.id,
+                `No reply on ${title} for ${days} days.`, openLead(deal.id), lastOutbound);
+            }
+          }
+        }
+        if (replyAt && replyAt <= now && replyAt >= now - CRM_TRIGGER_DAY_MS) {
+          add(workspaceId, owner, "replyArrived", "deal", deal.id, deal.id,
+            `New reply on ${title}.`, openLead(deal.id), replyAt);
+        }
+        if ((deal.outcome === "won" || deal.outcome === "lost") && deal.closedAt && deal.closedAt <= now && deal.closedAt >= now - CRM_TRIGGER_DAY_MS) {
+          add(workspaceId, owner, "dealClosed", "deal", deal.id, deal.id,
+            deal.outcome === "won" ? `Deal won: ${title}.` : `Deal lost: ${title}.`, openLead(deal.id), deal.closedAt);
+        }
+        if (!deal.outcome) {
+          const pipeline = pipelines.get(deal.pipelineId);
+          const rottenDays = pipeline?.rottenDays ?? 0;
+          if (rottenDays > 0) {
+            const lastTouch = deal.lastActivityAt || deal.stageEnteredAt || deal.updatedAt || deal.createdAt;
+            if (now - lastTouch > rottenDays * CRM_TRIGGER_DAY_MS) {
+              const days = Math.floor((now - lastTouch) / CRM_TRIGGER_DAY_MS);
+              add(workspaceId, owner, "dealRotten", "deal", deal.id, deal.id,
+                `Deal ${title} is rotten (${days} days without activity).`, openLead(deal.id), lastTouch);
+            }
+          }
+        }
+      }
+      const activityRows = this.all(
+        `SELECT a.*,
+          CASE WHEN a.record_type = 'deal' AND a.record_id <> '' THEN a.record_id
+            ELSE (SELECT r.record_id FROM crm_activity_relations r
+              JOIN crm_deals d ON d.id = r.record_id AND d.workspace_id = r.workspace_id AND d.deleted_at IS NULL
+              WHERE r.activity_id = a.id AND r.workspace_id = a.workspace_id AND r.record_type = 'deal' LIMIT 1)
+          END AS lead_id
+          FROM crm_activities a
+          WHERE a.workspace_id = ? AND a.deleted_at IS NULL AND a.completed_at IS NULL AND a.starts_at IS NOT NULL
+          ORDER BY a.starts_at ASC LIMIT 1000`,
+        workspaceId,
+      );
+      for (const row of activityRows) {
+        const owner = nullableStr(row.owner_id);
+        if (!owner) continue;
+        const activityId = str(row.id);
+        const startsAt = num(row.starts_at);
+        const activityTitle = str(row.title) || "Activity";
+        const leadId = nullableStr(row.lead_id);
+        const lead = leadId ? dealById.get(leadId) : undefined;
+        const action = lead ? openLead(lead.id) : openActivities();
+        if (leadId && localDayKey(startsAt, timeZone) === today) {
+          add(workspaceId, owner, "followUpDue", "activity", activityId, leadId,
+            `Follow up on ${lead?.title || "your lead"} today: ${activityTitle}.`, action, startsAt);
+        }
+        if (startsAt <= now) {
+          const overdue = localDayKey(startsAt, timeZone) < today;
+          add(workspaceId, owner, "activityDue", "activity", activityId, leadId,
+            overdue ? `Activity overdue: ${activityTitle}.` : `Activity due: ${activityTitle}.`, action, startsAt);
+        }
+      }
+      const quoteRows = this.all(
+        `SELECT q.*, COALESCE(q.owner_id, d.owner_id) AS effective_owner_id
+          FROM crm_quotes q LEFT JOIN crm_deals d ON d.id = q.deal_id AND d.workspace_id = q.workspace_id AND d.deleted_at IS NULL
+          WHERE q.workspace_id = ? AND q.deleted_at IS NULL AND q.status IN ('draft', 'sent')
+          ORDER BY q.updated_at DESC LIMIT 1000`,
+        workspaceId,
+      );
+      for (const row of quoteRows) {
+        const owner = nullableStr(row.effective_owner_id)?.trim() ?? "";
+        if (!owner) continue;
+        const quoteId = str(row.id);
+        const number = str(row.number) || "Quote";
+        const subject = str(row.lead_title) || str(row.subject);
+        const status = str(row.status);
+        add(workspaceId, owner, "quoteWaiting", "quote", quoteId, nullableStr(row.deal_id),
+          status === "draft"
+            ? `${number}${subject ? ` for ${subject}` : ""} is still a draft.`
+            : `${number}${subject ? ` for ${subject}` : ""} was sent and is waiting.`,
+          openQuotes(), num(row.updated_at, now));
+      }
+    }
+    return [...found.values()].sort((a, b) => b.occurredAt - a.occurredAt);
+  }
+
+  /** Checks the A8 view right for a user (owners always see their own lead). */
+  canUserSeeCrmRecord(workspaceId: string, userId: string, permissionKey: string, ownedBy?: string | null): boolean {
+    if (!workspaceId || !userId) return false;
+    if (userId === "owner" || (ownedBy && ownedBy === userId)) return true;
+    try {
+      const permissions = this.effectivePermissions(workspaceId, { id: userId, role: "member", kind: "person" }).permissions;
+      return crmHasPermission(permissions, permissionKey);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Candidates a signed-in CRM actor may hear about: their own records or records they can view. */
+  proactivityCandidatesForActor(
+    workspaceId: string,
+    actor: CrmActor,
+    now = this.now(),
+    timeZone?: string,
+  ): ProactivityCrmNudge[] {
+    requireActor(actor);
+    this.ensureWorkspace(workspaceId, actor);
+    const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+    const permissionFor = (recordType: ProactivityCrmNudge["recordType"]): string =>
+      recordType === "activity" ? "activities.view" : recordType === "quote" ? "quotes.view" : "leads.view";
+    return this.proactivityCandidates(now, timeZone, [workspaceId])
+      .filter((candidate) => candidate.userId === actor.id || crmHasPermission(permissions, permissionFor(candidate.recordType)));
   }
 
   private emitWebhookEvent(workspaceId: string, event: CrmWebhookEvent, record: CrmWebhookRecord): void {
