@@ -83,8 +83,11 @@ function buildLines(data: CrmDashboard): { text: string; size: number; bold?: bo
   return lines;
 }
 
-export function buildDashboardPdf(data: CrmDashboard): Buffer {
-  const wrapped: { text: string; size: number; bold?: boolean }[] = [];
+type DashboardPdfLine = { text: string; size: number; bold?: boolean };
+
+/** Streams the dashboard PDF one page at a time, so a large report does not build the whole file in memory. */
+export function* dashboardPdfChunks(data: CrmDashboard): Generator<Uint8Array> {
+  const wrapped: DashboardPdfLine[] = [];
   for (const line of buildLines(data)) {
     if (!line.text) {
       wrapped.push(line);
@@ -93,21 +96,32 @@ export function buildDashboardPdf(data: CrmDashboard): Buffer {
     for (const part of wrap(line.text)) wrapped.push({ ...line, text: part });
   }
   const perPage = Math.floor((PAGE_HEIGHT - MARGIN * 2) / LINE);
-  const pages: string[] = [];
-  for (let i = 0; i < wrapped.length; i += perPage) pages.push(wrapped.slice(i, i + perPage).map((line) => line.text).join("\n"));
-  if (!pages.length) pages.push("");
-  const objects: string[] = [];
-  objects.push("<< /Type /Catalog /Pages 2 0 R >>");
+  const pages: DashboardPdfLine[][] = [];
+  for (let i = 0; i < wrapped.length; i += perPage) pages.push(wrapped.slice(i, i + perPage));
+  if (!pages.length) pages.push([]);
+  const objectCount = 3 + pages.length * 2;
   const kids = pages.map((_, i) => `${4 + i * 2} 0 R`).join(" ");
-  objects.push(`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`);
-  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
-  pages.forEach((_content, index) => {
+  let offset = 0;
+  const offsets: number[] = [0];
+  const emit = (text: string): Uint8Array => {
+    const chunk = Buffer.from(text, "latin1");
+    offset += chunk.length;
+    return chunk;
+  };
+  yield emit("%PDF-1.4\n");
+  offsets[1] = offset;
+  yield emit("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+  offsets[2] = offset;
+  yield emit(`2 0 obj\n<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>\nendobj\n`);
+  offsets[3] = offset;
+  yield emit("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+  for (let index = 0; index < pages.length; index += 1) {
+    const pageLines = pages[index]!;
     const pageId = 4 + index * 2;
     const contentId = pageId + 1;
-    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`);
     const ops: string[] = ["BT"];
     let y = PAGE_HEIGHT - MARGIN;
-    for (const line of wrapped.slice(index * perPage, (index + 1) * perPage)) {
+    for (const line of pageLines) {
       if (line.text) {
         ops.push(`/F1 ${line.bold ? 12 : line.size} Tf`);
         ops.push(`1 0 0 1 ${MARGIN} ${y} Tm`);
@@ -117,17 +131,21 @@ export function buildDashboardPdf(data: CrmDashboard): Buffer {
     }
     ops.push("ET");
     const stream = ops.join("\n");
-    objects.push(`<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream`);
-  });
-  let pdf = "%PDF-1.4\n";
-  const offsets: number[] = [0];
-  objects.forEach((body, i) => {
-    offsets.push(Buffer.byteLength(pdf, "latin1"));
-    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
-  });
-  const xrefAt = Buffer.byteLength(pdf, "latin1");
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (const offset of offsets.slice(1)) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
-  return Buffer.from(pdf, "latin1");
+    offsets[contentId] = offset;
+    yield emit(`${contentId} 0 obj\n<< /Length ${Buffer.byteLength(stream, "latin1")} >>\nstream\n${stream}\nendstream\nendobj\n`);
+    offsets[pageId] = offset;
+    yield emit(`${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`);
+  }
+  const xrefAt = offset;
+  let tail = `xref\n0 ${objectCount + 1}\n0000000000 65535 f \n`;
+  for (let index = 1; index <= objectCount; index += 1) {
+    tail += `${String(offsets[index]).padStart(10, "0")} 00000 n \n`;
+  }
+  tail += `trailer\n<< /Size ${objectCount + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+  yield emit(tail);
+}
+
+/** Whole-file form for direct callers and tests; the HTTP route streams dashboardPdfChunks instead. */
+export function buildDashboardPdf(data: CrmDashboard): Buffer {
+  return Buffer.concat([...dashboardPdfChunks(data)].map((chunk) => Buffer.from(chunk)));
 }

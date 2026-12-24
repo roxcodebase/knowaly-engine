@@ -178,49 +178,54 @@ function streamText(lines: PdfLine[]): string {
 }
 
 /**
- * Builds a valid PDF 1.4 document with Helvetica text, one or more pages.
- * The output is a plain Uint8Array that can be written straight to disk.
+ * Streams a valid PDF 1.4 document with Helvetica text, one page at a time, so a large quote does not
+ * build the whole file in memory. Each yielded chunk is ready to write straight to the HTTP response.
  */
-export function buildQuotePdf(input: QuotePdfInput): Uint8Array {
+export function* quotePdfChunks(input: QuotePdfInput): Generator<Uint8Array> {
   const lines = buildLines(input);
   const pages: PdfLine[][] = [];
   for (let index = 0; index < lines.length; index += MAX_LINES_PER_PAGE) {
     pages.push(lines.slice(index, index + MAX_LINES_PER_PAGE));
   }
-  if (!pages.length) pages.push([{ text: "Quote", bold: true, size: 14 }]);
-
-  const objects: string[] = [];
-  const addObject = (body: string): number => {
-    objects.push(body);
-    return objects.length;
-  };
-  // Object 1 is the catalog, object 2 the page tree, objects 3 and 4 the fonts.
-  addObject("<< /Type /Catalog /Pages 2 0 R >>");
-  const pagesId = addObject("");
-  const regularFontId = addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
-  const boldFontId = addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
-  const pageIds: number[] = [];
-  for (const pageLines of pages) {
-    const content = streamText(pageLines);
-    const contentId = addObject(`<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`);
-    const pageId = addObject(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 ${regularFontId} 0 R /F2 ${boldFontId} 0 R >> >> /Contents ${contentId} 0 R >>`,
-    );
-    pageIds.push(pageId);
-  }
-  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
-
-  let pdf = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+  if (!pages.length) pages.push([{ text: "Quote", bold: true, size: 14 }, ]);
+  // Object 1 is the catalog, object 2 the page tree, objects 3 and 4 the fonts, then content/page pairs.
+  const pageIds = pages.map((_, index) => 6 + index * 2);
+  const objectCount = 4 + pages.length * 2;
+  let offset = 0;
   const offsets: number[] = [0];
-  for (let index = 0; index < objects.length; index += 1) {
-    offsets.push(Buffer.byteLength(pdf, "latin1"));
-    pdf += `${index + 1} 0 obj\n${objects[index]}\nendobj\n`;
+  const emit = (text: string): Uint8Array => {
+    const chunk = Buffer.from(text, "latin1");
+    offset += chunk.length;
+    return chunk;
+  };
+  yield emit("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+  offsets[1] = offset;
+  yield emit("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+  offsets[2] = offset;
+  yield emit(`2 0 obj\n<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>\nendobj\n`);
+  offsets[3] = offset;
+  yield emit("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n");
+  offsets[4] = offset;
+  yield emit("4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n");
+  for (let index = 0; index < pages.length; index += 1) {
+    const content = streamText(pages[index]!);
+    const contentId = 5 + index * 2;
+    const pageId = 6 + index * 2;
+    offsets[contentId] = offset;
+    yield emit(`${contentId} 0 obj\n<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream\nendobj\n`);
+    offsets[pageId] = offset;
+    yield emit(`${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_WIDTH} ${PAGE_HEIGHT}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`);
   }
-  const xrefAt = Buffer.byteLength(pdf, "latin1");
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let index = 1; index <= objects.length; index += 1) {
-    pdf += `${String(offsets[index]).padStart(10, "0")} 00000 n \n`;
+  const xrefAt = offset;
+  let tail = `xref\n0 ${objectCount + 1}\n0000000000 65535 f \n`;
+  for (let index = 1; index <= objectCount; index += 1) {
+    tail += `${String(offsets[index]).padStart(10, "0")} 00000 n \n`;
   }
-  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
-  return Uint8Array.from(Buffer.from(pdf, "latin1"));
+  tail += `trailer\n<< /Size ${objectCount + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+  yield emit(tail);
+}
+
+/** Whole-file form for direct callers and tests; the HTTP route streams quotePdfChunks instead. */
+export function buildQuotePdf(input: QuotePdfInput): Uint8Array {
+  return new Uint8Array(Buffer.concat([...quotePdfChunks(input)].map((chunk) => Buffer.from(chunk))));
 }

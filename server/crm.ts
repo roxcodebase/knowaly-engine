@@ -6,8 +6,8 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import { DATA_DIR } from "./config.ts";
-import { buildQuotePdf } from "./crm-pdf.ts";
-import { buildDashboardPdf } from "./crm-dashboard-pdf.ts";
+import { buildQuotePdf, quotePdfChunks } from "./crm-pdf.ts";
+import { buildDashboardPdf, dashboardPdfChunks } from "./crm-dashboard-pdf.ts";
 import type { CrmMailTransport } from "./crm-mail.ts";
 import {
   CRM_CSV_COLUMNS,
@@ -2365,13 +2365,22 @@ export class CrmManager {
     return relations;
   }
 
-  listRelations(workspaceId: string, recordTypeRaw: unknown, recordIdRaw: unknown): CrmRelation[] {
+  listRelations(workspaceId: string, recordTypeRaw: unknown, recordIdRaw: unknown, actor?: CrmActor): CrmRelation[] {
     this.ensureWorkspace(workspaceId);
     const recordType = recordTypeRaw === "company" ? "company" : recordTypeRaw === "contact" ? "contact" : null;
     if (!recordType || typeof recordIdRaw !== "string" || !isCrmId(recordIdRaw)) throw new CrmError(400, "Choose a contact or company.");
+    let permissions: string[] | null = null;
+    if (actor) {
+      requireActor(actor);
+      this.ensureWorkspace(workspaceId, actor);
+      permissions = this.effectivePermissions(workspaceId, actor).permissions;
+      const homeKey = `${this.permissionEntityForRecord(recordType)}.view`;
+      if (!crmHasPermission(permissions, homeKey)) throw new CrmError(403, `You do not have permission for this action. Missing right: ${homeKey}.`);
+    }
     const row = recordType === "contact" ? this.contactRowVisible(workspaceId, recordIdRaw) : this.companyRowVisible(workspaceId, recordIdRaw);
     if (!row) throw new CrmError(404, "Record not found.");
-    return this.relationsFor(workspaceId, recordType, recordIdRaw);
+    const canView = (type: string) => !permissions || crmHasPermission(permissions, `${this.permissionEntityForRecord(type)}.view`);
+    return this.relationsFor(workspaceId, recordType, recordIdRaw).filter((item) => canView(item.recordType) && canView(item.relatedType));
   }
 
   saveRelation(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): CrmRelation {
@@ -2383,6 +2392,8 @@ export class CrmManager {
     const relatedId = typeof payload.relatedId === "string" ? payload.relatedId : "";
     if (!recordType || !relatedType || !isCrmId(recordId) || !isCrmId(relatedId)) throw new CrmError(400, "Choose two contacts or companies to link.");
     if (recordId === relatedId) throw new CrmError(400, "A record cannot relate to itself.");
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(recordType)}.edit`);
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(relatedType)}.edit`);
     const home = recordType === "contact" ? this.contactRowHome(workspaceId, recordId) : this.companyRowHome(workspaceId, recordId);
     if (!home) {
       const visible = recordType === "contact" ? this.contactRowVisible(workspaceId, recordId) : this.companyRowVisible(workspaceId, recordId);
@@ -2425,9 +2436,13 @@ export class CrmManager {
 
   removeRelation(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
     requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
     const row = isCrmId(id) ? this.get("SELECT * FROM crm_relations WHERE id = ? AND workspace_id = ?", id, workspaceId) : undefined;
     if (!row) throw new CrmError(404, "Relation not found.");
     const recordType = str(row.record_type) === "company" ? "company" : "contact";
+    const relatedType = str(row.related_type) === "company" ? "company" : "contact";
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(recordType)}.edit`);
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(relatedType)}.edit`);
     const recordId = str(row.record_id);
     const home = recordType === "contact" ? this.contactRowHome(workspaceId, recordId) : this.companyRowHome(workspaceId, recordId);
     if (!home) throw new CrmError(403, "Open this shared record in its home workspace to change relations.");
@@ -2436,13 +2451,23 @@ export class CrmManager {
     return { ok: true };
   }
 
-  checkDuplicates(workspaceId: string, query: Record<string, unknown>): { matches: Array<{ type: "contact" | "company" | "deal"; id: string; title: string; subtitle: string; reason: string }> } {
+  checkDuplicates(workspaceId: string, query: Record<string, unknown>, actor?: CrmActor): { matches: Array<{ type: "contact" | "company" | "deal"; id: string; title: string; subtitle: string; reason: string }> } {
     this.ensureWorkspace(workspaceId);
     const type = query.type === "company" ? "company" : query.type === "deal" ? "deal" : "contact";
+    let permissions: string[] | null = null;
+    if (actor) {
+      requireActor(actor);
+      this.ensureWorkspace(workspaceId, actor);
+      permissions = this.effectivePermissions(workspaceId, actor).permissions;
+      const needed = `${this.permissionEntityForRecord(type)}.view`;
+      if (!crmHasPermission(permissions, needed)) throw new CrmError(403, `You do not have permission for this action. Missing right: ${needed}.`);
+    }
     const excludeId = typeof query.excludeId === "string" ? query.excludeId : "";
     const matches: Array<{ type: "contact" | "company" | "deal"; id: string; title: string; subtitle: string; reason: string }> = [];
     const seen = new Set<string>();
+    const canSee = (kind: "contact" | "company" | "deal") => !permissions || crmHasPermission(permissions, `${this.permissionEntityForRecord(kind)}.view`);
     const add = (kind: "contact" | "company" | "deal", row: Row, title: string, subtitle: string, reason: string) => {
+      if (!canSee(kind)) return;
       const id = str(row.id);
       const key = `${kind}:${id}`;
       if (!id || id === excludeId || seen.has(key)) return;
@@ -2616,28 +2641,61 @@ export class CrmManager {
         entries.push({ id: `history:${item.id}`, kind: "history", title: `${item.kind[0]!.toUpperCase()}${item.kind.slice(1)} change`, body: [item.fromValue !== item.toValue ? `${item.fromValue || "—"} → ${item.toValue || "—"}` : item.toValue, item.note].filter(Boolean).join(" · "), at: item.at, actorId: item.actorId, actorName: item.actorRole, recordType, recordId: recordIdRaw });
       }
     }
+    if (actor.id !== "system") {
+      const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+      const recordKey = `${this.permissionEntityForRecord(recordType)}.view`;
+      if (!crmHasPermission(permissions, recordKey)) throw new CrmError(403, `You do not have permission for this action. Missing right: ${recordKey}.`);
+      const canMail = crmHasPermission(permissions, "mail.view");
+      const canActivities = crmHasPermission(permissions, "activities.view");
+      return entries
+        .filter((entry) => (entry.kind !== "mail" || canMail) && (entry.kind !== "activity" || canActivities))
+        .sort((a, b) => b.at - a.at)
+        .slice(0, 200);
+    }
     return entries.sort((a, b) => b.at - a.at).slice(0, 200);
   }
 
   state(workspaceId: string, actor: CrmActor): CrmState {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
-    const pipelines = this.pipelinesOf(workspaceId);
-    const contacts = num(
-      this.get(
-        "SELECT COUNT(*) AS n FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
-        workspaceId,
-      )?.n,
-    );
-    const companies = num(
-      this.get(
-        "SELECT COUNT(*) AS n FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
-        workspaceId,
-      )?.n,
-    );
-    const deals = num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
-    const notes = num(this.get("SELECT COUNT(*) AS n FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n);
-    const allDeals = this.all("SELECT amount, stage_id FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId);
+    const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+    const canView = (key: string) => crmHasPermission(permissions, key);
+    const canLeads = canView("leads.view");
+    const canPersons = canView("persons.view");
+    const canOrgs = canView("organisations.view");
+    const pipelines = canLeads ? this.pipelinesOf(workspaceId) : [];
+    const contacts = canPersons
+      ? num(
+          this.get(
+            "SELECT COUNT(*) AS n FROM crm_contacts WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+            workspaceId,
+          )?.n,
+        )
+      : 0;
+    const companies = canOrgs
+      ? num(
+          this.get(
+            "SELECT COUNT(*) AS n FROM crm_companies WHERE deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation')",
+            workspaceId,
+          )?.n,
+        )
+      : 0;
+    const deals = canLeads ? num(this.get("SELECT COUNT(*) AS n FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId)?.n) : 0;
+    const noteTypes = [
+      ...(canPersons ? ["contact"] : []),
+      ...(canOrgs ? ["company"] : []),
+      ...(canLeads ? ["deal"] : []),
+    ];
+    const notes = noteTypes.length
+      ? num(
+          this.get(
+            `SELECT COUNT(*) AS n FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL AND record_type IN (${noteTypes.map(() => "?").join(", ")})`,
+            workspaceId,
+            ...noteTypes,
+          )?.n,
+        )
+      : 0;
+    const allDeals = canLeads ? this.all("SELECT amount, stage_id FROM crm_deals WHERE workspace_id = ? AND deleted_at IS NULL", workspaceId) : [];
     const wonIds = new Set<string>();
     const lostIds = new Set<string>();
     for (const pipeline of pipelines) {
@@ -2735,27 +2793,37 @@ export class CrmManager {
     ).map(rowToCompany);
   }
 
-  getContact(workspaceId: string, id: string): CrmContactDetail {
+  getContact(workspaceId: string, id: string, actor?: CrmActor): CrmContactDetail {
     this.ensureWorkspace(workspaceId);
     const row = isCrmId(id) ? this.contactRowVisible(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Contact not found.");
+    const permissions = actor ? this.effectivePermissions(workspaceId, actor).permissions : null;
+    if (permissions && !crmHasPermission(permissions, "persons.view")) {
+      throw new CrmError(403, "You do not have permission for this action. Missing right: persons.view.");
+    }
+    const can = (key: string) => !permissions || crmHasPermission(permissions, key);
+    const relationVisible = (item: CrmRelation) => can(`${this.permissionEntityForRecord(item.recordType)}.view`) && can(`${this.permissionEntityForRecord(item.relatedType)}.view`);
     const contact = this.decorateContact(rowToContact(row));
-    const companyRow = contact.companyId ? this.companyRowVisible(workspaceId, contact.companyId) : null;
+    const companyRow = contact.companyId && can("organisations.view") ? this.companyRowVisible(workspaceId, contact.companyId) : null;
     const company = companyRow ? rowToCompany(companyRow) : null;
-    const dealRows = this.all(
-      "SELECT * FROM crm_deals WHERE workspace_id = ? AND contact_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
-      workspaceId,
-      contact.id,
-    );
-    const mailLinks = this.all(
-      "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND contact_id = ? ORDER BY last_at DESC, created_at DESC LIMIT 100",
-      workspaceId,
-      contact.id,
-    ).map(rowToMailLink);
+    const dealRows = can("leads.view")
+      ? this.all(
+          "SELECT * FROM crm_deals WHERE workspace_id = ? AND contact_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+          workspaceId,
+          contact.id,
+        )
+      : [];
+    const mailLinks = can("mail.view")
+      ? this.all(
+          "SELECT * FROM crm_mail_links WHERE workspace_id = ? AND contact_id = ? ORDER BY last_at DESC, created_at DESC LIMIT 100",
+          workspaceId,
+          contact.id,
+        ).map(rowToMailLink)
+      : [];
     const notes = this.notesForRecord(workspaceId, "contact", contact.id);
     const activity = contact.workspaceId === workspaceId ? this.auditFor(workspaceId, "contact", contact.id) : [];
-    const relations = contact.workspaceId === workspaceId ? this.relationsFor(workspaceId, "contact", contact.id) : [];
-    const timeline = this.timeline(workspaceId, "contact", contact.id, { id: "system", role: "owner", kind: "person" });
+    const relations = contact.workspaceId === workspaceId ? this.relationsFor(workspaceId, "contact", contact.id).filter(relationVisible) : [];
+    const timeline = this.timeline(workspaceId, "contact", contact.id, actor ?? { id: "system", role: "owner", kind: "person" });
     return { contact: this.withAttributes("person", contact), company, deals: this.decorateDeals(dealRows, workspaceId), mailLinks, notes, activity, relations, timeline };
   }
 
@@ -2961,25 +3029,35 @@ export class CrmManager {
     return { items: rows.map((row) => this.withAttributes("organisation", rowToCompany(row))), total, page, limit, hasMore: page * limit < total };
   }
 
-  getCompany(workspaceId: string, id: string): CrmCompanyDetail {
+  getCompany(workspaceId: string, id: string, actor?: CrmActor): CrmCompanyDetail {
     this.ensureWorkspace(workspaceId);
     const row = isCrmId(id) ? this.companyRowVisible(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Company not found.");
+    const permissions = actor ? this.effectivePermissions(workspaceId, actor).permissions : null;
+    if (permissions && !crmHasPermission(permissions, "organisations.view")) {
+      throw new CrmError(403, "You do not have permission for this action. Missing right: organisations.view.");
+    }
+    const can = (key: string) => !permissions || crmHasPermission(permissions, key);
+    const relationVisible = (item: CrmRelation) => can(`${this.permissionEntityForRecord(item.recordType)}.view`) && can(`${this.permissionEntityForRecord(item.relatedType)}.view`);
     const company = rowToCompany(row);
-    const contacts = this.all(
-      "SELECT * FROM crm_contacts WHERE company_id = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY updated_at DESC LIMIT 200",
-      company.id,
-      workspaceId,
-    ).map((row) => this.decorateContact(rowToContact(row)));
-    const dealRows = this.all(
-      "SELECT * FROM crm_deals WHERE workspace_id = ? AND company_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
-      workspaceId,
-      company.id,
-    );
+    const contacts = can("persons.view")
+      ? this.all(
+          "SELECT * FROM crm_contacts WHERE company_id = ? AND deleted_at IS NULL AND (workspace_id = ? OR scope = 'organisation') ORDER BY updated_at DESC LIMIT 200",
+          company.id,
+          workspaceId,
+        ).map((row) => this.decorateContact(rowToContact(row)))
+      : [];
+    const dealRows = can("leads.view")
+      ? this.all(
+          "SELECT * FROM crm_deals WHERE workspace_id = ? AND company_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 100",
+          workspaceId,
+          company.id,
+        )
+      : [];
     const notes = this.notesForRecord(workspaceId, "company", company.id);
     const activity = company.workspaceId === workspaceId ? this.auditFor(workspaceId, "company", company.id) : [];
-    const relations = company.workspaceId === workspaceId ? this.relationsFor(workspaceId, "company", company.id) : [];
-    const timeline = this.timeline(workspaceId, "company", company.id, { id: "system", role: "owner", kind: "person" });
+    const relations = company.workspaceId === workspaceId ? this.relationsFor(workspaceId, "company", company.id).filter(relationVisible) : [];
+    const timeline = this.timeline(workspaceId, "company", company.id, actor ?? { id: "system", role: "owner", kind: "person" });
     return { company: this.withAttributes("organisation", company), contacts, deals: this.decorateDeals(dealRows, workspaceId), notes, activity, relations, timeline };
   }
 
@@ -3273,13 +3351,18 @@ export class CrmManager {
     return { pipeline, stages, totalAmount };
   }
 
-  getDeal(workspaceId: string, id: string): CrmDealDetail {
+  getDeal(workspaceId: string, id: string, actor?: CrmActor): CrmDealDetail {
     this.ensureWorkspace(workspaceId);
     const row = isCrmId(id) ? this.dealRowHome(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Deal not found.");
+    const permissions = actor ? this.effectivePermissions(workspaceId, actor).permissions : null;
+    if (permissions && !crmHasPermission(permissions, "leads.view")) {
+      throw new CrmError(403, "You do not have permission for this action. Missing right: leads.view.");
+    }
+    const can = (key: string) => !permissions || crmHasPermission(permissions, key);
     const deal = this.withAttributes("lead", this.decorateDeal(rowToDeal(row)));
-    const contactRow = deal.contactId ? this.contactRowVisible(workspaceId, deal.contactId) : null;
-    const companyRow = deal.companyId ? this.companyRowVisible(workspaceId, deal.companyId) : null;
+    const contactRow = deal.contactId && can("persons.view") ? this.contactRowVisible(workspaceId, deal.contactId) : null;
+    const companyRow = deal.companyId && can("organisations.view") ? this.companyRowVisible(workspaceId, deal.companyId) : null;
     const pipeline = this.pipelineOf(workspaceId, deal.pipelineId);
     return {
       deal,
@@ -3289,7 +3372,7 @@ export class CrmManager {
       notes: this.notesForRecord(workspaceId, "deal", deal.id),
       activity: this.auditFor(workspaceId, "deal", deal.id),
       history: this.dealHistory(workspaceId, deal.id),
-      timeline: this.timeline(workspaceId, "deal", deal.id, { id: "system", role: "owner", kind: "person" }),
+      timeline: this.timeline(workspaceId, "deal", deal.id, actor ?? { id: "system", role: "owner", kind: "person" }),
     };
   }
 
@@ -4059,7 +4142,10 @@ export class CrmManager {
   }
 
   listQuotes(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): CrmList<CrmQuote> {
-    if (actor) requireActor(actor);
+    if (actor) {
+      requireActor(actor);
+      this.requirePermission(workspaceId, actor, "quotes.view");
+    }
     this.ensureWorkspace(workspaceId, actor);
     this.syncExpiredQuotes(workspaceId, this.now());
     const page = normalizePage(query.page);
@@ -4115,6 +4201,7 @@ export class CrmManager {
   getQuote(workspaceId: string, id: string, actor: CrmActor): CrmQuote {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "quotes.view");
     const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Quote not found in this workspace.");
     this.syncExpiredQuotes(workspaceId, this.now());
@@ -4333,9 +4420,10 @@ export class CrmManager {
     return { ok: true };
   }
 
-  quotePdf(workspaceId: string, id: string, actor: CrmActor, workspaceName?: string): { filename: string; mime: string; bytes: Uint8Array } {
+  private quotePdfInput(workspaceId: string, id: string, actor: CrmActor, workspaceName?: string): { filename: string; input: Parameters<typeof buildQuotePdf>[0] } {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "quotes.view");
     this.syncExpiredQuotes(workspaceId, this.now());
     const row = isCrmId(id) ? this.quoteRowHome(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Quote not found in this workspace.");
@@ -4353,14 +4441,21 @@ export class CrmManager {
         address: [detail.address, detail.city, detail.state, detail.postcode, detail.country].filter(Boolean).join(", "),
       };
     }
-    const bytes = buildQuotePdf({
-      workspaceName: (workspaceName ?? "").trim() || workspaceId,
-      quote,
-      contact,
-      generatedAt: this.now(),
-    });
     const safeNumber = (quote.number || quote.id).replace(/[^A-Za-z0-9._-]+/g, "-");
-    return { filename: `quote-${safeNumber}.pdf`, mime: "application/pdf", bytes };
+    return {
+      filename: `quote-${safeNumber}.pdf`,
+      input: { workspaceName: (workspaceName ?? "").trim() || workspaceId, quote, contact, generatedAt: this.now() },
+    };
+  }
+
+  quotePdf(workspaceId: string, id: string, actor: CrmActor, workspaceName?: string): { filename: string; mime: string; bytes: Uint8Array } {
+    const { filename, input } = this.quotePdfInput(workspaceId, id, actor, workspaceName);
+    return { filename, mime: "application/pdf", bytes: buildQuotePdf(input) };
+  }
+
+  quotePdfStream(workspaceId: string, id: string, actor: CrmActor, workspaceName?: string): { filename: string; mime: string; chunks: Generator<Uint8Array> } {
+    const { filename, input } = this.quotePdfInput(workspaceId, id, actor, workspaceName);
+    return { filename, mime: "application/pdf", chunks: quotePdfChunks(input) };
   }
 
   listPipelines(workspaceId: string): CrmPipeline[] {
@@ -4625,7 +4720,7 @@ export class CrmManager {
     throw new CrmError(400, "Choose a contact, company or deal for this note.");
   }
 
-  listNotes(workspaceId: string, query: CrmListQuery = {}): CrmList<CrmNote> {
+  listNotes(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): CrmList<CrmNote> {
     this.ensureWorkspace(workspaceId);
     const page = normalizePage(query.page);
     const limit = normalizeLimit(query.limit);
@@ -4634,6 +4729,22 @@ export class CrmManager {
     if (query.recordType) {
       where.push("record_type = ?");
       params.push(query.recordType);
+    }
+    if (actor) {
+      requireActor(actor);
+      this.ensureWorkspace(workspaceId, actor);
+      const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+      if (query.recordType) {
+        const needed = `${this.permissionEntityForRecord(String(query.recordType))}.view`;
+        if (!crmHasPermission(permissions, needed)) throw new CrmError(403, `You do not have permission for this action. Missing right: ${needed}.`);
+      } else {
+        const visibleTypes = ["contact", "company", "deal"].filter((type) => crmHasPermission(permissions, `${this.permissionEntityForRecord(type)}.view`));
+        if (!visibleTypes.length) where.push("1 = 0");
+        else {
+          where.push(`record_type IN (${visibleTypes.map(() => "?").join(", ")})`);
+          params.push(...visibleTypes);
+        }
+      }
     }
     if (query.recordId) {
       where.push("record_id = ?");
@@ -4660,6 +4771,7 @@ export class CrmManager {
     const row = isCrmId(id) ? this.noteRow(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Note not found.");
     const existing = rowToNote(row);
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(existing.recordType)}.edit`);
     if (!isAdmin(actor) && existing.authorId !== actor.id) throw new CrmError(403, "Only the author or an admin can edit this note.");
     const merged = {
       body: payload.body !== undefined ? payload.body : existing.body,
@@ -4685,6 +4797,7 @@ export class CrmManager {
     const row = isCrmId(id) ? this.noteRow(workspaceId, id) : null;
     if (!row) throw new CrmError(404, "Note not found.");
     const existing = rowToNote(row);
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(existing.recordType)}.edit`);
     if (!isAdmin(actor) && existing.authorId !== actor.id) throw new CrmError(403, "Only the author or an admin can delete this note.");
     const at = this.now();
     this.run("UPDATE crm_notes SET deleted_at = ?, updated_at = ?, revision = revision + 1 WHERE id = ?", at, at, id);
@@ -4692,8 +4805,14 @@ export class CrmManager {
     return { ok: true };
   }
 
-  mailLookup(workspaceId: string, input: { mailbox?: unknown; threadKey?: unknown; email?: unknown }): CrmMailLookup {
+  mailLookup(workspaceId: string, input: { mailbox?: unknown; threadKey?: unknown; email?: unknown }, actor?: CrmActor): CrmMailLookup {
     this.ensureWorkspace(workspaceId);
+    if (actor) {
+      requireActor(actor);
+      this.ensureWorkspace(workspaceId, actor);
+      const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+      if (!crmHasPermission(permissions, "persons.view")) return { linked: [], matches: [] };
+    }
     const mailbox = normalizeEmail(input.mailbox);
     const threadKey = typeof input.threadKey === "string" ? input.threadKey.trim() : "";
     const email = normalizeEmail(input.email);
@@ -5287,10 +5406,20 @@ export class CrmManager {
     };
   }
 
-  dashboardPdf(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { filename: string; mime: string; dataBase64: string } {
+  private dashboardPdfData(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { filename: string; data: ReturnType<CrmManager["dashboard"]> } {
     const data = this.dashboard(workspaceId, payload, actor);
+    return { filename: `crm-dashboard-${data.from}-to-${data.to}.pdf`, data };
+  }
+
+  dashboardPdf(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { filename: string; mime: string; dataBase64: string } {
+    const { filename, data } = this.dashboardPdfData(workspaceId, payload, actor);
     const pdf = buildDashboardPdf(data);
-    return { filename: `crm-dashboard-${data.from}-to-${data.to}.pdf`, mime: "application/pdf", dataBase64: pdf.toString("base64") };
+    return { filename, mime: "application/pdf", dataBase64: pdf.toString("base64") };
+  }
+
+  dashboardPdfStream(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor): { filename: string; mime: string; chunks: Generator<Uint8Array> } {
+    const { filename, data } = this.dashboardPdfData(workspaceId, payload, actor);
+    return { filename, mime: "application/pdf", chunks: dashboardPdfChunks(data) };
   }
 
   // ---- A10: mapped CSV import ----
@@ -7080,6 +7209,7 @@ export class CrmManager {
 
   removeActivity(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
     requirePerson(actor, "delete activities");
+    this.requirePermission(workspaceId, actor, "activities.delete");
     const row = isCrmId(id) ? this.get("SELECT * FROM crm_activities WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", id, workspaceId) : undefined;
     if (!row) throw new CrmError(404, "Activity not found.");
     if (!isAdmin(actor) && str(row.created_by) !== actor.id && nullableStr(row.owner_id) !== actor.id) throw new CrmError(403, "Only the creator, owner or an admin can delete this activity.");
@@ -7089,11 +7219,17 @@ export class CrmManager {
     return { ok: true };
   }
 
-  listFiles(workspaceId: string, recordTypeRaw: unknown, recordIdRaw: unknown): CrmFile[] {
+  listFiles(workspaceId: string, recordTypeRaw: unknown, recordIdRaw: unknown, actor?: CrmActor): CrmFile[] {
     this.ensureWorkspace(workspaceId);
     const recordType = String(recordTypeRaw ?? "");
     const recordId = String(recordIdRaw ?? "");
-    if (!recordId || !isCrmId(recordId)) throw new CrmError(400, "Choose a record.");
+    const allowedTypes = ["contact", "company", "deal", "activity", "product", "warehouse"];
+    if (!recordId || !isCrmId(recordId) || !allowedTypes.includes(recordType)) throw new CrmError(400, "Choose a record.");
+    if (actor) {
+      requireActor(actor);
+      this.ensureWorkspace(workspaceId, actor);
+      this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(recordType)}.view`);
+    }
     return this.all("SELECT * FROM crm_files WHERE workspace_id = ? AND record_type = ? AND record_id = ? ORDER BY created_at DESC", workspaceId, recordType, recordId).map(rowToFile);
   }
 
@@ -7103,6 +7239,7 @@ export class CrmManager {
     const recordType = String(payload.recordType ?? "");
     const recordId = String(payload.recordId ?? "");
     if (!["contact", "company", "deal", "activity", "product", "warehouse"].includes(recordType) || !isCrmId(recordId)) throw new CrmError(400, "Choose a record for this file.");
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(recordType)}.edit`);
     if (recordType === "activity") {
       if (!this.get("SELECT id FROM crm_activities WHERE id = ? AND workspace_id = ? AND deleted_at IS NULL", recordId, workspaceId)) throw new CrmError(404, "Activity not found.");
     } else {
@@ -7148,8 +7285,10 @@ export class CrmManager {
 
   removeFile(workspaceId: string, id: string, actor: CrmActor): { ok: true } {
     requireWritable(actor);
+    this.ensureWorkspace(workspaceId, actor);
     const row = isCrmId(id) ? this.get("SELECT * FROM crm_files WHERE id = ? AND workspace_id = ?", id, workspaceId) : undefined;
     if (!row) throw new CrmError(404, "File not found.");
+    this.requirePermission(workspaceId, actor, `${this.permissionEntityForRecord(str(row.record_type))}.delete`);
     if (!isAdmin(actor) && str(row.uploaded_by) !== actor.id) throw new CrmError(403, "Only the uploader or an admin can delete this file.");
     try {
       if (str(row.path)) unlinkSync(str(row.path));
@@ -7167,8 +7306,10 @@ export class CrmManager {
     this.ensureWorkspace(workspaceId);
     const query = typeof q === "string" ? q.trim() : "";
     if (!query) return [];
+    const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+    const can = (key: string) => crmHasPermission(permissions, key);
     const results: CrmSearchResult[] = [];
-    for (const contact of this.listContacts(workspaceId, { q: query, limit: 8 }).items) {
+    if (can("persons.view")) for (const contact of this.listContacts(workspaceId, { q: query, limit: 8 }).items) {
       results.push({
         type: "contact",
         id: contact.id,
@@ -7177,7 +7318,7 @@ export class CrmManager {
         subtitle: [contact.email, contact.title].filter(Boolean).join(" · "),
       });
     }
-    for (const company of this.listCompanies(workspaceId, { q: query, limit: 8 }).items) {
+    if (can("organisations.view")) for (const company of this.listCompanies(workspaceId, { q: query, limit: 8 }).items) {
       results.push({
         type: "company",
         id: company.id,
@@ -7186,7 +7327,7 @@ export class CrmManager {
         subtitle: [company.domain, company.phone].filter(Boolean).join(" · "),
       });
     }
-    for (const deal of this.listDeals(workspaceId, { q: query, limit: 8 }).items) {
+    if (can("leads.view")) for (const deal of this.listDeals(workspaceId, { q: query, limit: 8 }).items) {
       results.push({
         type: "deal",
         id: deal.id,
@@ -7195,9 +7336,20 @@ export class CrmManager {
         subtitle: [this.stageName(deal.stageId), deal.closeDate ? `close ${deal.closeDate}` : ""].filter(Boolean).join(" · "),
       });
     }
+    const noteTypes = [
+      ...(can("persons.view") ? ["contact"] : []),
+      ...(can("organisations.view") ? ["company"] : []),
+      ...(can("leads.view") ? ["deal"] : []),
+    ];
     const params: SqlParam[] = [workspaceId];
     const terms = searchTerms(query);
     let sql = "SELECT * FROM crm_notes WHERE workspace_id = ? AND deleted_at IS NULL";
+    if (noteTypes.length) {
+      sql += ` AND record_type IN (${noteTypes.map(() => "?").join(", ")})`;
+      params.push(...noteTypes);
+    } else {
+      sql += " AND 1 = 0";
+    }
     for (const term of terms) {
       sql += " AND lower(body) LIKE ? ESCAPE '\\'";
       params.push(`%${escapeLike(term)}%`);
@@ -7429,25 +7581,36 @@ export class CrmManager {
     actor: CrmActor,
     refs: { contactId?: string | null; dealId?: string | null; companyId?: string | null; quoteId?: string | null },
   ): Record<string, string> {
+    const permissions = this.effectivePermissions(workspaceId, actor).permissions;
+    const canViewContact = crmHasPermission(permissions, "persons.view");
+    const canViewCompany = crmHasPermission(permissions, "organisations.view");
+    const canViewDeal = crmHasPermission(permissions, "leads.view");
     let contactId = refs.contactId ?? null;
     let dealId = refs.dealId ?? null;
     let companyId = refs.companyId ?? null;
+    if (refs.quoteId) this.requirePermission(workspaceId, actor, "quotes.view");
+    if (refs.dealId) this.requirePermission(workspaceId, actor, "leads.view");
+    if (refs.contactId) this.requirePermission(workspaceId, actor, "persons.view");
+    if (refs.companyId) this.requirePermission(workspaceId, actor, "organisations.view");
     const quote = refs.quoteId ? this.quoteRowHome(workspaceId, refs.quoteId) : null;
     if (refs.quoteId && !quote) throw new CrmError(404, "Quote not found in this workspace.");
     if (quote) {
-      contactId = contactId ?? nullableStr(quote.contact_id);
-      dealId = dealId ?? nullableStr(quote.deal_id);
-      companyId = companyId ?? nullableStr(quote.company_id);
+      if (canViewContact) contactId = contactId ?? nullableStr(quote.contact_id);
+      if (canViewDeal) dealId = dealId ?? nullableStr(quote.deal_id);
+      if (canViewCompany) companyId = companyId ?? nullableStr(quote.company_id);
     }
+    if (dealId) this.requirePermission(workspaceId, actor, "leads.view");
     const deal = dealId ? this.dealRowHome(workspaceId, dealId) : null;
     if (dealId && !deal) throw new CrmError(404, "Lead not found in this workspace.");
     if (deal) {
-      contactId = contactId ?? nullableStr(deal.contact_id);
-      companyId = companyId ?? nullableStr(deal.company_id);
+      if (canViewContact) contactId = contactId ?? nullableStr(deal.contact_id);
+      if (canViewCompany) companyId = companyId ?? nullableStr(deal.company_id);
     }
+    if (contactId) this.requirePermission(workspaceId, actor, "persons.view");
     const contact = contactId ? this.contactRowVisible(workspaceId, contactId) : null;
     if (contactId && !contact) throw new CrmError(404, "Person not found in this workspace.");
-    if (contact) companyId = companyId ?? nullableStr(contact.company_id);
+    if (contact && canViewCompany) companyId = companyId ?? nullableStr(contact.company_id);
+    if (companyId) this.requirePermission(workspaceId, actor, "organisations.view");
     const company = companyId ? this.companyRowVisible(workspaceId, companyId) : null;
     if (companyId && !company) throw new CrmError(404, "Organisation not found in this workspace.");
     const ownerName = actor.name?.trim() || actor.id;
@@ -7468,7 +7631,10 @@ export class CrmManager {
   }
 
   listTemplates(workspaceId: string, query: CrmListQuery = {}, actor?: CrmActor): { items: CrmEmailTemplate[]; total: number; page: number; limit: number; hasMore: boolean } {
-    if (actor) requireActor(actor);
+    if (actor) {
+      requireActor(actor);
+      this.requirePermission(workspaceId, actor, "templates.view");
+    }
     this.ensureWorkspace(workspaceId, actor);
     const page = normalizePage(query.page);
     const limit = normalizeLimit(query.limit);
@@ -7495,6 +7661,7 @@ export class CrmManager {
   getTemplate(workspaceId: string, id: string, actor: CrmActor): CrmEmailTemplate {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "templates.view");
     const row = isCrmId(id) ? this.templateRow(workspaceId, id) : null;
     if (!row || !this.canUseTemplate(row, actor)) throw new CrmError(404, "Template not found in this workspace.");
     return rowToEmailTemplate(row);
@@ -7561,6 +7728,7 @@ export class CrmManager {
   previewTemplate(workspaceId: string, payload: Record<string, unknown>, actor: CrmActor) {
     requireActor(actor);
     this.ensureWorkspace(workspaceId, actor);
+    this.requirePermission(workspaceId, actor, "templates.view");
     let subject = typeof payload.subject === "string" ? payload.subject : "";
     let body = typeof payload.body === "string" ? payload.body : "";
     if (typeof payload.templateId === "string" && payload.templateId) {
@@ -9320,12 +9488,22 @@ export class CrmManager {
       return;
     }
     if (path === "/api/crm/search" || path === "/api/crm/duplicates" || path === "/api/crm/timeline") {
+      if (path === "/api/crm/duplicates") {
+        const type = params?.get("type") ?? "contact";
+        need(`${this.permissionEntityForRecord(type)}.view`);
+        return;
+      }
       const recordType = params?.get("recordType") ?? "";
       if (path === "/api/crm/timeline" && recordType) need(`${this.permissionEntityForRecord(recordType)}.view`);
       else this.requireAnyPermission(workspaceId, actor, ["leads.view", "persons.view", "organisations.view"]);
       return;
     }
-    if (path === "/api/crm" || path.startsWith("/api/crm/board")) {
+    if (path === "/api/crm" || path === "/api/crm/") {
+      if (isGet) this.requireAnyPermission(workspaceId, actor, ["leads.view", "persons.view", "organisations.view", "activities.view", "products.view", "warehouses.view", "quotes.view", "mail.view", "templates.view", "campaigns.view", "settings.view"]);
+      else need("settings.change");
+      return;
+    }
+    if (path.startsWith("/api/crm/board")) {
       need("leads.view");
       return;
     }
@@ -9364,8 +9542,20 @@ export class CrmManager {
       if (isGet) need("leads.view"); else if (path === "/api/crm/deals") need("leads.create"); else need(method === "DELETE" ? "leads.delete" : "leads.edit");
       return;
     }
-    if (path.startsWith("/api/crm/activities") || path.startsWith("/api/crm/files")) {
+    if (path.startsWith("/api/crm/activities")) {
       if (isGet) need("activities.view"); else if (path === "/api/crm/activities") need("activities.create"); else need(method === "DELETE" ? "activities.delete" : "activities.edit");
+      return;
+    }
+    if (path.startsWith("/api/crm/files")) {
+      if (isGet) {
+        const recordType = params?.get("recordType") ?? "";
+        if (recordType) need(`${this.permissionEntityForRecord(recordType)}.view`);
+        else this.requireAnyPermission(workspaceId, actor, ["leads.view", "persons.view", "organisations.view", "activities.view", "products.view", "warehouses.view"]);
+      } else if (path === "/api/crm/files" && method === "POST") {
+        this.requireAnyPermission(workspaceId, actor, ["leads.edit", "persons.edit", "organisations.edit", "activities.edit", "products.edit", "warehouses.edit"]);
+      } else {
+        this.requireAnyPermission(workspaceId, actor, ["leads.delete", "persons.delete", "organisations.delete", "activities.delete", "products.delete", "warehouses.delete"]);
+      }
       return;
     }
     if (path.startsWith("/api/crm/products")) {
@@ -9388,8 +9578,11 @@ export class CrmManager {
       return;
     }
     if (path.startsWith("/api/crm/relations")) {
-      if (isGet) this.requireAnyPermission(workspaceId, actor, ["persons.view", "organisations.view"]);
-      else this.requireAnyPermission(workspaceId, actor, ["persons.edit", "organisations.edit"]);
+      if (isGet) {
+        const recordType = params?.get("recordType") ?? "";
+        if (recordType) need(`${this.permissionEntityForRecord(recordType)}.view`);
+        else this.requireAnyPermission(workspaceId, actor, ["persons.view", "organisations.view"]);
+      } else this.requireAnyPermission(workspaceId, actor, ["persons.edit", "organisations.edit"]);
       return;
     }
     if (path.startsWith("/api/crm/mail")) {
@@ -9399,7 +9592,8 @@ export class CrmManager {
       return;
     }
     if (path.startsWith("/api/crm/templates")) {
-      if (isGet) need("templates.view"); else if (path === "/api/crm/templates") need("templates.create"); else need(method === "DELETE" ? "templates.delete" : "templates.edit");
+      if (path === "/api/crm/templates/preview") need("templates.view");
+      else if (isGet) need("templates.view"); else if (path === "/api/crm/templates") need("templates.create"); else need(method === "DELETE" ? "templates.delete" : "templates.edit");
       return;
     }
     if (path.startsWith("/api/crm/campaigns")) {

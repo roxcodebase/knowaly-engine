@@ -33,7 +33,8 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set([
   "propose_bot_deletion", "manage_room", "request_credential", "request_sign_in", "fill_login", "vault_list", "vault_use", "vault_fill_card", "vault_fill_login", "send_voice_note", "decide",
   "extract", "what_changed", "message_person", "report_bug", "retry_thread", "session_search", "trigger_info", "trigger", "delete_trigger",
   "wait_until", "list_waits", "cancel_wait", "check_back", "board_add", "board_list", "board_update", "propose_profile", "propose_model", "propose_team_memory", "skills_list",
-  "skill_manage", "run_workflow", "workflow_edit", "mcp_server", "app_settings", "list_unread_notifications", "mark_notifications_read", "generate_video", "generate_speech",
+  "skill_manage", "run_workflow", "workflow_edit", "workflow_list", "workflow_run", "workflow_status", "workflow_cancel", "workflow_answer", "workflow_save", "mcp_server", "app_settings", "list_unread_notifications", "mark_notifications_read", "generate_video", "generate_speech",
+  "learning_search", "learning_remember", "learning_propose", "crm_lookup", "crm_list_pipelines", "crm_save_contact", "crm_save_company", "crm_save_deal", "crm_move_deal_stage", "crm_add_note", "crm_search", "crm_create", "crm_update", "crm_move_stage", "crm_log_activity", "crm_log_mail", "crm_mark_reply", "crm_mark_lost", "crm_book_meeting",
 ]);
 
 /** The agents tools the groups in `off` leave out. */

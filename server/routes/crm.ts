@@ -52,6 +52,33 @@ async function body(ctx: RouteContext, maxBytes = 64 * 1024): Promise<Record<str
   return value as Record<string, unknown>;
 }
 
+async function writePdf(ctx: RouteContext, filename: string, chunks: Iterable<Uint8Array>): Promise<void> {
+  const res = ctx.res;
+  const safeName = filename.replace(/[^A-Za-z0-9._-]+/g, "-");
+  if (typeof res.writeHead === "function" && typeof res.write === "function" && typeof res.end === "function") {
+    res.writeHead(200, {
+      "content-type": "application/pdf",
+      "content-disposition": `attachment; filename="${safeName}"`,
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    });
+    for (const chunk of chunks) {
+      if (!res.write(chunk)) {
+        await new Promise<void>((resolve) => {
+          const once = (res as unknown as { once?: (event: string, callback: () => void) => void }).once;
+          if (typeof once === "function") once.call(res, "drain", resolve);
+          else resolve();
+        });
+      }
+    }
+    res.end();
+    return;
+  }
+  // Test seams without a real response collect the stream and answer JSON, as before.
+  const bytes = Buffer.concat([...chunks].map((chunk) => Buffer.from(chunk)));
+  ctx.json(res, 200, { ok: true, filename, mime: "application/pdf", dataBase64: bytes.toString("base64") });
+}
+
 function workspaceFrom(ctx: RouteContext, payload?: Record<string, unknown>): string {
   const raw =
     ctx.url.searchParams.get("workspace") ??
@@ -553,7 +580,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         if (!id) throw new CrmError(404, "Contact not found.");
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { detail: manager.getContact(workspaceId, id) });
+          ctx.json(res, 200, { detail: manager.getContact(workspaceId, id, actor) });
           return;
         }
         if (method === "PATCH") {
@@ -591,7 +618,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         if (!id) throw new CrmError(404, "Company not found.");
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { detail: manager.getCompany(workspaceId, id) });
+          ctx.json(res, 200, { detail: manager.getCompany(workspaceId, id, actor) });
           return;
         }
         if (method === "PATCH") {
@@ -652,7 +679,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         if (!isCrmId(rest) || rest.includes("/")) throw new CrmError(404, "Deal not found.");
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { detail: manager.getDeal(workspaceId, rest) });
+          ctx.json(res, 200, { detail: manager.getDeal(workspaceId, rest, actor) });
           return;
         }
         if (method === "PATCH") {
@@ -777,7 +804,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
       if (path === "/api/crm/relations") {
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { relations: manager.listRelations(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId")) });
+          ctx.json(res, 200, { relations: manager.listRelations(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId"), actor) });
           return;
         }
         if (method === "POST") {
@@ -808,7 +835,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
         for (const key of ["email", "phone", "domain", "name", "excludeId"]) {
           if (params.get(key)) query[key] = params.get(key);
         }
-        ctx.json(res, 200, manager.checkDuplicates(workspaceFrom(ctx), query));
+        ctx.json(res, 200, manager.checkDuplicates(workspaceFrom(ctx), query, actor));
         return;
       }
       if (path === "/api/crm/timeline") {
@@ -856,7 +883,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
       if (path === "/api/crm/files") {
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { files: manager.listFiles(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId")) });
+          ctx.json(res, 200, { files: manager.listFiles(workspaceId, ctx.url.searchParams.get("recordType"), ctx.url.searchParams.get("recordId"), actor) });
           return;
         }
         if (method === "POST") {
@@ -993,13 +1020,8 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           }
           const workspaceId = workspaceFrom(ctx);
           const workspaceName = ctx.url.searchParams.get("workspaceName") ?? undefined;
-          const pdf = manager.quotePdf(workspaceId, id, actor, workspaceName);
-          ctx.json(res, 200, {
-            ok: true,
-            filename: pdf.filename,
-            mime: pdf.mime,
-            dataBase64: Buffer.from(pdf.bytes).toString("base64"),
-          });
+          const pdf = manager.quotePdfStream(workspaceId, id, actor, workspaceName);
+          await writePdf(ctx, pdf.filename, pdf.chunks);
           return;
         }
         const id = itemId(path, "/api/crm/quotes");
@@ -1027,7 +1049,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
       if (path === "/api/crm/notes") {
         const workspaceId = workspaceFrom(ctx);
         if (method === "GET") {
-          ctx.json(res, 200, { list: manager.listNotes(workspaceId, listQuery(ctx)) });
+          ctx.json(res, 200, { list: manager.listNotes(workspaceId, listQuery(ctx), actor) });
           return;
         }
         if (method === "POST") {
@@ -1330,7 +1352,7 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           mailbox: ctx.url.searchParams.get("mailbox"),
           threadKey: ctx.url.searchParams.get("threadKey"),
           email: ctx.url.searchParams.get("email"),
-        });
+        }, actor);
         ctx.json(res, 200, { lookup: result });
         return;
       }
@@ -1373,7 +1395,8 @@ export function createCrmRoutes(deps: CrmRoutesDeps): RouteHandler {
           ctx.json(res, 200, { dashboard: manager.dashboard(workspaceId, payload, actor) });
           return;
         }
-        ctx.json(res, 200, { ok: true, ...manager.dashboardPdf(workspaceId, payload, actor) });
+        const pdf = manager.dashboardPdfStream(workspaceId, payload, actor);
+        await writePdf(ctx, pdf.filename, pdf.chunks);
         return;
       }
 
